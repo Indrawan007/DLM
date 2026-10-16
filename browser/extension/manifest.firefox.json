@@ -1,0 +1,34 @@
+{
+  "manifest_version": 2,
+  "name": "DLM Download Manager",
+  "version": "0.6.0",
+  "description": "Kirim link download ke DLM (aplikasi desktop) via native messaging.",
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "contextMenus",
+    "notifications"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_title": "Send to DLM",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "96": "icons/icon-96.png"
+    }
+  },
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "dlm-downloader@indrawan007",
+      "strict_min_version": "78.0"
+    }
+  }
+}
