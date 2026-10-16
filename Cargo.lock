@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "dlm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -202,6 +202,7 @@ dependencies = [
  "ratatui",
  "reqwest",
  "tokio",
+ "tokio-util",
  "url",
 ]
 

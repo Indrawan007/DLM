@@ -3,51 +3,46 @@ use ratatui::{prelude::*, widgets::*};
 use crate::app::{format_bytes, format_speed, AppState, DownloadStatus};
 
 pub fn draw(frame: &mut Frame, state: &AppState) {
+    // Dynamic layout: lebih banyak chunk = lebih banyak baris
+    let num_chunk_rows = if state.num_chunks > 1 {
+        state.num_chunks as u16
+    } else {
+        0
+    };
+
+    let mut constraints = vec![
+        Constraint::Length(3), // Header
+        Constraint::Length(2), // Filename
+        Constraint::Length(1), // URL
+        Constraint::Length(1), // Connections
+        Constraint::Length(1), // Spacer
+        Constraint::Length(3), // Main progress
+        Constraint::Length(1), // Stats
+    ];
+
+    if num_chunk_rows > 0 {
+        constraints.push(Constraint::Length(1)); // Spacer
+        for _ in 0..num_chunk_rows {
+            constraints.push(Constraint::Length(1)); // Per-chunk bar
+        }
+    }
+
+    constraints.push(Constraint::Min(1));   // Filler
+    constraints.push(Constraint::Length(3)); // Footer
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Header
-            Constraint::Min(10),  // Konten
-            Constraint::Length(3), // Footer
-        ])
+        .constraints(constraints)
         .split(frame.area());
 
-    draw_header(frame, chunks[0]);
-    draw_content(frame, chunks[1], state);
-    draw_footer(frame, chunks[2], state);
-}
+    let mut row = 0;
 
-fn draw_header(frame: &mut Frame, area: Rect) {
-    let header = Paragraph::new("  ⬇  DLM v0.2 — Multi-Chunk Download Manager")
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
+    // ── Header ──
+    let header = Paragraph::new("  ⬇  DLM v0.3 — Pause/Resume Download Manager")
+        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
         .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(header, area);
-}
-
-fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Download Info ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // Filename
-            Constraint::Length(1), // URL
-            Constraint::Length(1), // Connections info
-            Constraint::Length(1), // Spacer
-            Constraint::Length(3), // Progress bar
-            Constraint::Length(1), // Stats
-            Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Status
-        ])
-        .split(inner);
+    frame.render_widget(header, chunks[row]);
+    row += 1;
 
     // ── Filename ──
     let filename = state
@@ -58,8 +53,9 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(
         Paragraph::new(format!("  📄  {}", filename))
             .style(Style::default().add_modifier(Modifier::BOLD)),
-        rows[0],
+        chunks[row],
     );
+    row += 1;
 
     // ── URL ──
     let url = state
@@ -75,40 +71,32 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(
         Paragraph::new(format!("  🔗  {}", display_url))
             .style(Style::default().fg(Color::DarkGray)),
-        rows[1],
+        chunks[row],
     );
+    row += 1;
 
-    // ── Connections info ──
+    // ── Connections ──
     let conn_info = if state.num_chunks > 1 {
-        let ranges = state
-            .file_info
-            .as_ref()
-            .map(|f| f.accept_ranges)
-            .unwrap_or(false);
-        if ranges {
-            format!(
-                "  🔀  {} parallel connections  (Range: bytes)",
-                state.num_chunks
-            )
-        } else {
-            "  ⚠  Server tidak support Range — single connection".to_string()
-        }
+        format!("  🔀  {} parallel connections", state.num_chunks)
     } else {
         "  🔗  Single connection".to_string()
     };
     frame.render_widget(
         Paragraph::new(conn_info).style(Style::default().fg(Color::Magenta)),
-        rows[2],
+        chunks[row],
     );
+    row += 1;
 
-    // ── Progress Bar ──
+    // Spacer
+    row += 1;
+
+    // ── Main Progress Bar ──
     let progress = state.progress();
     let gauge_label = match &state.status {
-        DownloadStatus::Merging => "  Merging chunks...  ".to_string(),
+        DownloadStatus::Merging => "  Merging...  ".to_string(),
+        DownloadStatus::Paused => format!("  {:.1}% (PAUSED)  ", progress * 100.0),
         DownloadStatus::Completed => "  100%  ".to_string(),
-        _ if state.total_size > 0 => {
-            format!("  {:.1}%  ", progress * 100.0)
-        }
+        _ if state.total_size > 0 => format!("  {:.1}%  ", progress * 100.0),
         _ if state.total_downloaded > 0 => {
             format!("  {}  ", format_bytes(state.total_downloaded))
         }
@@ -118,6 +106,7 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
     let gauge_color = match &state.status {
         DownloadStatus::Completed => Color::Green,
         DownloadStatus::Error(_) => Color::Red,
+        DownloadStatus::Paused => Color::Yellow,
         DownloadStatus::Merging => Color::Yellow,
         _ => Color::Blue,
     };
@@ -126,7 +115,8 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
         .gauge_style(Style::default().fg(gauge_color).bg(Color::DarkGray))
         .ratio(progress)
         .label(gauge_label);
-    frame.render_widget(gauge, rows[4]);
+    frame.render_widget(gauge, chunks[row]);
+    row += 1;
 
     // ── Stats ──
     let stats_text = match &state.status {
@@ -140,16 +130,24 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 format_bytes(state.total_downloaded)
             };
-            let speed = format_speed(state.speed_bps);
-            let eta = state
-                .eta_secs()
-                .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
-                .unwrap_or_else(|| "ETA --:--".to_string());
-            format!("  {}    ⚡ {}    {}", sizes, speed, eta)
+            format!(
+                "  {}    ⚡ {}    {}",
+                sizes,
+                format_speed(state.speed_bps),
+                state
+                    .eta_secs()
+                    .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
+                    .unwrap_or_else(|| "ETA --:--".to_string())
+            )
         }
-        DownloadStatus::Merging => {
-            "  🔧  Menggabungkan chunks jadi satu file...".to_string()
+        DownloadStatus::Paused => {
+            format!(
+                "  {} / {}    ⏸  PAUSED",
+                format_bytes(state.total_downloaded),
+                format_bytes(state.total_size)
+            )
         }
+        DownloadStatus::Merging => "  🔧  Menggabungkan chunks...".to_string(),
         DownloadStatus::Completed => {
             format!("  {} total", format_bytes(state.total_downloaded))
         }
@@ -157,40 +155,72 @@ fn draw_content(frame: &mut Frame, area: Rect, state: &AppState) {
     };
     frame.render_widget(
         Paragraph::new(stats_text).style(Style::default().fg(Color::Yellow)),
-        rows[5],
+        chunks[row],
     );
+    row += 1;
 
-    // ── Status ──
-    let (status_text, status_color) = match &state.status {
-        DownloadStatus::Probing => ("🔍  Probing server...", Color::Blue),
-        DownloadStatus::Downloading => ("⏬  Downloading", Color::Green),
-        DownloadStatus::Merging => ("🔧  Merging chunks...", Color::Yellow),
-        DownloadStatus::Completed => ("✅  Completed!", Color::Green),
-        DownloadStatus::Error(msg) => {
-            let err = format!("❌  Error: {}", msg);
-            frame.render_widget(
-                Paragraph::new(err).style(Style::default().fg(Color::Red)),
-                rows[7],
+    // ── Per-Chunk Progress Bars ──
+    if state.num_chunks > 1 {
+        row += 1; // spacer
+
+        for i in 0..state.num_chunks {
+            let downloaded = state
+                .chunk_progress
+                .get(i)
+                .copied()
+                .unwrap_or(0);
+            let total = state
+                .chunk_sizes
+                .get(i)
+                .copied()
+                .unwrap_or(1);
+
+            let ratio = if total > 0 {
+                (downloaded as f64 / total as f64).min(1.0)
+            } else {
+                0.0
+            };
+
+            let chunk_color = if ratio >= 1.0 {
+                Color::Green
+            } else if state.status == DownloadStatus::Paused {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            };
+
+            let label = format!(
+                " C{} {:>5.1}%  {}/{}",
+                i,
+                ratio * 100.0,
+                format_bytes(downloaded),
+                format_bytes(total)
             );
-            return;
-        }
-    };
-    frame.render_widget(
-        Paragraph::new(format!("  {}", status_text))
-            .style(Style::default().fg(status_color)),
-        rows[7],
-    );
-}
 
-fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
+            let bar = Gauge::default()
+                .gauge_style(Style::default().fg(chunk_color).bg(Color::DarkGray))
+                .ratio(ratio)
+                .label(label);
+
+            if row < chunks.len() {
+                frame.render_widget(bar, chunks[row]);
+            }
+            row += 1;
+        }
+    }
+
+    // ── Footer ──
+    let footer_area = chunks[chunks.len() - 1];
     let hint = match &state.status {
+        DownloadStatus::Downloading => "  [p] Pause  [q] Quit",
+        DownloadStatus::Paused => "  [p] Resume  [q] Quit",
         DownloadStatus::Completed => "  [q] Quit  —  Download selesai!",
         DownloadStatus::Error(_) => "  [q] Quit  —  Terjadi kesalahan",
         DownloadStatus::Merging => "  ⏳  Tunggu, sedang merging...",
-        _ => "  [q] Quit  [Esc] Exit",
+        _ => "  [q] Quit",
     };
     let footer = Paragraph::new(hint)
         .style(Style::default().fg(Color::DarkGray))
         .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(footer, area);
+    frame.render_widget(footer, footer_area);
 }
