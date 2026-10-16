@@ -1,0 +1,9 @@
+{
+  "name": "com.dlm.downloader",
+  "description": "DLM Download Manager",
+  "path": "/home/indrawan/.config/dlm/dlm-host.sh",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX/"
+  ]
+}

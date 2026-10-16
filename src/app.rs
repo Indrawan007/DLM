@@ -16,10 +16,13 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::download::{DownloadEvent, Downloader, FileInfo};
 use crate::notify;
+use crate::server;
+use crate::stats::Stats;
+use crate::theme::Theme;
 use crate::ui;
 
 // ═══════════════════════════════════════════
-//  STATUS
+//  STATUS (same as v0.5)
 // ═══════════════════════════════════════════
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,24 +33,11 @@ pub enum Status {
 impl Status {
     pub fn from_db(s: &str) -> Self {
         match s {
-            "probing" => Status::Probing,
-            "queued" => Status::Queued,
-            "downloading" => Status::Paused,
-            "paused" => Status::Paused,
+            "probing" => Status::Probing, "queued" => Status::Queued,
+            "downloading" => Status::Paused, "paused" => Status::Paused,
             "completed" => Status::Completed,
-            "error" => Status::Error("Previous session error".into()),
+            "error" => Status::Error("Previous error".into()),
             _ => Status::Queued,
-        }
-    }
-    pub fn to_db(&self) -> &str {
-        match self {
-            Status::Probing => "probing",
-            Status::Queued => "queued",
-            Status::Downloading => "downloading",
-            Status::Paused => "paused",
-            Status::Merging => "merging",
-            Status::Completed => "completed",
-            Status::Error(_) => "error",
         }
     }
     pub fn is_active(&self) -> bool {
@@ -56,25 +46,17 @@ impl Status {
 }
 
 // ═══════════════════════════════════════════
-//  TASK
+//  TASK (same as v0.5)
 // ═══════════════════════════════════════════
 
 pub struct DownloadTask {
-    pub id: String,
-    pub url: String,
-    pub filename: String,
-    pub total_size: u64,
-    pub downloaded: u64,
-    pub status: Status,
-    pub num_chunks: usize,
-    pub accept_ranges: bool,
-    pub chunk_progress: Vec<u64>,
-    pub chunk_sizes: Vec<u64>,
-    pub speed_bps: f64,
-    pub output_dir: PathBuf,
+    pub id: String, pub url: String, pub filename: String,
+    pub total_size: u64, pub downloaded: u64, pub status: Status,
+    pub num_chunks: usize, pub accept_ranges: bool,
+    pub chunk_progress: Vec<u64>, pub chunk_sizes: Vec<u64>,
+    pub speed_bps: f64, pub output_dir: PathBuf,
     cancel_token: Option<CancellationToken>,
-    last_total: u64,
-    last_time: Instant,
+    last_total: u64, last_time: Instant,
 }
 
 impl DownloadTask {
@@ -109,48 +91,79 @@ pub struct App {
     pub url_input: String,
     pub show_delete_confirm: bool,
     pub show_config_info: bool,
+    pub show_stats: bool,         // ★ NEW
+    pub stats: Stats,             // ★ NEW
     pub config: Config,
+    pub theme: Theme,             // ★ NEW
     pub output_dir: PathBuf,
     db: Database,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
+    socket_rx: mpsc::Receiver<String>,  // ★ NEW
     should_quit: bool,
 }
 
 impl App {
     pub fn new() -> Result<Self> {
         let config = Config::load()?;
+        let theme = config.theme.to_theme();
         let db = Database::new()?;
         let output_dir = config.resolved_download_dir();
         std::fs::create_dir_all(&output_dir)?;
 
         let (event_tx, event_rx) = mpsc::channel(512);
         let (clip_tx, clip_rx) = mpsc::channel(32);
+        let (sock_tx, sock_rx) = mpsc::channel(32);
 
-        // Start clipboard monitor
         if config.clipboard_monitor {
             clipboard::spawn_clipboard_monitor(clip_tx);
         }
 
+        // ★ Socket server untuk browser extension
+        if config.socket_server {
+            server::spawn_socket_server(sock_tx);
+        }
+
         let mut app = Self {
-            tasks: Vec::new(),
-            selected: 0,
-            show_add_dialog: false,
-            url_input: String::new(),
-            show_delete_confirm: false,
-            show_config_info: false,
-            config,
-            output_dir,
-            db,
-            event_tx,
-            event_rx,
-            clipboard_rx: clip_rx,
+            tasks: Vec::new(), selected: 0,
+            show_add_dialog: false, url_input: String::new(),
+            show_delete_confirm: false, show_config_info: false,
+            show_stats: false, stats: Stats::default(),
+            config, theme, output_dir, db,
+            event_tx, event_rx, clipboard_rx: clip_rx, socket_rx: sock_rx,
             should_quit: false,
         };
 
         app.load_from_db()?;
+
+        // ★ Hyprland integration
+        app.setup_hyprland();
+
         Ok(app)
+    }
+
+    // ★ Hyprland: set window rules
+    fn setup_hyprland(&self) {
+        if !self.config.hyprland.enabled { return; }
+
+        let cfg = &self.config.hyprland;
+
+        // Dispatch hyprctl commands (best-effort, ignore errors)
+        let commands = vec![
+            format!("hyprctl keyword windowrulev2 float,class:^(dlm)$"),
+            format!("hyprctl keyword windowrulev2 size {},class:^(dlm)$", cfg.window_size),
+            format!("hyprctl keyword windowrulev2 center,class:^(dlm)$"),
+        ];
+
+        for cmd in commands {
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output();
+        }
+
+        eprintln!("  🖥️  Hyprland rules applied");
     }
 
     fn load_from_db(&mut self) -> Result<()> {
@@ -176,17 +189,14 @@ impl App {
     fn add_url(&mut self, url: String) {
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
-
         let db_task = DbTask {
             id: id.clone(), url: url.clone(),
             filename: "probing...".to_string(),
-            total_size: 0, downloaded: 0,
-            status: "probing".to_string(),
+            total_size: 0, downloaded: 0, status: "probing".to_string(),
             num_chunks: self.config.num_chunks,
             accept_ranges: false, created_at: now,
         };
         let _ = self.db.insert(&db_task);
-
         self.tasks.insert(0, DownloadTask {
             id: id.clone(), url: url.clone(),
             filename: "probing...".to_string(),
@@ -199,25 +209,21 @@ impl App {
         self.selected = 0;
 
         let tx = self.event_tx.clone();
-        let num_chunks = self.config.num_chunks;
-        let speed_limit = self.config.bandwidth_limit_bps();
-        let user_agent = self.config.user_agent.clone();
+        let nc = self.config.num_chunks;
+        let sl = self.config.bandwidth_limit_bps();
+        let ua = self.config.user_agent.clone();
 
         tokio::spawn(async move {
-            let dl = match Downloader::new(num_chunks, speed_limit, &user_agent) {
+            let dl = match Downloader::new(nc, sl, &ua) {
                 Ok(d) => d,
                 Err(e) => {
-                    tx.send(DownloadEvent::ProbeFailed {
-                        task_id: id, error: format!("{:#}", e),
-                    }).await.ok();
+                    tx.send(DownloadEvent::ProbeFailed { task_id: id, error: format!("{:#}", e) }).await.ok();
                     return;
                 }
             };
             match dl.probe(&url).await {
-                Ok(info) => tx.send(DownloadEvent::Probed { task_id: id, info }).await.ok(),
-                Err(e) => tx.send(DownloadEvent::ProbeFailed {
-                    task_id: id, error: format!("{:#}", e),
-                }).await.ok(),
+                Ok(info) => { tx.send(DownloadEvent::Probed { task_id: id, info }).await.ok(); }
+                Err(e) => { tx.send(DownloadEvent::ProbeFailed { task_id: id, error: format!("{:#}", e) }).await.ok(); }
             };
         });
     }
@@ -225,27 +231,22 @@ impl App {
     fn try_start_download(&mut self, task_id: &str) {
         if self.active_count() >= self.config.max_concurrent {
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                if task.status == Status::Probing || task.status == Status::Paused {
+                if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
                     let _ = self.db.update_status(task_id, "queued");
                 }
             }
             return;
         }
-
         let task = match self.tasks.iter_mut().find(|t| t.id == task_id) {
             Some(t) => t, None => return,
         };
-
-        if !matches!(task.status, Status::Probing | Status::Queued | Status::Paused) {
-            return;
-        }
+        if !matches!(task.status, Status::Probing | Status::Queued | Status::Paused) { return; }
 
         let info = FileInfo {
             url: task.url.clone(), filename: task.filename.clone(),
             total_size: task.total_size, accept_ranges: task.accept_ranges,
         };
-
         let cancel = CancellationToken::new();
         task.cancel_token = Some(cancel.clone());
         task.status = Status::Downloading;
@@ -256,37 +257,28 @@ impl App {
         let tx = self.event_tx.clone();
         let output_dir = task.output_dir.clone();
         let tid = task_id.to_string();
-        let num_chunks = task.num_chunks;
-        let speed_limit = self.config.bandwidth_limit_bps();
-        let user_agent = self.config.user_agent.clone();
+        let nc = task.num_chunks;
+        let sl = self.config.bandwidth_limit_bps();
+        let ua = self.config.user_agent.clone();
 
         tokio::spawn(async move {
-            let dl = match Downloader::new(num_chunks, speed_limit, &user_agent) {
+            let dl = match Downloader::new(nc, sl, &ua) {
                 Ok(d) => d,
                 Err(e) => {
-                    tx.send(DownloadEvent::Error {
-                        task_id: tid, msg: format!("{:#}", e),
-                    }).await.ok();
+                    tx.send(DownloadEvent::Error { task_id: tid, msg: format!("{:#}", e) }).await.ok();
                     return;
                 }
             };
             if let Err(e) = dl.download(&info, &output_dir, &tid, tx.clone(), cancel).await {
-                tx.send(DownloadEvent::Error {
-                    task_id: tid, msg: format!("{:#}", e),
-                }).await.ok();
+                tx.send(DownloadEvent::Error { task_id: tid, msg: format!("{:#}", e) }).await.ok();
             }
         });
     }
 
     fn fill_queue(&mut self) {
         while self.active_count() < self.config.max_concurrent {
-            let next = self.tasks.iter()
-                .find(|t| t.status == Status::Queued)
-                .map(|t| t.id.clone());
-            match next {
-                Some(id) => self.try_start_download(&id),
-                None => break,
-            }
+            let next = self.tasks.iter().find(|t| t.status == Status::Queued).map(|t| t.id.clone());
+            match next { Some(id) => self.try_start_download(&id), None => break }
         }
     }
 
@@ -300,7 +292,6 @@ impl App {
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        // Auto-start
         let ids: Vec<String> = self.tasks.iter()
             .filter(|t| t.status == Status::Paused || t.status == Status::Queued)
             .map(|t| t.id.clone()).collect();
@@ -309,19 +300,24 @@ impl App {
         loop {
             terminal.draw(|f| ui::draw(f, self))?;
 
-            // Keyboard
             if event::poll(Duration::from_millis(30))? {
                 if let CrosstermEvent::Key(key) = event::read()? {
                     self.handle_key(key);
                 }
             }
 
-            // Clipboard events
+            // Clipboard
             while let Ok(url) = self.clipboard_rx.try_recv() {
                 if self.config.clipboard_monitor {
                     notify::notify_clipboard_url(&url);
                     self.add_url(url);
                 }
+            }
+
+            // ★ Socket (browser extension)
+            while let Ok(url) = self.socket_rx.try_recv() {
+                notify::notify_clipboard_url(&format!("🌐 {}", &url));
+                self.add_url(url);
             }
 
             // Download events
@@ -339,7 +335,6 @@ impl App {
             if self.should_quit { break; }
         }
 
-        // Cancel all
         for task in &self.tasks {
             if let Some(token) = &task.cancel_token { token.cancel(); }
         }
@@ -347,6 +342,10 @@ impl App {
         disable_raw_mode()?;
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
+
+        // ★ Cleanup socket
+        let _ = std::fs::remove_file(server::socket_path());
+
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
         Ok(())
     }
@@ -357,46 +356,36 @@ impl App {
         if self.show_add_dialog { self.handle_add_dialog_key(key); return; }
         if self.show_delete_confirm { self.handle_delete_confirm_key(key); return; }
         if self.show_config_info { self.show_config_info = false; return; }
+        if self.show_stats { self.show_stats = false; return; } // ★ any key closes
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected > 0 { self.selected -= 1; }
-            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.should_quit = true,
+            KeyCode::Up | KeyCode::Char('k') => { if self.selected > 0 { self.selected -= 1; } }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !self.tasks.is_empty() && self.selected < self.tasks.len() - 1 {
-                    self.selected += 1;
-                }
+                if !self.tasks.is_empty() && self.selected < self.tasks.len() - 1 { self.selected += 1; }
             }
-            KeyCode::Char('a') => {
-                self.show_add_dialog = true;
-                self.url_input.clear();
-            }
+            KeyCode::Char('a') => { self.show_add_dialog = true; self.url_input.clear(); }
             KeyCode::Char('p') => {
                 if let Some(task) = self.tasks.get_mut(self.selected) {
                     match &task.status {
                         Status::Downloading => {
                             if let Some(token) = &task.cancel_token { token.cancel(); }
-                            task.status = Status::Paused;
-                            task.speed_bps = 0.0;
+                            task.status = Status::Paused; task.speed_bps = 0.0;
                             let _ = self.db.update_status(&task.id, "paused");
                         }
                         Status::Paused | Status::Queued => {
-                            let id = task.id.clone();
-                            self.try_start_download(&id);
+                            let id = task.id.clone(); self.try_start_download(&id);
                         }
                         _ => {}
                     }
                 }
             }
-            KeyCode::Char('d') => {
-                if !self.tasks.is_empty() { self.show_delete_confirm = true; }
-            }
-            KeyCode::Char('c') => {
-                self.show_config_info = true;
+            KeyCode::Char('d') => { if !self.tasks.is_empty() { self.show_delete_confirm = true; } }
+            KeyCode::Char('i') => { self.show_config_info = true; }
+            KeyCode::Char('s') => { // ★ Stats
+                self.stats = self.db.get_stats().unwrap_or_default();
+                self.show_stats = true;
             }
             _ => {}
         }
@@ -407,11 +396,8 @@ impl App {
             KeyCode::Esc => { self.show_add_dialog = false; self.url_input.clear(); }
             KeyCode::Enter => {
                 let url = self.url_input.trim().to_string();
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    self.add_url(url);
-                }
-                self.show_add_dialog = false;
-                self.url_input.clear();
+                if url.starts_with("http://") || url.starts_with("https://") { self.add_url(url); }
+                self.show_add_dialog = false; self.url_input.clear();
             }
             KeyCode::Backspace => { self.url_input.pop(); }
             KeyCode::Char(c) => { self.url_input.push(c); }
@@ -421,10 +407,7 @@ impl App {
 
     fn handle_delete_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.delete_selected();
-                self.show_delete_confirm = false;
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => { self.delete_selected(); self.show_delete_confirm = false; }
             _ => { self.show_delete_confirm = false; }
         }
     }
@@ -433,23 +416,15 @@ impl App {
         if self.selected >= self.tasks.len() { return; }
         let task = &self.tasks[self.selected];
         if let Some(token) = &task.cancel_token { token.cancel(); }
-
         let output_path = task.output_dir.join(&task.filename);
-        for i in 0..16 {
-            let _ = std::fs::remove_file(crate::download::part_file_path(&output_path, i));
-        }
-        if task.status != Status::Completed {
-            let _ = std::fs::remove_file(&output_path);
-        }
-
+        for i in 0..16 { let _ = std::fs::remove_file(crate::download::part_file_path(&output_path, i)); }
+        if task.status != Status::Completed { let _ = std::fs::remove_file(&output_path); }
         let _ = self.db.delete(&task.id);
         self.tasks.remove(self.selected);
-        if self.selected >= self.tasks.len() && self.selected > 0 {
-            self.selected -= 1;
-        }
+        if self.selected >= self.tasks.len() && self.selected > 0 { self.selected -= 1; }
     }
 
-    // ── Events ──
+    // ── Events (same logic as v0.5, abbreviated) ──
 
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
@@ -474,16 +449,13 @@ impl App {
                     task.chunk_progress = vec![0; num_chunks];
                     let cs = task.total_size / num_chunks as u64;
                     task.chunk_sizes = (0..num_chunks).map(|i| {
-                        if i == num_chunks - 1 { task.total_size - cs * (num_chunks - 1) as u64 }
-                        else { cs }
+                        if i == num_chunks - 1 { task.total_size - cs * (num_chunks - 1) as u64 } else { cs }
                     }).collect();
                 }
             }
             DownloadEvent::ChunkProgress { task_id, chunk_index, downloaded } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if chunk_index < task.chunk_progress.len() {
-                        task.chunk_progress[chunk_index] = downloaded;
-                    }
+                    if chunk_index < task.chunk_progress.len() { task.chunk_progress[chunk_index] = downloaded; }
                     task.downloaded = task.chunk_progress.iter().sum();
                     if task.downloaded % 1_048_576 < 65_536 {
                         let _ = self.db.update_progress(&task_id, task.downloaded, task.total_size);
@@ -492,62 +464,47 @@ impl App {
             }
             DownloadEvent::Merging { task_id } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Merging;
-                    task.speed_bps = 0.0;
+                    task.status = Status::Merging; task.speed_bps = 0.0;
                 }
             }
             DownloadEvent::Completed { task_id } => {
-                let mut filename = String::new();
-                let mut size_str = String::new();
+                let mut fn_ = String::new(); let mut sz = String::new();
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Completed;
-                    task.speed_bps = 0.0;
+                    task.status = Status::Completed; task.speed_bps = 0.0;
                     task.downloaded = task.total_size;
-                    filename = task.filename.clone();
-                    size_str = format_bytes(task.downloaded);
+                    fn_ = task.filename.clone(); sz = format_bytes(task.downloaded);
                     let _ = self.db.update_status(&task_id, "completed");
                     let _ = self.db.update_progress(&task_id, task.downloaded, task.total_size);
                 }
-                // ★ Notification
-                if self.config.notifications && !filename.is_empty() {
-                    notify::notify_download_complete(&filename, &size_str);
-                }
+                if self.config.notifications && !fn_.is_empty() { notify::notify_download_complete(&fn_, &sz); }
                 self.fill_queue();
             }
             DownloadEvent::Paused { task_id } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     if task.status != Status::Paused {
-                        task.status = Status::Paused;
-                        task.speed_bps = 0.0;
+                        task.status = Status::Paused; task.speed_bps = 0.0;
                         let _ = self.db.update_status(&task_id, "paused");
                     }
                 }
                 self.fill_queue();
             }
             DownloadEvent::Error { task_id, msg } => {
-                let mut filename = String::new();
+                let mut fn_ = String::new();
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     if task.status != Status::Paused {
-                        filename = task.filename.clone();
-                        task.status = Status::Error(msg.clone());
+                        fn_ = task.filename.clone(); task.status = Status::Error(msg.clone());
                         let _ = self.db.update_status(&task_id, "error");
                     }
                 }
-                if self.config.notifications && !filename.is_empty() {
-                    notify::notify_download_error(&filename, &msg);
-                }
+                if self.config.notifications && !fn_.is_empty() { notify::notify_download_error(&fn_, &msg); }
                 self.fill_queue();
             }
         }
     }
 }
 
-// ── Helpers ──
-
 pub fn format_bytes(bytes: u64) -> String {
-    const GB: f64 = 1_073_741_824.0;
-    const MB: f64 = 1_048_576.0;
-    const KB: f64 = 1_024.0;
+    const GB: f64 = 1_073_741_824.0; const MB: f64 = 1_048_576.0; const KB: f64 = 1_024.0;
     let b = bytes as f64;
     if b >= GB { format!("{:.2} GB", b / GB) }
     else if b >= MB { format!("{:.1} MB", b / MB) }

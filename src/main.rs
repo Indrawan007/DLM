@@ -4,6 +4,9 @@ mod config;
 mod db;
 mod download;
 mod notify;
+mod server;
+mod stats;
+mod theme;
 mod ui;
 
 use anyhow::Result;
