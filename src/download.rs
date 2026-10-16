@@ -70,11 +70,14 @@ impl Downloader {
     // ── Probe ──
 
     pub async fn probe(&self, url: &str) -> Result<FileInfo> {
-        let filename = extract_filename(url);
+        let fallback_name = extract_filename(url);
 
         for attempt in 1..=3 {
             match self.client.head(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
+                    // ★ Content-Disposition > query param > path
+                    let filename = extract_from_disposition(&resp)
+                        .unwrap_or_else(|| fallback_name.clone());
                     return Ok(FileInfo {
                         url: url.to_string(),
                         filename,
@@ -82,17 +85,17 @@ impl Downloader {
                         accept_ranges: check_accept_ranges(&resp),
                     });
                 }
-                Ok(_) => return self.probe_via_get(url, &filename).await,
+                Ok(_) => return self.probe_via_get(url, &fallback_name).await,
                 Err(_) if attempt < 3 => {
                     tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
                 }
-                Err(_) => return self.probe_via_get(url, &filename).await,
+                Err(_) => return self.probe_via_get(url, &fallback_name).await,
             }
         }
         anyhow::bail!("Probe gagal")
     }
 
-    async fn probe_via_get(&self, url: &str, filename: &str) -> Result<FileInfo> {
+    async fn probe_via_get(&self, url: &str, fallback_name: &str) -> Result<FileInfo> {
         let resp = self.client.get(url).send().await.map_err(|e| {
             let m = e.to_string();
             if m.contains("dns") {
@@ -106,14 +109,18 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
+        // ★ Content-Disposition > query param > path
+        let filename = extract_from_disposition(&resp)
+            .unwrap_or_else(|| fallback_name.to_string());
+
         Ok(FileInfo {
             url: url.to_string(),
-            filename: filename.to_string(),
+            filename,
             total_size: get_content_length(&resp),
             accept_ranges: check_accept_ranges(&resp),
         })
     }
-
+    
     // ── Download ──
 
     pub async fn download(
@@ -425,9 +432,102 @@ fn check_accept_ranges(resp: &reqwest::Response) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse nama file dari header Content-Disposition
+/// Format: attachment; filename="QuanxiH.zip"
+///         attachment; filename*=UTF-8''QuanxiH.zip
+fn extract_from_disposition(resp: &reqwest::Response) -> Option<String> {
+    let header = resp.headers().get("content-disposition")?.to_str().ok()?;
+
+    // Coba filename*= dulu (RFC 5987, support UTF-8)
+    if let Some(pos) = header.find("filename*=") {
+        let rest = &header[pos + 10..];
+        // Format: UTF-8''NamaFile.zip atau utf-8''NamaFile.zip
+        if let Some(pos2) = rest.find("''") {
+            let name = rest[pos2 + 2..].trim_matches(|c| c == '"' || c == ' ' || c == ';');
+            if !name.is_empty() {
+                return Some(sanitize_filename(name));
+            }
+        }
+    }
+
+    // Coba filename="..." atau filename=...
+    if let Some(pos) = header.find("filename=") {
+        let rest = &header[pos + 9..];
+        let name = if rest.starts_with('"') {
+            // Quoted: filename="QuanxiH.zip"
+            rest[1..].split('"').next().unwrap_or("")
+        } else {
+            // Unquoted: filename=QuanxiH.zip
+            rest.split(|c: char| c == ';' || c == ' ').next().unwrap_or("")
+        };
+        if !name.is_empty() {
+            return Some(sanitize_filename(name));
+        }
+    }
+
+    None
+}
+
 fn extract_filename(url: &str) -> String {
-    url::Url::parse(url).ok()
-        .and_then(|u| u.path_segments().and_then(|s| s.last()).map(String::from))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "download".to_string())
+    let parsed = match url::Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return "download".to_string(),
+    };
+
+    // ★ Prioritas 1: Query parameter (?f=, ?filename=, ?name=, ?file=)
+    for key in &["f", "filename", "name", "file", "fn", "title"] {
+        if let Some(val) = parsed.query_pairs().find(|(k, _)| k == key) {
+            let name = val.1.to_string();
+            if !name.is_empty() {
+                return sanitize_filename(&name);
+            }
+        }
+    }
+
+    // ★ Prioritas 2: Path segment terakhir
+    if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+        if !seg.is_empty() {
+            return sanitize_filename(seg);
+        }
+    }
+
+    "download".to_string()
+}
+
+/// Hapus karakter yang tidak aman untuk nama file
+fn sanitize_filename(name: &str) -> String {
+    let name = urlencoding_decode(name);
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Decode URL-encoded string (misal: %20 → spasi)
+fn urlencoding_decode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    result.push(byte as char);
+                    continue;
+                }
+            }
+            result.push('%');
+            result.push_str(&hex);
+        } else if c == '+' {
+            result.push(' ');
+        } else {
+            result.push(c);
+        }
+    }
+    result
 }
