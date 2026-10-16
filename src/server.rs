@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 /// Path default socket
 pub fn socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("DLM_SOCKET_PATH") {
+        return PathBuf::from(path);
+    }
     let dir = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -17,6 +20,13 @@ pub fn socket_path() -> PathBuf {
 pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
     tokio::spawn(async move {
         let path = socket_path();
+
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
+                return;
+            }
+        }
 
         // Hapus socket lama jika ada
         let _ = std::fs::remove_file(&path);

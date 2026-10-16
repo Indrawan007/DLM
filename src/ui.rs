@@ -13,6 +13,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if app.show_add_dialog { draw_add_dialog(frame, app); }
     if app.show_delete_confirm { draw_delete_confirm(frame, app); }
+    if app.show_clear_completed_confirm { draw_clear_completed_confirm(frame, app); }
     if app.show_config_info { draw_config_info(frame, app); }
     if app.show_stats { draw_stats(frame, app); } // ★ NEW
 }
@@ -143,7 +144,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_footer(frame: &mut Frame, area: Rect, t: &crate::theme::Theme) {
     frame.render_widget(
-        Paragraph::new("  [a] Add  [↑↓] Nav  [p] Pause  [d] Del  [s] Stats  [i] Config  [q] Quit")
+        Paragraph::new("[a]Add [↑↓]Nav [p]Pause [r]Retry [d]Del [c]Clear done [s]Stats [i]Info [q]Quit")
             .style(Style::default().fg(t.muted)).block(Block::default().borders(Borders::ALL)),
         area,
     );
@@ -178,6 +179,28 @@ fn draw_delete_confirm(frame: &mut Frame, app: &App) {
     let dn = if name.len() > 30 { format!("{}...", &name[..27]) } else { name.to_string() };
     frame.render_widget(Paragraph::new(format!(" Hapus \"{}\"?", dn)), rows[0]);
     frame.render_widget(Paragraph::new(" [y] Yes  [n] No").style(Style::default().fg(t.muted)), rows[1]);
+}
+
+fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
+    let area = centered_rect(58, 6, frame.area());
+    frame.render_widget(Clear, area);
+    let t = &app.theme;
+    let count = app.tasks.iter().filter(|task| task.status == Status::Completed).count();
+    let block = Block::default().borders(Borders::ALL)
+        .title(" Hapus Download Selesai ")
+        .style(Style::default().fg(t.error));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        format!(" Hapus {} item selesai dari daftar?", count),
+        " File hasil download tetap disimpan.".to_string(),
+        " [y] Hapus dari daftar  [n] Batal".to_string(),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines.join("\n")).style(Style::default().fg(Color::White)),
+        inner,
+    );
 }
 
 fn draw_config_info(frame: &mut Frame, app: &App) {

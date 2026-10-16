@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 pub struct FileInfo {
     pub url: String,
     pub filename: String,
+    pub filename_from_content_disposition: bool,
+    pub filename_from_url_query: bool,
     pub total_size: u64,
     pub accept_ranges: bool,
 }
@@ -67,32 +69,54 @@ impl Downloader {
         })
     }
 
-    // ── Probe ──
-
     pub async fn probe(&self, url: &str) -> Result<FileInfo> {
-        let filename = extract_filename(url);
+        let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
             match self.client.head(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    return Ok(FileInfo {
-                        url: url.to_string(),
-                        filename,
-                        total_size: get_content_length(&resp),
-                        accept_ranges: check_accept_ranges(&resp),
-                    });
+                    let mut head_info = file_info_from_response(
+                        url,
+                        &resp,
+                        &fallback_filename,
+                        fallback_from_query,
+                    );
+                    if head_info.filename_from_content_disposition || head_info.filename_from_url_query {
+                        return Ok(head_info);
+                    }
+
+                    // Some servers omit Content-Disposition on HEAD but include it
+                    // on GET. Read response headers only; the response body is dropped.
+                    if let Ok(get_info) = self
+                        .probe_via_get(url, &fallback_filename, fallback_from_query)
+                        .await
+                    {
+                        if get_info.filename_from_content_disposition {
+                            return Ok(get_info);
+                        }
+                        if head_info.total_size == 0 {
+                            head_info.total_size = get_info.total_size;
+                        }
+                        head_info.accept_ranges |= get_info.accept_ranges;
+                    }
+                    return Ok(head_info);
                 }
-                Ok(_) => return self.probe_via_get(url, &filename).await,
+                Ok(_) => return self.probe_via_get(url, &fallback_filename, fallback_from_query).await,
                 Err(_) if attempt < 3 => {
                     tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
                 }
-                Err(_) => return self.probe_via_get(url, &filename).await,
+                Err(_) => return self.probe_via_get(url, &fallback_filename, fallback_from_query).await,
             }
         }
         anyhow::bail!("Probe gagal")
     }
 
-    async fn probe_via_get(&self, url: &str, filename: &str) -> Result<FileInfo> {
+    async fn probe_via_get(
+        &self,
+        url: &str,
+        fallback_filename: &str,
+        fallback_from_query: bool,
+    ) -> Result<FileInfo> {
         let resp = self.client.get(url).send().await.map_err(|e| {
             let m = e.to_string();
             if m.contains("dns") {
@@ -106,12 +130,12 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        Ok(FileInfo {
-            url: url.to_string(),
-            filename: filename.to_string(),
-            total_size: get_content_length(&resp),
-            accept_ranges: check_accept_ranges(&resp),
-        })
+        Ok(file_info_from_response(
+            url,
+            &resp,
+            fallback_filename,
+            fallback_from_query,
+        ))
     }
 
     // ── Download ──
@@ -146,9 +170,20 @@ impl Downloader {
         tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
     ) -> Result<()> {
         let part_path = part_file_path(output_path, 0);
-        let existing = file_size(&part_path).await;
+        let mut existing = file_size(&part_path).await;
 
-        let resp = if existing > 0 && info.accept_ranges {
+        if info.total_size > 0 && existing == info.total_size {
+            tokio::fs::rename(&part_path, output_path).await?;
+            tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
+            return Ok(());
+        }
+        if info.total_size > 0 && existing > info.total_size {
+            tokio::fs::remove_file(&part_path).await?;
+            existing = 0;
+        }
+
+        let requested_range = existing > 0 && info.accept_ranges;
+        let resp = if requested_range {
             self.client.get(&info.url)
                 .header("Range", format!("bytes={}-", existing))
                 .send().await?
@@ -156,18 +191,25 @@ impl Downloader {
             self.client.get(&info.url).send().await?
         };
 
-        if !resp.status().is_success() && resp.status() != 206 {
+        if !resp.status().is_success() {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let mut file = if existing > 0 {
+        // If the server ignored a Range request (HTTP 200), restart this part
+        // instead of appending a full response to the existing partial file.
+        let resume_from = if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            existing
+        } else {
+            0
+        };
+        let mut file = if resume_from > 0 {
             tokio::fs::OpenOptions::new().append(true).open(&part_path).await?
         } else {
             File::create(&part_path).await?
         };
 
         let mut stream = resp.bytes_stream();
-        let mut downloaded = existing;
+        let mut downloaded = resume_from;
         let limit = self.speed_limit_bps;
         let mut window_start = Instant::now();
         let mut window_bytes: u64 = 0;
@@ -245,20 +287,32 @@ impl Downloader {
         }
 
         let mut was_cancelled = false;
-        for (i, handle) in handles.into_iter().enumerate() {
+        let mut handles = handles.into_iter().enumerate();
+        while let Some((i, handle)) = handles.next() {
             match handle.await {
                 Ok(Ok(())) => {}
+                Ok(Err(_e)) if cancel.is_cancelled() => was_cancelled = true,
                 Ok(Err(e)) => {
-                    if cancel.is_cancelled() { was_cancelled = true; }
-                    else {
-                        tx.send(DownloadEvent::Error {
-                            task_id: task_id.to_string(),
-                            msg: format!("Chunk {} gagal: {:#}", i, e),
-                        }).await.ok();
-                        return Err(anyhow::anyhow!("Chunk {} failed", i));
+                    let remaining: Vec<_> = handles.map(|(_, pending)| pending).collect();
+                    for pending in &remaining {
+                        pending.abort();
                     }
+                    for pending in remaining {
+                        let _ = pending.await;
+                    }
+                    return Err(anyhow::anyhow!("Chunk {} gagal: {:#}", i, e));
                 }
-                Err(_) => was_cancelled = true,
+                Err(_e) if cancel.is_cancelled() => was_cancelled = true,
+                Err(e) => {
+                    let remaining: Vec<_> = handles.map(|(_, pending)| pending).collect();
+                    for pending in &remaining {
+                        pending.abort();
+                    }
+                    for pending in remaining {
+                        let _ = pending.await;
+                    }
+                    return Err(anyhow::anyhow!("Chunk {} worker gagal: {}", i, e));
+                }
             }
         }
 
@@ -312,7 +366,12 @@ async fn download_one_chunk(
     progress: Arc<Mutex<Vec<u64>>>, tx: mpsc::Sender<DownloadEvent>,
     cancel: CancellationToken, task_id: &str, speed_limit_bps: u64,
 ) -> Result<()> {
-    let existing = file_size(part_path).await;
+    let mut existing = file_size(part_path).await;
+    if existing > chunk.size {
+        // Discard incompatible/corrupt partial data before retrying this range.
+        tokio::fs::remove_file(part_path).await?;
+        existing = 0;
+    }
     let actual_start = chunk.start + existing;
 
     if actual_start > chunk.end {
@@ -329,8 +388,8 @@ async fn download_one_chunk(
         .send().await
         .with_context(|| format!("Chunk {} connect", chunk.index))?;
 
-    if resp.status() != 206 && !resp.status().is_success() {
-        anyhow::bail!("Chunk {} HTTP {}", chunk.index, resp.status());
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        anyhow::bail!("Chunk {} expected HTTP 206, got {}", chunk.index, resp.status());
     }
 
     let mut file = if existing > 0 {
@@ -425,9 +484,213 @@ fn check_accept_ranges(resp: &reqwest::Response) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_filename(url: &str) -> String {
-    url::Url::parse(url).ok()
-        .and_then(|u| u.path_segments().and_then(|s| s.last()).map(String::from))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "download".to_string())
+fn file_info_from_response(
+    url: &str,
+    response: &reqwest::Response,
+    fallback_filename: &str,
+    fallback_from_query: bool,
+) -> FileInfo {
+    let header_filename = response
+        .headers()
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .and_then(content_disposition_filename);
+    let filename_from_content_disposition = header_filename.is_some();
+    let filename = header_filename.unwrap_or_else(|| fallback_filename.to_string());
+
+    FileInfo {
+        url: url.to_string(),
+        filename,
+        filename_from_content_disposition,
+        filename_from_url_query: !filename_from_content_disposition && fallback_from_query,
+        total_size: get_content_length(response),
+        accept_ranges: check_accept_ranges(response),
+    }
+}
+
+fn content_disposition_filename(header: &str) -> Option<String> {
+    let mut regular_filename = None;
+    let mut extended_filename = None;
+
+    for parameter in split_content_disposition_parameters(header).into_iter().skip(1) {
+        let Some((key, value)) = parameter.split_once('=') else { continue };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                extended_filename = unquote_header_value(value).and_then(decode_extended_filename);
+            }
+            "filename" => {
+                regular_filename = unquote_header_value(value);
+            }
+            _ => {}
+        }
+    }
+
+    extended_filename
+        .or(regular_filename)
+        .and_then(|filename| sanitize_filename(&filename))
+}
+
+fn split_content_disposition_parameters(header: &str) -> Vec<&str> {
+    let mut parameters = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (index, character) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parameters.push(header[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parameters.push(header[start..].trim());
+    parameters
+}
+
+fn unquote_header_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if !value.starts_with('"') && !value.ends_with('"') {
+        return Some(value.to_string());
+    }
+    if value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
+        return None;
+    }
+
+    let mut result = String::new();
+    let mut escaped = false;
+    for character in value[1..value.len() - 1].chars() {
+        if escaped {
+            result.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else {
+            result.push(character);
+        }
+    }
+    if escaped { None } else { Some(result) }
+}
+
+fn decode_extended_filename(value: String) -> Option<String> {
+    let (charset, value) = value.split_once('\'')?;
+    let (_, encoded_filename) = value.split_once('\'')?;
+    let decoded = percent_decode(encoded_filename)?;
+
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "utf-8" => String::from_utf8(decoded).ok(),
+        "us-ascii" => String::from_utf8(decoded).ok().filter(|s| s.is_ascii()),
+        "iso-8859-1" => Some(decoded.into_iter().map(char::from).collect()),
+        _ => None,
+    }
+}
+
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[index + 1])?;
+            let low = hex_value(bytes[index + 2])?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(decoded)
+}
+
+fn sanitize_filename(filename: &str) -> Option<String> {
+    let leaf = filename
+        .trim()
+        .rsplit(|character| character == '/' || character == '\\')
+        .next()?
+        .trim();
+    let safe: String = leaf.chars().filter(|character| !character.is_control()).collect();
+    let safe = safe.trim();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        None
+    } else {
+        Some(safe.to_string())
+    }
+}
+
+fn extract_filename(url: &str) -> (String, bool) {
+    let parsed = url::Url::parse(url).ok();
+    let query_filename = parsed.as_ref().and_then(|parsed| {
+        parsed.query_pairs().find_map(|(key, value)| {
+            if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("file_name") {
+                sanitize_filename(value.as_ref())
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(filename) = query_filename {
+        return (filename, true);
+    }
+
+    let path_filename = parsed.and_then(|parsed| {
+        let encoded = parsed.path_segments()?.last()?.to_string();
+        let decoded = percent_decode(&encoded)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or(encoded);
+        sanitize_filename(&decoded)
+    });
+
+    (path_filename.unwrap_or_else(|| "download".to_string()), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_disposition_filename, extract_filename};
+
+    #[test]
+    fn prefers_rfc5987_filename() {
+        let header = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''My%20File%20%E2%9C%93.zip";
+        assert_eq!(content_disposition_filename(header).as_deref(), Some("My File ✓.zip"));
+    }
+
+    #[test]
+    fn handles_quoted_filename_and_strips_directories() {
+        let header = "attachment; filename=\"folder\\\\report.pdf\"";
+        assert_eq!(content_disposition_filename(header).as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn prefers_explicit_filename_query_over_random_path() {
+        let (filename, from_query) =
+            extract_filename("https://example.com/8f72ab9c?filename=video%20final.mp4");
+        assert_eq!(filename, "video final.mp4");
+        assert!(from_query);
+    }
+
+    #[test]
+    fn decodes_filename_from_url_path() {
+        let (filename, from_query) = extract_filename("https://example.com/video%20final.mp4");
+        assert_eq!(filename, "video final.mp4");
+        assert!(!from_query);
+    }
 }
