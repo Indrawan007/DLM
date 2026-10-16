@@ -7,6 +7,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// Largest request accepted from a client (one JSON line).
 const MAX_REQUEST_BYTES: u64 = 8192;
@@ -29,7 +31,8 @@ pub fn socket_path() -> PathBuf {
 /// Spawn the Unix socket server.
 /// Accepts one JSON line per connection: {"url": "https://...", "filename": "optional"}
 /// (a bare URL line is also accepted). Each accepted URL is sent to `tx`.
-pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
+/// The listener stops and removes its socket file when `cancel` fires.
+pub fn spawn_socket_server(tx: mpsc::Sender<String>, cancel: CancellationToken) -> JoinHandle<()> {
     tokio::spawn(async move {
         let path = socket_path();
 
@@ -67,7 +70,11 @@ pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
         eprintln!("  🌐 Socket server: {}", path.display());
 
         loop {
-            let (stream, _) = match listener.accept().await {
+            let accepted: std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)> = tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let (stream, _) = match accepted {
                 Ok(connection) => connection,
                 Err(_) => {
                     // Avoid a busy loop when accept keeps failing (e.g. fd exhaustion).
@@ -103,7 +110,10 @@ pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
                 let _ = writer.write_all(response).await;
             });
         }
-    });
+
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    })
 }
 
 /// Extract the "url" field from a JSON object, or accept a bare URL line.
