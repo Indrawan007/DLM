@@ -1,64 +1,94 @@
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-/// Spawn clipboard monitor (wl-paste --watch)
-/// Mengirim URL yang terdeteksi ke channel
-pub fn spawn_clipboard_monitor(tx: mpsc::Sender<String>) {
+const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
+
+/// Polls the Wayland text clipboard and emits each newly copied HTTP(S) URL
+/// once. Polling avoids the line-framing and child-process lifetime issues of
+/// piping `wl-paste --watch` output into the TUI.
+pub fn spawn_clipboard_monitor(
+    tx: mpsc::Sender<String>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Cek apakah wl-paste tersedia
-        let check = Command::new("which")
-            .arg("wl-paste")
-            .output()
-            .await;
-
-        if check.is_err() || !check.unwrap().status.success() {
-            eprintln!("  ⚠ wl-paste tidak ditemukan. Clipboard monitor disabled.");
+        if !wl_paste_available() {
+            eprintln!("  ⚠ wl-paste tidak ditemukan. Clipboard monitor dinonaktifkan.");
             eprintln!("    Install: sudo pacman -S wl-clipboard");
             return;
         }
 
-        let mut child = match Command::new("wl-paste")
-            .arg("--watch")
-            .arg("sh")
-            .arg("-c")
-            .arg("wl-paste --no-newline")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("  ⚠ Gagal start clipboard monitor: {}", e);
-                return;
-            }
-        };
+        let mut last_value: Option<String> = None;
 
-        let stdout = match child.stdout.take() {
-            Some(s) => s,
-            None => return,
-        };
+        loop {
+            let value = tokio::select! {
+                _ = cancel.cancelled() => break,
+                value = read_clipboard_text() => value,
+            };
 
-        let mut reader = BufReader::new(stdout).lines();
-        let mut last_url = String::new();
-
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim().to_string();
-
-            // Filter: hanya URL http/https
-            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                continue;
+            if let Some(value) = value {
+                if last_value.as_deref() != Some(value.as_str()) {
+                    last_value = Some(value.clone());
+                    if is_http_url(&value) && tx.send(value).await.is_err() {
+                        break;
+                    }
+                }
             }
 
-            // Filter: skip jika sama dengan URL terakhir (avoid spam)
-            if trimmed == last_url {
-                continue;
-            }
-
-            last_url = trimmed.clone();
-            if tx.send(trimmed).await.is_err() {
-                break; // App closed
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(750)) => {}
             }
         }
-    });
+    })
+}
+
+async fn read_clipboard_text() -> Option<String> {
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut limited = stdout.take((MAX_CLIPBOARD_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+
+    let read_result = timeout(Duration::from_secs(2), limited.read_to_end(&mut bytes)).await;
+    if !matches!(read_result, Ok(Ok(_))) || bytes.len() > MAX_CLIPBOARD_BYTES {
+        let _ = child.kill().await;
+        return None;
+    }
+    if !child.wait().await.ok()?.success() {
+        return None;
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+fn wl_paste_available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|directory| {
+        std::fs::metadata(directory.join("wl-paste"))
+            .map(|metadata| {
+                metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn is_http_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .unwrap_or(false)
 }

@@ -1,14 +1,7 @@
-#!/bin/bash
-# DLM Native Messaging Host
-# Membaca JSON dari stdin (browser), forward ke Unix socket
+#!/bin/sh
+# Native messaging manifests point here; the Python host implements the
+# browser's 4-byte length-prefixed stdin/stdout protocol.
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$SCRIPT_DIR/dlm-host.py"
 
-SOCKET="${XDG_RUNTIME_DIR:-/tmp}/dlm.sock"
-
-while read -r length; do
-    # Chrome/Firefox kirim 4-byte length header (native endian)
-    # Untuk simplicity, baca line-based
-    read -r message
-    if [ -n "$message" ]; then
-        echo "$message" | socat - UNIX-CONNECT:"$SOCKET" 2>/dev/null
-    fi
-done

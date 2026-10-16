@@ -1,71 +1,92 @@
 use anyhow::Result;
 use crossterm::{
+    cursor::Show,
     event::{self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use futures_util::future::join_all;
 use ratatui::prelude::*;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::clipboard;
 use crate::config::Config;
 use crate::db::{Database, DbTask};
-use crate::download::{DownloadEvent, Downloader, FileInfo};
+use crate::download::{BandwidthLimiter, DownloadEvent, Downloader, FileInfo};
 use crate::notify;
 use crate::server;
 use crate::stats::Stats;
 use crate::theme::Theme;
 use crate::ui;
 
-// ═══════════════════════════════════════════
-//  STATUS (same as v0.5)
-// ═══════════════════════════════════════════
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
-    Probing, Queued, Downloading, Paused, Merging, Completed, Error(String),
+    Probing,
+    Queued,
+    Downloading,
+    Pausing,
+    Paused,
+    Merging,
+    Completed,
+    Error(String),
 }
 
 impl Status {
-    pub fn from_db(s: &str) -> Self {
-        match s {
-            "probing" => Status::Probing, "queued" => Status::Queued,
-            "downloading" => Status::Paused, "paused" => Status::Paused,
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "probing" => Status::Probing,
+            "queued" => Status::Queued,
+            "downloading" | "paused" => Status::Paused,
             "completed" => Status::Completed,
             "error" => Status::Error("Previous error".into()),
             _ => Status::Queued,
         }
     }
+
     pub fn is_active(&self) -> bool {
-        matches!(self, Status::Downloading | Status::Merging)
+        matches!(self, Status::Downloading | Status::Pausing | Status::Merging)
     }
 }
 
-// ═══════════════════════════════════════════
-//  TASK (same as v0.5)
-// ═══════════════════════════════════════════
-
 pub struct DownloadTask {
-    pub id: String, pub url: String, pub filename: String,
-    pub total_size: u64, pub downloaded: u64, pub status: Status,
-    pub num_chunks: usize, pub accept_ranges: bool,
-    pub chunk_progress: Vec<u64>, pub chunk_sizes: Vec<u64>,
-    pub speed_bps: f64, pub output_dir: PathBuf,
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub total_size: u64,
+    pub downloaded: u64,
+    pub status: Status,
+    pub num_chunks: usize,
+    pub accept_ranges: bool,
+    pub chunk_progress: Vec<u64>,
+    pub chunk_sizes: Vec<u64>,
+    pub speed_bps: f64,
+    pub output_dir: PathBuf,
     cancel_token: Option<CancellationToken>,
-    last_total: u64, last_time: Instant,
+    worker: Option<JoinHandle<()>>,
+    probe_worker: Option<JoinHandle<()>>,
+    last_total: u64,
+    last_time: Instant,
 }
 
 impl DownloadTask {
     pub fn progress(&self) -> f64 {
-        if self.total_size == 0 { return 0.0; }
-        (self.downloaded as f64 / self.total_size as f64).min(1.0)
+        if self.total_size == 0 {
+            return 0.0;
+        }
+        (self.downloaded as f64 / self.total_size as f64).clamp(0.0, 1.0)
     }
+
     pub fn eta_secs(&self) -> Option<u64> {
-        if self.speed_bps <= 100.0 || self.total_size == 0 { return None; }
+        if self.speed_bps <= 100.0 || self.total_size == 0 {
+            return None;
+        }
         Some((self.total_size.saturating_sub(self.downloaded) as f64 / self.speed_bps) as u64)
     }
     pub fn recalculate_speed(&mut self) {
@@ -79,11 +100,6 @@ impl DownloadTask {
         }
     }
 }
-
-// ═══════════════════════════════════════════
-//  APP
-// ═══════════════════════════════════════════
-
 pub struct App {
     pub tasks: Vec<DownloadTask>,
     pub selected: usize,
@@ -91,18 +107,24 @@ pub struct App {
     pub url_input: String,
     pub show_delete_confirm: bool,
     pub show_config_info: bool,
-    pub show_stats: bool,         // ★ NEW
-    pub stats: Stats,             // ★ NEW
+    pub show_stats: bool,
+    pub stats: Stats,
     pub config: Config,
-    pub theme: Theme,             // ★ NEW
+    pub theme: Theme,
     pub output_dir: PathBuf,
     db: Database,
+    bandwidth_limiter: Arc<BandwidthLimiter>,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
-    socket_rx: mpsc::Receiver<String>,  // ★ NEW
+    socket_rx: mpsc::Receiver<String>,
+    clipboard_cancel: CancellationToken,
+    clipboard_worker: Option<JoinHandle<()>>,
+    socket_cancel: CancellationToken,
+    socket_worker: Option<JoinHandle<()>>,
     should_quit: bool,
 }
+
 
 impl App {
     pub fn new() -> Result<Self> {
@@ -111,71 +133,132 @@ impl App {
         let db = Database::new()?;
         let output_dir = config.resolved_download_dir();
         std::fs::create_dir_all(&output_dir)?;
+        let bandwidth_limiter = Arc::new(BandwidthLimiter::new(config.bandwidth_limit_bps()));
 
         let (event_tx, event_rx) = mpsc::channel(512);
         let (clip_tx, clip_rx) = mpsc::channel(32);
         let (sock_tx, sock_rx) = mpsc::channel(32);
 
-        if config.clipboard_monitor {
-            clipboard::spawn_clipboard_monitor(clip_tx);
-        }
+        let clipboard_cancel = CancellationToken::new();
+        let clipboard_worker = if config.clipboard_monitor {
+            Some(clipboard::spawn_clipboard_monitor(
+                clip_tx,
+                clipboard_cancel.clone(),
+            ))
+        } else {
+            None
+        };
 
-        // ★ Socket server untuk browser extension
-        if config.socket_server {
-            server::spawn_socket_server(sock_tx);
-        }
+        let socket_cancel = CancellationToken::new();
+        let socket_worker = if config.socket_server {
+            Some(server::spawn_socket_server(
+                sock_tx,
+                socket_cancel.clone(),
+            ))
+        } else {
+            None
+        };
 
         let mut app = Self {
-            tasks: Vec::new(), selected: 0,
-            show_add_dialog: false, url_input: String::new(),
-            show_delete_confirm: false, show_config_info: false,
-            show_stats: false, stats: Stats::default(),
-            config, theme, output_dir, db,
-            event_tx, event_rx, clipboard_rx: clip_rx, socket_rx: sock_rx,
+            tasks: Vec::new(),
+            selected: 0,
+            show_add_dialog: false,
+            url_input: String::new(),
+            show_delete_confirm: false,
+            show_config_info: false,
+            show_stats: false,
+            stats: Stats::default(),
+            config,
+            theme,
+            output_dir,
+            db,
+            bandwidth_limiter,
+            event_tx,
+            event_rx,
+            clipboard_rx: clip_rx,
+            socket_rx: sock_rx,
+            clipboard_cancel,
+            clipboard_worker,
+            socket_cancel,
+            socket_worker,
             should_quit: false,
         };
 
         app.load_from_db()?;
-
-        // ★ Hyprland integration
         app.setup_hyprland();
-
         Ok(app)
     }
 
-    // ★ Hyprland: set window rules
     fn setup_hyprland(&self) {
-        if !self.config.hyprland.enabled { return; }
-
         let cfg = &self.config.hyprland;
+        if !cfg.enabled {
+            return;
+        }
 
-        // Dispatch hyprctl commands (best-effort, ignore errors)
-        let commands = vec![
-            format!("hyprctl keyword windowrulev2 float,class:^(dlm)$"),
-            format!("hyprctl keyword windowrulev2 size {},class:^(dlm)$", cfg.window_size),
-            format!("hyprctl keyword windowrulev2 center,class:^(dlm)$"),
-        ];
+        let mut rules = Vec::new();
+        if cfg.float_window {
+            rules.push("float,class:^(dlm)$".to_string());
+        }
+        if !cfg.window_size.trim().is_empty() {
+            rules.push(format!("size {},class:^(dlm)$", cfg.window_size.trim()));
+        }
+        rules.push("center,class:^(dlm)$".to_string());
+        if !cfg.workspace.trim().is_empty() {
+            rules.push(format!("workspace {},class:^(dlm)$", cfg.workspace.trim()));
+        }
 
-        for cmd in commands {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&cmd)
+        for rule in rules {
+            // Pass the rule as one argument; never interpolate configuration
+            // values through a shell.
+            let _ = std::process::Command::new("hyprctl")
+                .args(["keyword", "windowrulev2"])
+                .arg(rule)
                 .output();
         }
 
+        // Window rules affect newly created windows. Also apply the configured
+        // layout to the already-open terminal window running DLM.
+        if cfg.float_window {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "setfloating", "active"])
+                .output();
+        }
+        let size: Vec<&str> = cfg.window_size.split_whitespace().collect();
+        if let [width, height] = size.as_slice() {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "resizeactive", "exact", *width, *height])
+                .output();
+        }
+        let _ = std::process::Command::new("hyprctl")
+            .args(["dispatch", "centerwindow", "active"])
+            .output();
+        if !cfg.workspace.trim().is_empty() {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "movetoworkspace", cfg.workspace.trim(), "active"])
+                .output();
+        }
         eprintln!("  🖥️  Hyprland rules applied");
     }
 
     fn load_from_db(&mut self) -> Result<()> {
-        for dt in self.db.get_all()? {
+        for db_task in self.db.get_all()? {
             self.tasks.push(DownloadTask {
-                id: dt.id, url: dt.url, filename: dt.filename,
-                total_size: dt.total_size, downloaded: dt.downloaded,
-                status: Status::from_db(&dt.status),
-                num_chunks: dt.num_chunks, accept_ranges: dt.accept_ranges,
-                chunk_progress: vec![], chunk_sizes: vec![],
-                speed_bps: 0.0, output_dir: self.output_dir.clone(),
-                cancel_token: None, last_total: dt.downloaded,
+                id: db_task.id,
+                url: db_task.url,
+                filename: db_task.filename,
+                total_size: db_task.total_size,
+                downloaded: db_task.downloaded,
+                status: Status::from_db(&db_task.status),
+                num_chunks: db_task.num_chunks.clamp(1, 64),
+                accept_ranges: db_task.accept_ranges,
+                chunk_progress: Vec::new(),
+                chunk_sizes: Vec::new(),
+                speed_bps: 0.0,
+                output_dir: self.output_dir.clone(),
+                cancel_token: None,
+                worker: None,
+                probe_worker: None,
+                last_total: db_task.downloaded,
                 last_time: Instant::now(),
             });
         }
@@ -183,122 +266,232 @@ impl App {
     }
 
     fn active_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.status.is_active()).count()
+        self.tasks.iter().filter(|task| task.status.is_active()).count()
     }
 
-    fn add_url(&mut self, url: String) {
+    pub fn add_url(&mut self, url: String) {
+        let url = url.trim().to_string();
+        if !is_http_url(&url) {
+            eprintln!("URL tidak valid (gunakan HTTP atau HTTPS).");
+            return;
+        }
+
         let id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
-            id: id.clone(), url: url.clone(),
+            id: id.clone(),
+            url,
             filename: "probing...".to_string(),
-            total_size: 0, downloaded: 0, status: "probing".to_string(),
+            total_size: 0,
+            downloaded: 0,
+            status: "probing".to_string(),
             num_chunks: self.config.num_chunks,
-            accept_ranges: false, created_at: now,
+            accept_ranges: false,
+            created_at: chrono::Local::now().to_rfc3339(),
         };
-        let _ = self.db.insert(&db_task);
-        self.tasks.insert(0, DownloadTask {
-            id: id.clone(), url: url.clone(),
-            filename: "probing...".to_string(),
-            total_size: 0, downloaded: 0, status: Status::Probing,
-            num_chunks: self.config.num_chunks, accept_ranges: false,
-            chunk_progress: vec![], chunk_sizes: vec![],
-            speed_bps: 0.0, output_dir: self.output_dir.clone(),
-            cancel_token: None, last_total: 0, last_time: Instant::now(),
-        });
+        if let Err(error) = self.db.insert(&db_task) {
+            eprintln!("Gagal menyimpan tugas ke database: {error:#}");
+        }
+        self.tasks.insert(
+            0,
+            DownloadTask {
+                id: id.clone(),
+                url: db_task.url,
+                filename: "probing...".to_string(),
+                total_size: 0,
+                downloaded: 0,
+                status: Status::Probing,
+                num_chunks: self.config.num_chunks,
+                accept_ranges: false,
+                chunk_progress: Vec::new(),
+                chunk_sizes: Vec::new(),
+                speed_bps: 0.0,
+                output_dir: self.output_dir.clone(),
+                cancel_token: None,
+                worker: None,
+                probe_worker: None,
+                last_total: 0,
+                last_time: Instant::now(),
+            },
+        );
         self.selected = 0;
+        self.start_probe(&id);
+    }
+
+    fn start_probe(&mut self, task_id: &str) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        if !matches!(&task.status, Status::Probing | Status::Error(_)) || task.probe_worker.is_some() {
+            return;
+        }
+
+        let url = task.url.clone();
+        let task_id = task.id.clone();
+        let num_chunks = task.num_chunks;
+        let user_agent = self.config.user_agent.clone();
+        let limiter = Arc::clone(&self.bandwidth_limiter);
+        task.status = Status::Probing;
+        report_db_error("menyimpan status probing", self.db.update_status(&task_id, "probing"));
 
         let tx = self.event_tx.clone();
-        let nc = self.config.num_chunks;
-        let sl = self.config.bandwidth_limit_bps();
-        let ua = self.config.user_agent.clone();
-
-        tokio::spawn(async move {
-            let dl = match Downloader::new(nc, sl, &ua) {
-                Ok(d) => d,
-                Err(e) => {
-                    tx.send(DownloadEvent::ProbeFailed { task_id: id, error: format!("{:#}", e) }).await.ok();
+        let event_id = task_id.clone();
+        let worker = tokio::spawn(async move {
+            let downloader = match Downloader::new(num_chunks, limiter, &user_agent) {
+                Ok(downloader) => downloader,
+                Err(error) => {
+                    tx.send(DownloadEvent::ProbeFailed {
+                        task_id: event_id,
+                        error: format!("{error:#}"),
+                    })
+                    .await
+                    .ok();
                     return;
                 }
             };
-            match dl.probe(&url).await {
-                Ok(info) => { tx.send(DownloadEvent::Probed { task_id: id, info }).await.ok(); }
-                Err(e) => { tx.send(DownloadEvent::ProbeFailed { task_id: id, error: format!("{:#}", e) }).await.ok(); }
-            };
+            match downloader.probe(&url).await {
+                Ok(info) => {
+                    tx.send(DownloadEvent::Probed {
+                        task_id: event_id,
+                        info,
+                    })
+                    .await
+                    .ok();
+                }
+                Err(error) => {
+                    tx.send(DownloadEvent::ProbeFailed {
+                        task_id: event_id,
+                        error: format!("{error:#}"),
+                    })
+                    .await
+                    .ok();
+                }
+            }
         });
+        task.probe_worker = Some(worker);
     }
 
     fn try_start_download(&mut self, task_id: &str) {
         if self.active_count() >= self.config.max_concurrent {
-            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                if matches!(task.status, Status::Probing | Status::Paused) {
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                if matches!(&task.status, Status::Probing | Status::Paused | Status::Queued) {
                     task.status = Status::Queued;
-                    let _ = self.db.update_status(task_id, "queued");
+                    report_db_error("menyimpan status antrean", self.db.update_status(task_id, "queued"));
                 }
             }
             return;
         }
-        let task = match self.tasks.iter_mut().find(|t| t.id == task_id) {
-            Some(t) => t, None => return,
-        };
-        if !matches!(task.status, Status::Probing | Status::Queued | Status::Paused) { return; }
 
-        let info = FileInfo {
-            url: task.url.clone(), filename: task.filename.clone(),
-            total_size: task.total_size, accept_ranges: task.accept_ranges,
+        let (info, output_dir, num_chunks, task_id, cancel, user_agent, limiter) = {
+            let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+                return;
+            };
+            if !matches!(&task.status, Status::Probing | Status::Queued | Status::Paused) {
+                return;
+            }
+
+            let info = FileInfo {
+                url: task.url.clone(),
+                filename: task.filename.clone(),
+                total_size: task.total_size,
+                accept_ranges: task.accept_ranges,
+            };
+            let cancel = CancellationToken::new();
+            task.cancel_token = Some(cancel.clone());
+            task.status = Status::Downloading;
+            task.last_time = Instant::now();
+            task.last_total = task.downloaded;
+
+            (
+                info,
+                task.output_dir.clone(),
+                task.num_chunks.max(1),
+                task.id.clone(),
+                cancel,
+                self.config.user_agent.clone(),
+                Arc::clone(&self.bandwidth_limiter),
+            )
         };
-        let cancel = CancellationToken::new();
-        task.cancel_token = Some(cancel.clone());
-        task.status = Status::Downloading;
-        task.last_time = Instant::now();
-        task.last_total = task.downloaded;
-        let _ = self.db.update_status(task_id, "downloading");
+        report_db_error("menyimpan status unduhan", self.db.update_status(&task_id, "downloading"));
 
         let tx = self.event_tx.clone();
-        let output_dir = task.output_dir.clone();
-        let tid = task_id.to_string();
-        let nc = task.num_chunks;
-        let sl = self.config.bandwidth_limit_bps();
-        let ua = self.config.user_agent.clone();
-
-        tokio::spawn(async move {
-            let dl = match Downloader::new(nc, sl, &ua) {
-                Ok(d) => d,
-                Err(e) => {
-                    tx.send(DownloadEvent::Error { task_id: tid, msg: format!("{:#}", e) }).await.ok();
+        let worker_tx = tx.clone();
+        let worker_id = task_id.clone();
+        let worker = tokio::spawn(async move {
+            let downloader = match Downloader::new(num_chunks, limiter, &user_agent) {
+                Ok(downloader) => downloader,
+                Err(error) => {
+                    worker_tx
+                        .send(DownloadEvent::Error {
+                            task_id: worker_id,
+                            msg: format!("{error:#}"),
+                        })
+                        .await
+                        .ok();
                     return;
                 }
             };
-            if let Err(e) = dl.download(&info, &output_dir, &tid, tx.clone(), cancel).await {
-                tx.send(DownloadEvent::Error { task_id: tid, msg: format!("{:#}", e) }).await.ok();
+            if let Err(error) = downloader
+                .download(&info, &output_dir, &worker_id, tx.clone(), cancel)
+                .await
+            {
+                tx.send(DownloadEvent::Error {
+                    task_id: worker_id,
+                    msg: format!("{error:#}"),
+                })
+                .await
+                .ok();
             }
         });
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+            task.worker = Some(worker);
+        }
     }
 
     fn fill_queue(&mut self) {
         while self.active_count() < self.config.max_concurrent {
-            let next = self.tasks.iter().find(|t| t.status == Status::Queued).map(|t| t.id.clone());
-            match next { Some(id) => self.try_start_download(&id), None => break }
+            let next = self
+                .tasks
+                .iter()
+                .find(|task| task.status == Status::Queued)
+                .map(|task| task.id.clone());
+            match next {
+                Some(id) => self.try_start_download(&id),
+                None => break,
+            }
         }
     }
 
-    // ── Main Loop ──
-
     pub async fn run(&mut self) -> Result<()> {
         enable_raw_mode()?;
+        let cleanup = TerminalCleanup;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        let ids: Vec<String> = self.tasks.iter()
-            .filter(|t| t.status == Status::Paused || t.status == Status::Queued)
-            .map(|t| t.id.clone()).collect();
-        for id in ids { self.try_start_download(&id); }
+        let probing: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == Status::Probing)
+            .map(|task| task.id.clone())
+            .collect();
+        for id in probing {
+            self.start_probe(&id);
+        }
+
+        let resumable: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(&task.status, Status::Paused | Status::Queued))
+            .map(|task| task.id.clone())
+            .collect();
+        for id in resumable {
+            self.try_start_download(&id);
+        }
 
         loop {
-            terminal.draw(|f| ui::draw(f, self))?;
+            terminal.draw(|frame| ui::draw(frame, self))?;
 
             if event::poll(Duration::from_millis(30))? {
                 if let CrosstermEvent::Key(key) = event::read()? {
@@ -306,215 +499,534 @@ impl App {
                 }
             }
 
-            // Clipboard
             while let Ok(url) = self.clipboard_rx.try_recv() {
-                if self.config.clipboard_monitor {
+                if self.config.notifications {
                     notify::notify_clipboard_url(&url);
-                    self.add_url(url);
                 }
-            }
-
-            // ★ Socket (browser extension)
-            while let Ok(url) = self.socket_rx.try_recv() {
-                notify::notify_clipboard_url(&format!("🌐 {}", &url));
                 self.add_url(url);
             }
 
-            // Download events
-            let mut got = false;
-            while let Ok(ev) = self.event_rx.try_recv() {
-                self.handle_event(ev);
-                got = true;
+            while let Ok(url) = self.socket_rx.try_recv() {
+                if self.config.notifications {
+                    notify::notify_clipboard_url(&format!("🌐 {url}"));
+                }
+                self.add_url(url);
             }
-            if got {
+
+            let mut received_event = false;
+            while let Ok(event) = self.event_rx.try_recv() {
+                self.handle_event(event);
+                received_event = true;
+            }
+            if received_event {
                 for task in &mut self.tasks {
-                    if task.status.is_active() { task.recalculate_speed(); }
+                    if task.status.is_active() {
+                        task.recalculate_speed();
+                    }
                 }
             }
 
-            if self.should_quit { break; }
+            if self.should_quit {
+                break;
+            }
         }
 
-        for task in &self.tasks {
-            if let Some(token) = &task.cancel_token { token.cancel(); }
+        self.clipboard_cancel.cancel();
+        self.socket_cancel.cancel();
+        let mut workers = Vec::new();
+        for task in &mut self.tasks {
+            if let Some(token) = &task.cancel_token {
+                token.cancel();
+            }
+            if let Some(probe_worker) = task.probe_worker.take() {
+                probe_worker.abort();
+            }
+            if let Some(worker) = task.worker.take() {
+                workers.push(worker);
+            }
         }
 
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
+        if !workers.is_empty() {
+            let _ = timeout(Duration::from_secs(3), join_all(workers)).await;
+        }
+        if let Some(worker) = self.clipboard_worker.take() {
+            let _ = timeout(Duration::from_secs(1), worker).await;
+        }
+        if let Some(worker) = self.socket_worker.take() {
+            let _ = timeout(Duration::from_secs(1), worker).await;
+        }
 
-        // ★ Cleanup socket
-        let _ = std::fs::remove_file(server::socket_path());
-
+        drop(terminal);
+        drop(cleanup);
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
         Ok(())
     }
 
-    // ── Keys ──
-
     fn handle_key(&mut self, key: KeyEvent) {
-        if self.show_add_dialog { self.handle_add_dialog_key(key); return; }
-        if self.show_delete_confirm { self.handle_delete_confirm_key(key); return; }
-        if self.show_config_info { self.show_config_info = false; return; }
-        if self.show_stats { self.show_stats = false; return; } // ★ any key closes
+        if self.show_add_dialog {
+            self.handle_add_dialog_key(key);
+            return;
+        }
+        if self.show_delete_confirm {
+            self.handle_delete_confirm_key(key);
+            return;
+        }
+        if self.show_config_info {
+            self.show_config_info = false;
+            return;
+        }
+        if self.show_stats {
+            self.show_stats = false;
+            return;
+        }
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.should_quit = true,
-            KeyCode::Up | KeyCode::Char('k') => { if self.selected > 0 { self.selected -= 1; } }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.tasks.is_empty() && self.selected < self.tasks.len() - 1 { self.selected += 1; }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true
             }
-            KeyCode::Char('a') => { self.show_add_dialog = true; self.url_input.clear(); }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.tasks.is_empty() && self.selected + 1 < self.tasks.len() {
+                    self.selected += 1;
+                }
+            }
+            KeyCode::Char('a') => {
+                self.show_add_dialog = true;
+                self.url_input.clear();
+            }
             KeyCode::Char('p') => {
+                let mut start_id = None;
                 if let Some(task) = self.tasks.get_mut(self.selected) {
-                    match &task.status {
-                        Status::Downloading => {
-                            if let Some(token) = &task.cancel_token { token.cancel(); }
-                            task.status = Status::Paused; task.speed_bps = 0.0;
-                            let _ = self.db.update_status(&task.id, "paused");
+                    match task.status.clone() {
+                        Status::Downloading | Status::Merging => {
+                            if let Some(token) = &task.cancel_token {
+                                token.cancel();
+                            }
+                            task.status = Status::Pausing;
+                            report_db_error(
+                                "menyimpan status jeda",
+                                self.db.update_status(&task.id, "paused"),
+                            );
                         }
-                        Status::Paused | Status::Queued => {
-                            let id = task.id.clone(); self.try_start_download(&id);
-                        }
+                        Status::Paused | Status::Queued => start_id = Some(task.id.clone()),
                         _ => {}
                     }
                 }
+                if let Some(id) = start_id {
+                    self.try_start_download(&id);
+                }
             }
-            KeyCode::Char('d') => { if !self.tasks.is_empty() { self.show_delete_confirm = true; } }
-            KeyCode::Char('i') => { self.show_config_info = true; }
-            KeyCode::Char('s') => { // ★ Stats
-                self.stats = self.db.get_stats().unwrap_or_default();
+            KeyCode::Char('r') => self.retry_selected(),
+            KeyCode::Char('d') => {
+                if !self.tasks.is_empty() {
+                    self.show_delete_confirm = true;
+                }
+            }
+            KeyCode::Char('i') => self.show_config_info = true,
+            KeyCode::Char('s') => {
+                self.stats = match self.db.get_stats() {
+                    Ok(stats) => stats,
+                    Err(error) => {
+                        let mut stats = Stats::default();
+                        stats.error = Some(format!("{error:#}"));
+                        stats
+                    }
+                };
                 self.show_stats = true;
             }
             _ => {}
         }
     }
 
+    fn retry_selected(&mut self) {
+        let Some(task) = self.tasks.get_mut(self.selected) else {
+            return;
+        };
+        if !matches!(&task.status, Status::Error(_)) {
+            return;
+        }
+
+        let id = task.id.clone();
+        if task.filename == "probing..." {
+            task.status = Status::Probing;
+            self.start_probe(&id);
+        } else {
+            task.status = Status::Paused;
+            self.try_start_download(&id);
+        }
+    }
+
     fn handle_add_dialog_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => { self.show_add_dialog = false; self.url_input.clear(); }
+            KeyCode::Esc => {
+                self.show_add_dialog = false;
+                self.url_input.clear();
+            }
             KeyCode::Enter => {
                 let url = self.url_input.trim().to_string();
-                if url.starts_with("http://") || url.starts_with("https://") { self.add_url(url); }
-                self.show_add_dialog = false; self.url_input.clear();
+                if !url.is_empty() {
+                    self.add_url(url);
+                }
+                self.show_add_dialog = false;
+                self.url_input.clear();
             }
-            KeyCode::Backspace => { self.url_input.pop(); }
-            KeyCode::Char(c) => { self.url_input.push(c); }
+            KeyCode::Backspace => {
+                self.url_input.pop();
+            }
+            KeyCode::Char(character) => self.url_input.push(character),
             _ => {}
         }
     }
 
     fn handle_delete_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => { self.delete_selected(); self.show_delete_confirm = false; }
-            _ => { self.show_delete_confirm = false; }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.delete_selected();
+                self.show_delete_confirm = false;
+            }
+            _ => self.show_delete_confirm = false,
         }
     }
 
     fn delete_selected(&mut self) {
-        if self.selected >= self.tasks.len() { return; }
-        let task = &self.tasks[self.selected];
-        if let Some(token) = &task.cancel_token { token.cancel(); }
-        let output_path = task.output_dir.join(&task.filename);
-        for i in 0..16 { let _ = std::fs::remove_file(crate::download::part_file_path(&output_path, i)); }
-        if task.status != Status::Completed { let _ = std::fs::remove_file(&output_path); }
-        let _ = self.db.delete(&task.id);
-        self.tasks.remove(self.selected);
-        if self.selected >= self.tasks.len() && self.selected > 0 { self.selected -= 1; }
+        if self.selected >= self.tasks.len() {
+            return;
+        }
+
+        let task = self.tasks.remove(self.selected);
+        let id = task.id.clone();
+        if let Some(token) = task.cancel_token {
+            token.cancel();
+        }
+        if let Some(worker) = task.probe_worker {
+            worker.abort();
+        }
+        let output_path = task.output_dir.join(task.filename);
+        let worker = task.worker;
+        report_db_error("menghapus tugas", self.db.delete(&id));
+
+        tokio::spawn(async move {
+            if let Some(mut worker) = worker {
+                if timeout(Duration::from_secs(3), &mut worker).await.is_err() {
+                    worker.abort();
+                    let _ = worker.await;
+                }
+            }
+            let _ = crate::download::cleanup_partial_files(&output_path).await;
+        });
+
+        if self.selected >= self.tasks.len() && self.selected > 0 {
+            self.selected -= 1;
+        }
     }
 
-    // ── Events (same logic as v0.5, abbreviated) ──
+    fn unique_filename(&self, task_id: &str, requested: &str) -> String {
+        let requested = Path::new(requested)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("download");
+        let path = Path::new(requested);
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("download");
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        let extension_suffix = extension.map(|extension| format!(".{extension}")).unwrap_or_default();
+
+        for index in 0u64.. {
+            let candidate = if index == 0 {
+                requested.to_string()
+            } else {
+                format!("{stem} ({index}){extension_suffix}")
+            };
+            let used_by_task = self
+                .tasks
+                .iter()
+                .any(|task| task.id != task_id && task.filename == candidate);
+            if !used_by_task && !self.output_dir.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        unreachable!("u64 filename counter exhausted")
+    }
 
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Probed { task_id, info } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.filename = info.filename.clone();
+                let filename = self.unique_filename(&task_id, &info.filename);
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.probe_worker.take();
+                    task.filename = filename.clone();
                     task.total_size = info.total_size;
                     task.accept_ranges = info.accept_ranges;
-                    let _ = self.db.update_info(&task_id, &info.filename, info.total_size, info.accept_ranges);
+                    report_db_error(
+                        "menyimpan metadata unduhan",
+                        self.db.update_info(
+                            &task_id,
+                            &filename,
+                            info.total_size,
+                            info.accept_ranges,
+                        ),
+                    );
                 }
                 self.try_start_download(&task_id);
             }
             DownloadEvent::ProbeFailed { task_id, error } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Error(error);
-                    let _ = self.db.update_status(&task_id, "error");
+                let mut filename = String::new();
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.probe_worker.take();
+                    task.status = Status::Error(error.clone());
+                    filename = task.filename.clone();
+                    report_db_error(
+                        "menyimpan status error probe",
+                        self.db.update_status(&task_id, "error"),
+                    );
+                }
+                if self.config.notifications && !filename.is_empty() {
+                    notify::notify_download_error(&filename, &error);
                 }
             }
             DownloadEvent::Started { task_id, num_chunks } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.num_chunks = num_chunks;
-                    task.chunk_progress = vec![0; num_chunks];
-                    let cs = task.total_size / num_chunks as u64;
-                    task.chunk_sizes = (0..num_chunks).map(|i| {
-                        if i == num_chunks - 1 { task.total_size - cs * (num_chunks - 1) as u64 } else { cs }
-                    }).collect();
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.num_chunks = num_chunks.max(1);
+                    task.chunk_progress = vec![0; task.num_chunks];
+                    let chunk_size = task.total_size / task.num_chunks as u64;
+                    task.chunk_sizes = (0..task.num_chunks)
+                        .map(|index| {
+                            if index + 1 == task.num_chunks {
+                                task.total_size - chunk_size * (task.num_chunks - 1) as u64
+                            } else {
+                                chunk_size
+                            }
+                        })
+                        .collect();
+                    task.downloaded = 0;
+                    task.speed_bps = 0.0;
+                    task.last_total = 0;
+                    task.last_time = Instant::now();
                 }
             }
-            DownloadEvent::ChunkProgress { task_id, chunk_index, downloaded } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if chunk_index < task.chunk_progress.len() { task.chunk_progress[chunk_index] = downloaded; }
-                    task.downloaded = task.chunk_progress.iter().sum();
+            DownloadEvent::ChunkProgress {
+                task_id,
+                chunk_index,
+                downloaded,
+            } => {
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    if chunk_index < task.chunk_progress.len() {
+                        task.chunk_progress[chunk_index] = downloaded;
+                    }
+                    task.downloaded = task
+                        .chunk_progress
+                        .iter()
+                        .copied()
+                        .fold(0u64, u64::saturating_add);
                     if task.downloaded % 1_048_576 < 65_536 {
-                        let _ = self.db.update_progress(&task_id, task.downloaded, task.total_size);
+                        report_db_error(
+                            "menyimpan progres unduhan",
+                            self.db.update_progress(
+                                &task_id,
+                                task.downloaded,
+                                task.total_size,
+                            ),
+                        );
                     }
                 }
             }
             DownloadEvent::Merging { task_id } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Merging; task.speed_bps = 0.0;
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.status = Status::Merging;
+                    task.speed_bps = 0.0;
                 }
             }
-            DownloadEvent::Completed { task_id } => {
-                let mut fn_ = String::new(); let mut sz = String::new();
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Completed; task.speed_bps = 0.0;
-                    task.downloaded = task.total_size;
-                    fn_ = task.filename.clone(); sz = format_bytes(task.downloaded);
-                    let _ = self.db.update_status(&task_id, "completed");
-                    let _ = self.db.update_progress(&task_id, task.downloaded, task.total_size);
+            DownloadEvent::Completed {
+                task_id,
+                downloaded,
+            } => {
+                let mut filename = String::new();
+                let mut display_size = String::new();
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.status = Status::Completed;
+                    task.speed_bps = 0.0;
+                    task.downloaded = downloaded;
+                    if task.total_size == 0 {
+                        task.total_size = downloaded;
+                    }
+                    filename = task.filename.clone();
+                    display_size = format_bytes(downloaded);
+                    task.cancel_token = None;
+                    task.worker.take();
+                    report_db_error(
+                        "menyimpan status selesai",
+                        self.db.update_status(&task_id, "completed"),
+                    );
+                    report_db_error(
+                        "menyimpan progres selesai",
+                        self.db.update_progress(&task_id, downloaded, task.total_size),
+                    );
                 }
-                if self.config.notifications && !fn_.is_empty() { notify::notify_download_complete(&fn_, &sz); }
+                if self.config.notifications && !filename.is_empty() {
+                    notify::notify_download_complete(&filename, &display_size);
+                }
                 self.fill_queue();
             }
             DownloadEvent::Paused { task_id } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if task.status != Status::Paused {
-                        task.status = Status::Paused; task.speed_bps = 0.0;
-                        let _ = self.db.update_status(&task_id, "paused");
-                    }
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    task.status = Status::Paused;
+                    task.speed_bps = 0.0;
+                    task.cancel_token = None;
+                    task.worker.take();
+                    report_db_error(
+                        "menyimpan status jeda",
+                        self.db.update_status(&task_id, "paused"),
+                    );
+                    report_db_error(
+                        "menyimpan progres jeda",
+                        self.db.update_progress(&task_id, task.downloaded, task.total_size),
+                    );
                 }
                 self.fill_queue();
             }
             DownloadEvent::Error { task_id, msg } => {
-                let mut fn_ = String::new();
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if task.status != Status::Paused {
-                        fn_ = task.filename.clone(); task.status = Status::Error(msg.clone());
-                        let _ = self.db.update_status(&task_id, "error");
-                    }
+                let mut filename = String::new();
+                let mut was_pausing = false;
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                    was_pausing = task.status == Status::Pausing;
+                    task.status = if was_pausing {
+                        Status::Paused
+                    } else {
+                        filename = task.filename.clone();
+                        Status::Error(msg.clone())
+                    };
+                    task.speed_bps = 0.0;
+                    task.cancel_token = None;
+                    task.worker.take();
+                    report_db_error(
+                        "menyimpan status tugas",
+                        self.db.update_status(
+                            &task_id,
+                            if was_pausing { "paused" } else { "error" },
+                        ),
+                    );
+                    report_db_error(
+                        "menyimpan progres tugas",
+                        self.db.update_progress(&task_id, task.downloaded, task.total_size),
+                    );
                 }
-                if self.config.notifications && !fn_.is_empty() { notify::notify_download_error(&fn_, &msg); }
+                if self.config.notifications && !filename.is_empty() {
+                    notify::notify_download_error(&filename, &msg);
+                }
                 self.fill_queue();
             }
         }
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const GB: f64 = 1_073_741_824.0; const MB: f64 = 1_048_576.0; const KB: f64 = 1_024.0;
-    let b = bytes as f64;
-    if b >= GB { format!("{:.2} GB", b / GB) }
-    else if b >= MB { format!("{:.1} MB", b / MB) }
-    else if b >= KB { format!("{:.1} KB", b / KB) }
-    else { format!("{} B", bytes) }
+impl Drop for App {
+    fn drop(&mut self) {
+        self.clipboard_cancel.cancel();
+        self.socket_cancel.cancel();
+        for task in &mut self.tasks {
+            if let Some(token) = &task.cancel_token {
+                token.cancel();
+            }
+            if let Some(worker) = task.probe_worker.take() {
+                worker.abort();
+            }
+        }
+    }
 }
 
-pub fn format_speed(bps: f64) -> String {
-    if bps >= 1_048_576.0 { format!("{:.1} MB/s", bps / 1_048_576.0) }
-    else if bps >= 1_024.0 { format!("{:.1} KB/s", bps / 1_024.0) }
-    else if bps > 0.0 { format!("{:.0} B/s", bps) }
-    else { "--".to_string() }
+struct TerminalCleanup;
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+    }
+}
+
+fn report_db_error(operation: &str, result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("  ⚠ Gagal {operation}: {error:#}");
+    }
+}
+
+fn is_http_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .unwrap_or(false)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const GB: f64 = 1_073_741_824.0;
+    const MB: f64 = 1_048_576.0;
+    const KB: f64 = 1_024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.2} GiB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MiB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KiB", value / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_speed(bytes_per_second: f64) -> String {
+    if bytes_per_second >= 1_048_576.0 {
+        format!("{:.1} MiB/s", bytes_per_second / 1_048_576.0)
+    } else if bytes_per_second >= 1_024.0 {
+        format!("{:.1} KiB/s", bytes_per_second / 1_024.0)
+    } else if bytes_per_second > 0.0 {
+        format!("{:.0} B/s", bytes_per_second)
+    } else {
+        "--".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_url_validation_rejects_bad_schemes_and_missing_hosts() {
+        assert!(is_http_url("https://example.com/file.zip"));
+        assert!(is_http_url("http://127.0.0.1:8080/file"));
+        assert!(!is_http_url("ftp://example.com/file"));
+        assert!(!is_http_url("http://"));
+        assert!(!is_http_url("not a URL"));
+    }
+
+    #[test]
+    fn progress_is_clamped() {
+        let task = DownloadTask {
+            id: "test".to_string(),
+            url: "https://example.com/file".to_string(),
+            filename: "file".to_string(),
+            total_size: 10,
+            downloaded: 15,
+            status: Status::Downloading,
+            num_chunks: 1,
+            accept_ranges: false,
+            chunk_progress: vec![],
+            chunk_sizes: vec![],
+            speed_bps: 0.0,
+            output_dir: PathBuf::new(),
+            cancel_token: None,
+            worker: None,
+            probe_worker: None,
+            last_total: 0,
+            last_time: Instant::now(),
+        };
+        assert_eq!(task.progress(), 1.0);
+    }
 }

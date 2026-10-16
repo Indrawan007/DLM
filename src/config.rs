@@ -8,31 +8,22 @@ use crate::theme::ThemeConfig;
 pub struct Config {
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
-
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
-
     #[serde(default = "default_num_chunks")]
     pub num_chunks: usize,
-
     #[serde(default)]
     pub bandwidth_limit_mbps: f64,
-
     #[serde(default = "default_true")]
     pub notifications: bool,
-
     #[serde(default = "default_true")]
     pub clipboard_monitor: bool,
-
     #[serde(default = "default_true")]
     pub socket_server: bool,
-
     #[serde(default = "default_user_agent")]
     pub user_agent: String,
-
     #[serde(default)]
     pub theme: ThemeConfig,
-
     #[serde(default)]
     pub hyprland: HyprlandConfig,
 }
@@ -41,19 +32,21 @@ pub struct Config {
 pub struct HyprlandConfig {
     #[serde(default)]
     pub enabled: bool,
-
     #[serde(default = "default_workspace")]
     pub workspace: String,
-
     #[serde(default = "default_true")]
     pub float_window: bool,
-
     #[serde(default = "default_window_size")]
     pub window_size: String,
 }
 
-fn default_workspace() -> String { "special:dlm".into() }
-fn default_window_size() -> String { "900 550".into() }
+fn default_workspace() -> String {
+    "special:dlm".into()
+}
+
+fn default_window_size() -> String {
+    "900 550".into()
+}
 
 impl Default for HyprlandConfig {
     fn default() -> Self {
@@ -68,13 +61,25 @@ impl Default for HyprlandConfig {
 
 fn default_download_dir() -> String {
     dirs::download_dir()
-        .map(|p| p.join("dlm").to_string_lossy().to_string())
+        .map(|path| path.join("dlm").to_string_lossy().to_string())
         .unwrap_or_else(|| "~/Downloads/dlm".to_string())
 }
-fn default_max_concurrent() -> usize { 2 }
-fn default_num_chunks() -> usize { 4 }
-fn default_true() -> bool { true }
-fn default_user_agent() -> String { "dlm/0.6".to_string() }
+
+fn default_max_concurrent() -> usize {
+    2
+}
+
+fn default_num_chunks() -> usize {
+    4
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_user_agent() -> String {
+    "dlm/0.6".to_string()
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -96,14 +101,15 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
-        if config_path.exists() {
+        let config = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
-            Ok(toml::from_str(&content)?)
+            toml::from_str::<Config>(&content)?
         } else {
             let config = Config::default();
             config.save()?;
-            Ok(config)
-        }
+            config
+        };
+        Ok(config.normalized())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -127,18 +133,103 @@ impl Config {
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {
-        let dir = &self.download_dir;
-        if dir.starts_with("~/") {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(&dir[2..])
-        } else {
-            PathBuf::from(dir)
+        if self.download_dir == "~" {
+            return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         }
+        if let Some(relative) = self.download_dir.strip_prefix("~/") {
+            return dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(relative);
+        }
+        PathBuf::from(&self.download_dir)
     }
 
+    /// The historical config field is named `mbps`, but this value is
+    /// interpreted as mebibytes per second to match DLM's existing behavior.
     pub fn bandwidth_limit_bps(&self) -> u64 {
-        if self.bandwidth_limit_mbps <= 0.0 { 0 }
-        else { (self.bandwidth_limit_mbps * 1_048_576.0) as u64 }
+        if !self.bandwidth_limit_mbps.is_finite() || self.bandwidth_limit_mbps <= 0.0 {
+            return 0;
+        }
+        (self.bandwidth_limit_mbps * 1_048_576.0)
+            .min(u64::MAX as f64)
+            .max(1.0) as u64
+    }
+
+    fn normalized(mut self) -> Self {
+        self.max_concurrent = self.max_concurrent.clamp(1, 64);
+        self.num_chunks = self.num_chunks.clamp(1, 64);
+
+        if !self.bandwidth_limit_mbps.is_finite() || self.bandwidth_limit_mbps < 0.0 {
+            self.bandwidth_limit_mbps = 0.0;
+        }
+        if self.download_dir.trim().is_empty() {
+            self.download_dir = default_download_dir();
+        }
+        self.user_agent = self
+            .user_agent
+            .chars()
+            .filter(|character| character.is_ascii() && !character.is_ascii_control())
+            .take(256)
+            .collect();
+        if self.user_agent.trim().is_empty() {
+            self.user_agent = default_user_agent();
+        }
+
+        let size_parts: Vec<u16> = self
+            .hyprland
+            .window_size
+            .split_whitespace()
+            .filter_map(|part| part.parse::<u16>().ok())
+            .collect();
+        if size_parts.len() != 2 || size_parts.iter().any(|part| *part == 0) {
+            self.hyprland.window_size = default_window_size();
+        } else {
+            self.hyprland.window_size = format!("{} {}", size_parts[0], size_parts[1]);
+        }
+
+        let workspace: String = self
+            .hyprland
+            .workspace
+            .chars()
+            .filter(|character| {
+                let character = *character;
+                character.is_ascii_alphanumeric()
+                    || matches!(character, ':' | '_' | '-' | '.')
+            })
+            .collect();
+        self.hyprland.workspace = if workspace.is_empty() {
+            default_workspace()
+        } else {
+            workspace
+        };
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_invalid_limits_and_hyprland_values() {
+        let mut config = Config::default();
+        config.max_concurrent = 0;
+        config.num_chunks = usize::MAX;
+        config.bandwidth_limit_mbps = f64::NAN;
+        config.user_agent = "browser\r\nX-Injected: true".into();
+        config.hyprland.window_size = "900; touch /tmp/x".into();
+        config.hyprland.workspace = "special:dlm;exec evil".into();
+        let config = config.normalized();
+
+        assert_eq!(config.max_concurrent, 1);
+        assert_eq!(config.num_chunks, 64);
+        assert_eq!(config.bandwidth_limit_bps(), 0);
+
+        let mut tiny_limit = Config::default();
+        tiny_limit.bandwidth_limit_mbps = f64::MIN_POSITIVE;
+        assert_eq!(tiny_limit.bandwidth_limit_bps(), 1);
+        assert_eq!(config.user_agent, "browserX-Injected: true");
+        assert_eq!(config.hyprland.window_size, default_window_size());
+        assert_eq!(config.hyprland.workspace, "special:dlmexecevil");
     }
 }

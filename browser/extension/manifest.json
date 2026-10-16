@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
   "name": "DLM Download Manager",
-  "version": "1.0",
-  "description": "Send downloads to DLM",
-  "permissions": ["downloads", "nativeMessaging", "contextMenus"],
+  "version": "0.6.0",
+  "description": "Send links to the local DLM download manager",
+  "permissions": ["nativeMessaging", "contextMenus"],
   "background": {
-    "scripts": ["background.js"],
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "action": {
     "default_title": "Send to DLM"
