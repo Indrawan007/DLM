@@ -116,7 +116,12 @@ def main():
     if message is None:
         return 0
     try:
-        write_message(handle_message(message))
+        response = handle_message(message)
+    except Exception as error:  # never exit silently: the extension needs an answer
+        print(f"{HOST_NAME}: unexpected error: {error!r}", file=sys.stderr)
+        response = {"status": "error", "msg": f"native host error: {error}"}
+    try:
+        write_message(response)
     except (BrokenPipeError, OSError) as error:
         print(f"{HOST_NAME}: {error}", file=sys.stderr)
         return 1

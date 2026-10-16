@@ -31,8 +31,12 @@ function sendToDLM(url) {
                 console.error("DLM:", chrome.runtime.lastError.message);
                 return;
             }
-            if (!response || response.status !== "ok") {
-                console.error("DLM:", response?.msg || "No response from DLM");
+            if (response === undefined || response === null) {
+                console.error("DLM: native host returned no response. Check that the host is installed for this extension ID (browser/install.sh) and that DLM is running.");
+                return;
+            }
+            if (response.status !== "ok") {
+                console.error("DLM:", response.msg || JSON.stringify(response));
                 return;
             }
             console.info("DLM: download queued");
