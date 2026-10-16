@@ -7,18 +7,21 @@ use crossterm::{
 use ratatui::prelude::*;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::download::{DownloadEvent, Downloader, FileInfo};
 use crate::ui;
 
-// ─── App State ───
+// ═══════════════════════════════════════════
+//  APP STATE
+// ═══════════════════════════════════════════
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadStatus {
     Probing,
     Downloading,
+    Merging,
     Completed,
     Error(String),
 }
@@ -26,9 +29,21 @@ pub enum DownloadStatus {
 pub struct AppState {
     pub status: DownloadStatus,
     pub file_info: Option<FileInfo>,
-    pub downloaded: u64,
-    pub total: u64,
+    pub num_chunks: usize,
+    pub active_chunks: usize,
+
+    // Per-chunk progress: chunk_progress[i] = bytes downloaded
+    pub chunk_progress: Vec<u64>,
+
+    // Aggregate
+    pub total_size: u64,
+    pub total_downloaded: u64,
     pub speed_bps: f64,
+
+    // Speed calculation
+    last_total: u64,
+    last_time: Instant,
+
     pub output_dir: PathBuf,
 }
 
@@ -37,34 +52,57 @@ impl AppState {
         Self {
             status: DownloadStatus::Probing,
             file_info: None,
-            downloaded: 0,
-            total: 0,
+            num_chunks: 1,
+            active_chunks: 0,
+            chunk_progress: vec![0],
+            total_size: 0,
+            total_downloaded: 0,
             speed_bps: 0.0,
+            last_total: 0,
+            last_time: Instant::now(),
             output_dir,
         }
     }
 
     pub fn progress(&self) -> f64 {
-        if self.total == 0 {
+        if self.total_size == 0 {
             return 0.0;
         }
-        (self.downloaded as f64 / self.total as f64).min(1.0)
+        (self.total_downloaded as f64 / self.total_size as f64).min(1.0)
     }
 
     pub fn eta_secs(&self) -> Option<u64> {
-        if self.speed_bps <= 0.0 || self.total == 0 {
+        if self.speed_bps <= 100.0 || self.total_size == 0 {
             return None;
         }
-        let remaining = self.total.saturating_sub(self.downloaded);
+        let remaining = self.total_size.saturating_sub(self.total_downloaded);
         Some((remaining as f64 / self.speed_bps) as u64)
+    }
+
+    /// Recalculate aggregate dari per-chunk progress
+    pub fn recalculate(&mut self) {
+        self.total_downloaded = self.chunk_progress.iter().sum();
+
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_time).as_secs_f64();
+
+        if elapsed >= 0.3 {
+            let delta = self.total_downloaded.saturating_sub(self.last_total);
+            self.speed_bps = delta as f64 / elapsed;
+            self.last_total = self.total_downloaded;
+            self.last_time = now;
+        }
     }
 }
 
-// ─── App ───
+// ═══════════════════════════════════════════
+//  APP
+// ═══════════════════════════════════════════
 
 pub struct App {
     pub state: AppState,
     pub should_quit: bool,
+    num_chunks: usize,
 }
 
 impl App {
@@ -72,6 +110,7 @@ impl App {
         Self {
             state: AppState::new(output_dir),
             should_quit: false,
+            num_chunks: 4, // ← Jumlah koneksi paralel
         }
     }
 
@@ -85,15 +124,16 @@ impl App {
         terminal.clear()?;
 
         // ── Spawn download task ──
-        let (tx, mut rx) = mpsc::channel::<DownloadEvent>(32);
+        let (tx, mut rx) = mpsc::channel::<DownloadEvent>(256);
         let url = url.to_string();
         let output_dir = self.state.output_dir.clone();
+        let num_chunks = self.num_chunks;
 
         tokio::spawn(async move {
-            let downloader = match Downloader::new() {
+            let downloader = match Downloader::new(num_chunks) {
                 Ok(d) => d,
                 Err(e) => {
-                    tx.send(DownloadEvent::Error(format!("Init error: {:#}", e)))
+                    tx.send(DownloadEvent::Error(format!("{:#}", e)))
                         .await
                         .ok();
                     return;
@@ -104,18 +144,15 @@ impl App {
             let info = match downloader.probe(&url).await {
                 Ok(info) => info,
                 Err(e) => {
-                    tx.send(DownloadEvent::Error(format!("Probe gagal: {:#}", e)))
+                    tx.send(DownloadEvent::Error(format!("{:#}", e)))
                         .await
                         .ok();
                     return;
                 }
             };
 
-            let output_path = output_dir.join(&info.filename);
-            tx.send(DownloadEvent::Started(info.clone())).await.ok();
-
-            // 2. Download
-            if let Err(e) = downloader.download(&info, &output_path, tx.clone()).await {
+            // 2. Download (auto dispatch: single / chunked)
+            if let Err(e) = downloader.download(&info, &output_dir, tx.clone()).await {
                 tx.send(DownloadEvent::Error(format!("{:#}", e)))
                     .await
                     .ok();
@@ -124,19 +161,25 @@ impl App {
 
         // ── Main loop ──
         loop {
-            // Render TUI
             terminal.draw(|f| ui::draw(f, &self.state))?;
 
-            // Poll keyboard (non-blocking, max 50ms)
-            if event::poll(Duration::from_millis(50))? {
+            // Keyboard (non-blocking)
+            if event::poll(Duration::from_millis(30))? {
                 if let CrosstermEvent::Key(key) = event::read()? {
                     self.handle_key(key);
                 }
             }
 
-            // Drain semua download events
+            // Drain download events
+            let mut got_event = false;
             while let Ok(ev) = rx.try_recv() {
                 self.handle_download_event(ev);
+                got_event = true;
+            }
+
+            // Recalculate speed jika ada update
+            if got_event {
+                self.state.recalculate();
             }
 
             if self.should_quit {
@@ -144,17 +187,23 @@ impl App {
             }
         }
 
-        // ── Restore terminal ──
+        // ── Cleanup terminal ──
         disable_raw_mode()?;
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
 
-        // Print hasil ke stdout setelah TUI ditutup
         match &self.state.status {
             DownloadStatus::Completed => {
                 if let Some(info) = &self.state.file_info {
-                    println!("✅ Download selesai: {}/{}",
-                        self.state.output_dir.display(), info.filename);
+                    println!(
+                        "✅ Download selesai: {}/{}",
+                        self.state.output_dir.display(),
+                        info.filename
+                    );
+                    println!(
+                        "   Ukuran: {}",
+                        format_bytes(self.state.total_downloaded)
+                    );
                 }
             }
             DownloadStatus::Error(msg) => {
@@ -168,9 +217,7 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-            }
+            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('c')
                 if key
                     .modifiers
@@ -184,29 +231,68 @@ impl App {
 
     fn handle_download_event(&mut self, event: DownloadEvent) {
         match event {
-            DownloadEvent::Started(info) => {
-                self.state.total = info.total_size;
+            DownloadEvent::Started { info, num_chunks } => {
+                self.state.total_size = info.total_size;
                 self.state.file_info = Some(info);
+                self.state.num_chunks = num_chunks;
+                self.state.active_chunks = num_chunks;
+                self.state.chunk_progress = vec![0u64; num_chunks];
                 self.state.status = DownloadStatus::Downloading;
             }
-            DownloadEvent::Progress {
+
+            DownloadEvent::ChunkProgress {
+                chunk_index,
                 downloaded,
-                total,
-                speed_bps,
             } => {
-                self.state.downloaded = downloaded;
-                if total > 0 {
-                    self.state.total = total;
+                if chunk_index < self.state.chunk_progress.len() {
+                    self.state.chunk_progress[chunk_index] = downloaded;
                 }
-                self.state.speed_bps = speed_bps;
             }
+
+            DownloadEvent::Merging => {
+                self.state.status = DownloadStatus::Merging;
+                self.state.speed_bps = 0.0;
+            }
+
             DownloadEvent::Completed => {
                 self.state.status = DownloadStatus::Completed;
                 self.state.speed_bps = 0.0;
+                self.state.total_downloaded = self.state.total_size;
             }
+
             DownloadEvent::Error(msg) => {
                 self.state.status = DownloadStatus::Error(msg);
             }
         }
+    }
+}
+
+// ── Helper (pub untuk dipakai ui.rs) ──
+
+pub fn format_bytes(bytes: u64) -> String {
+    const GB: f64 = 1_073_741_824.0;
+    const MB: f64 = 1_048_576.0;
+    const KB: f64 = 1_024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_speed(bps: f64) -> String {
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1_024.0 {
+        format!("{:.1} KB/s", bps / 1_024.0)
+    } else if bps > 0.0 {
+        format!("{:.0} B/s", bps)
+    } else {
+        "-- B/s".to_string()
     }
 }
