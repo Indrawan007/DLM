@@ -27,15 +27,18 @@ pub fn spawn_clipboard_monitor(
         let mut last_value: Option<String> = None;
 
         loop {
-            let value = tokio::select! {
+            // Explicit annotations: rust-analyzer cannot always infer the
+            // output type of tokio::select! and reports bogus mismatches.
+            let value: Option<String> = tokio::select! {
                 _ = cancel.cancelled() => break,
                 value = read_clipboard_text() => value,
             };
 
             if let Some(value) = value {
                 if last_value.as_deref() != Some(value.as_str()) {
-                    last_value = Some(value.clone());
-                    if is_http_url(&value) && tx.send(value).await.is_err() {
+                    let candidate: String = value.clone();
+                    last_value = Some(value);
+                    if is_http_url(&candidate) && tx.send(candidate).await.is_err() {
                         break;
                     }
                 }

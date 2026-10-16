@@ -318,7 +318,14 @@ impl Downloader {
         cancel: CancellationToken,
     ) -> Result<()> {
         let part_path = part_file_path(output_path, 0);
-        let mut existing = file_size(&part_path).await;
+        // Without range support the body can only be fetched from byte zero, so
+        // any existing partial data is discarded below (File::create) and must
+        // not be reported as progress.
+        let mut existing = if info.accept_ranges {
+            file_size(&part_path).await
+        } else {
+            0
+        };
 
         if info.total_size > 0 && existing > info.total_size {
             truncate_file(&part_path).await?;
@@ -808,9 +815,24 @@ async fn merge_chunks(
 async fn promote_file(source: &Path, destination: &Path) -> Result<()> {
     // A hard link is atomic and fails if the destination already exists, so a
     // completed download cannot silently replace a user's existing file.
-    tokio::fs::hard_link(source, destination)
-        .await
-        .with_context(|| format!("Tidak dapat menyimpan file ke {}", destination.display()))?;
+    match tokio::fs::hard_link(source, destination).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("File tujuan sudah ada: {}", destination.display());
+        }
+        Err(_) => {
+            // Some filesystems (FAT/exFAT/NTFS mounts, certain network shares)
+            // do not support hard links. Fall back to a rename that still
+            // refuses to overwrite an existing file.
+            if tokio::fs::try_exists(destination).await.unwrap_or(true) {
+                anyhow::bail!("File tujuan sudah ada: {}", destination.display());
+            }
+            tokio::fs::rename(source, destination)
+                .await
+                .with_context(|| format!("Tidak dapat menyimpan file ke {}", destination.display()))?;
+            return Ok(());
+        }
+    }
     let _ = tokio::fs::remove_file(source).await;
     Ok(())
 }

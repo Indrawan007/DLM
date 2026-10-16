@@ -14,6 +14,8 @@ pub struct Stats {
     pub largest_size: u64,
     pub today_downloads: u64,
     pub today_bytes: u64,
+    /// Set when statistics could not be loaded from the database.
+    pub error: Option<String>,
 }
 
 impl Default for Stats {
@@ -29,6 +31,7 @@ impl Default for Stats {
             largest_size: 0,
             today_downloads: 0,
             today_bytes: 0,
+            error: None,
         }
     }
 }
@@ -109,6 +112,7 @@ impl Database {
             largest_size,
             today_downloads,
             today_bytes,
+            error: None,
         })
     }
 }

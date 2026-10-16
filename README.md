@@ -35,7 +35,7 @@ Use `dlm --help` for the command-line summary.
 - Configuration: `${XDG_CONFIG_HOME:-~/.config}/dlm/config.toml`
 - Download history: `${XDG_CONFIG_HOME:-~/.config}/dlm/dlm.db`
 - Downloads: the configured `download_dir` (default: `~/Downloads/dlm`)
-- Browser socket: `$XDG_RUNTIME_DIR/dlm.sock`; when no runtime directory is set, DLM uses `${XDG_CACHE_HOME:-~/.cache}/dlm/dlm.sock`.
+- Browser socket: `$DLM_SOCKET` if set; otherwise `$XDG_RUNTIME_DIR/dlm.sock`; when no runtime directory is set, DLM uses `${XDG_CACHE_HOME:-~/.cache}/dlm/dlm.sock`. The socket is owner-only (`0600`).
 
 The application creates a default configuration on first launch. `max_concurrent` and `num_chunks` are normalized to safe ranges. The legacy `bandwidth_limit_mbps` setting is interpreted as **MiB/s**; `0` means unlimited. The configured limit is shared across concurrent downloads.
 

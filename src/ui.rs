@@ -1,5 +1,5 @@
 use ratatui::{prelude::*, widgets::*};
-use crate::app::{format_bytes, format_speed, App, Status};
+use crate::app::{format_bytes, format_speed, truncate_chars, App, Status};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let t = &app.theme;
@@ -21,7 +21,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let active = app.tasks.iter().filter(|t| t.status.is_active()).count();
     let bw = if app.config.bandwidth_limit_mbps > 0.0 {
-        format!(" | {:.1}MB/s", app.config.bandwidth_limit_mbps)
+        format!(" | {:.1}MiB/s", app.config.bandwidth_limit_mbps)
     } else { String::new() };
 
     frame.render_widget(
@@ -57,7 +57,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
         let icon = match &task.status {
             Status::Probing => "🔍", Status::Queued => "⏳",
             Status::Downloading => "⏬", Status::Paused => "⏸ ",
-            Status::Merging => "🔧", Status::Completed => "✅",
+            Status::Pausing => "⏸ ", Status::Merging => "🔧", Status::Completed => "✅",
             Status::Error(_) => "❌",
         };
         let pct = if task.total_size > 0 { format!("{:>5.1}%", task.progress() * 100.0) }
@@ -66,8 +66,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
             format!("{}/{}", format_bytes(task.downloaded), format_bytes(task.total_size))
         } else { format_bytes(task.downloaded) };
         let speed = if task.status.is_active() { format_speed(task.speed_bps) } else { "--".to_string() };
-        let name = if task.filename.len() > 30 { format!("{}...", &task.filename[..27]) }
-                   else { task.filename.clone() };
+        let name = truncate_chars(&task.filename, 30);
         let line = format!(" {} {:<30}  {}  {:>14}  {:>8}", icon, name, pct, size, speed);
         let style = if i == app.selected {
             Style::default().fg(Color::White).bg(t.selected_bg).add_modifier(Modifier::BOLD)
@@ -102,7 +101,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    let url = if task.url.len() > 60 { format!("{}...", &task.url[..57]) } else { task.url.clone() };
+    let url = truncate_chars(&task.url, 60);
     frame.render_widget(Paragraph::new(format!(" 🔗 {}", url)).style(Style::default().fg(t.muted)), rows[0]);
 
     let progress = task.progress();
@@ -133,7 +132,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         for i in 0..task.num_chunks {
             let d = task.chunk_progress.get(i).copied().unwrap_or(0);
             let s = task.chunk_sizes.get(i).copied().unwrap_or(1);
-            let pct = if s > 0 { d as f64 / s as f64 } else { 0.0 };
+            let pct = if s > 0 { (d as f64 / s as f64).clamp(0.0, 1.0) } else { 0.0 };
             let filled = (pct * 10.0) as usize;
             line.push_str(&format!(" C{}[{}{}] {:>3.0}%", i, "█".repeat(filled), "░".repeat(10-filled), pct*100.0));
         }
@@ -216,7 +215,7 @@ fn draw_stats(frame: &mut Frame, app: &App) {
     frame.render_widget(block, area);
 
     let s = &app.stats;
-    let lines = vec![
+    let mut lines = vec![
         format!("  Total Downloads : {}", s.total_downloads),
         format!("  ✅ Completed    : {}", s.completed),
         format!("  ❌ Failed       : {}", s.failed),
@@ -230,6 +229,9 @@ fn draw_stats(frame: &mut Frame, app: &App) {
         String::new(),
         "  [any key] Close".into(),
     ];
+    if let Some(error) = &s.error {
+        lines.insert(0, format!("  ⚠ Gagal memuat statistik: {error}"));
+    }
     frame.render_widget(Paragraph::new(lines.join("\n")).style(Style::default().fg(Color::White)), inner);
 }
 
