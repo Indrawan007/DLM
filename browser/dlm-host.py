@@ -20,23 +20,80 @@ MAX_MESSAGE = 1024 * 1024  # 1 MB, batas keamanan ukuran pesan browser
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
 
 
-def socket_path():
-    """Samakan prioritas dengan socket_path() di src/server.rs."""
+def candidate_socket_paths():
+    """Daftar kandidat path socket DLM, diurutkan dari yang paling mungkin.
+
+    TUI bisa memakai XDG_RUNTIME_DIR (mis. /run/user/<uid>) atau cache dir,
+    dan lingkungan browser (tempat native host dijalankan) kadang tidak
+    mewarisi variabel XDG_*. Mencoba semua kandidat membuat koneksi jauh
+    lebih andal.
+    """
+    paths = []
     override = os.environ.get("DLM_SOCKET_PATH")
     if override:
-        return override
+        paths.append(override)
+
+    disc = discovery_socket_path()
+    if disc:
+        paths.append(disc)
+
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
-        return os.path.join(runtime, "dlm.sock")
+        paths.append(os.path.join(runtime, "dlm.sock"))
+
+    # Fallback umum untuk session desktop (meskipun env tidak diwariskan).
+    try:
+        paths.append("/run/user/%d/dlm.sock" % os.getuid())
+    except Exception:
+        pass
+
     cache = os.environ.get("XDG_CACHE_HOME")
     if not cache:
         home = os.path.expanduser("~")
         if home and home != "/":
             cache = os.path.join(home, ".cache")
     if cache:
-        return os.path.join(cache, "dlm.sock")
-    return "/tmp/dlm.sock"
+        paths.append(os.path.join(cache, "dlm.sock"))
 
+    paths.append("/tmp/dlm.sock")
+
+    # Hilangkan duplikat sambil mempertahankan urutan.
+    seen = set()
+    result = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            result.append(p)
+    return result
+
+
+def discovery_socket_path():
+    """Baca path socket yang ditulis TUI (jika ada)."""
+    config = os.environ.get("XDG_CONFIG_HOME")
+    if not config:
+        home = os.path.expanduser("~")
+        if home and home != "/":
+            config = os.path.join(home, ".config")
+    if not config:
+        return None
+    p = os.path.join(config, "dlm", "socket.path")
+    try:
+        with open(p, "r") as f:
+            val = f.read().strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return None
+
+
+def socket_path():
+    """Path utama (untuk kompatibilitas)."""
+    cands = candidate_socket_paths()
+    disc = discovery_socket_path()
+    if disc and disc not in cands:
+        cands.insert(0, disc)
+    return cands[0] if cands else "/tmp/dlm.sock"
 
 def read_message():
     """Baca satu pesan native messaging dari browser.
@@ -67,20 +124,41 @@ def send_message(obj):
 
 def forward_to_dlm(url):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(TIMEOUT)
-    try:
-        sock.connect(socket_path())
-        request = (json.dumps({"url": url}) + "\n").encode("utf-8")
-        sock.sendall(request)
-        reader = sock.makefile("rb")
-        line = reader.readline(64 * 1024)
-        if not line:
-            return {"status": "error", "msg": "DLM tidak mengirim respons"}
-        response = json.loads(line.decode("utf-8", "replace").strip())
-        return response if isinstance(response, dict) else {"status": "ok"}
-    finally:
-        sock.close()
+    last_error = None
+    for path in candidate_socket_paths():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(TIMEOUT)
+        try:
+            sock.connect(path)
+            request = (json.dumps({"url": url}) + "\n").encode("utf-8")
+            sock.sendall(request)
+            reader = sock.makefile("rb")
+            line = reader.readline(64 * 1024)
+            if not line:
+                return {"status": "error", "msg": "DLM tidak mengirim respons"}
+            response = json.loads(line.decode("utf-8", "replace").strip())
+            return response if isinstance(response, dict) else {"status": "ok"}
+        except Exception as e:
+            last_error = e
+            try:
+                sock.close()
+            except Exception:
+                pass
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    # Tidak ada socket yang bisa dihubungi.
+    if isinstance(last_error, FileNotFoundError):
+        return {"status": "error", "msg": "aplikasi DLM tidak berjalan (socket tidak ditemukan)"}
+    if isinstance(last_error, ConnectionRefusedError):
+        return {"status": "error", "msg": "aplikasi DLM tidak merespons (koneksi ditolak)"}
+    if isinstance(last_error, socket.timeout):
+        return {"status": "error", "msg": "aplikasi DLM tidak merespons (timeout)"}
+    return {"status": "error", "msg": str(last_error) if last_error else "socket tidak ditemukan"}
 
 
 def describe_os_error(e):

@@ -498,6 +498,9 @@ impl App {
 
         // ★ Cleanup socket
         let _ = std::fs::remove_file(server::socket_path());
+        if let Some(cfg) = dirs::config_dir() {
+            let _ = std::fs::remove_file(cfg.join("dlm").join("socket.path"));
+        }
 
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
         Ok(())

@@ -221,6 +221,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
         format!("  🔔 Notify    : {}", cfg.notifications),
         format!("  📋 Clipboard : {}", cfg.clipboard_monitor),
         format!("  🌐 Socket    : {}", cfg.socket_server),
+        format!("  🔌 Socket path: {}", crate::server::socket_path().display()),
         format!("  🖥️  Hyprland  : {}", cfg.hyprland.enabled),
         String::new(),
         "  [any key] Close".into(),

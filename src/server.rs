@@ -41,6 +41,14 @@ pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
 
         eprintln!("  🌐 Socket server: {}", path.display());
 
+        // Tulis path socket ke file penemuan agar native host (browser)
+        // bisa menemukan socket meskipun env XDG berbeda.
+        if let Some(cfg) = dirs::config_dir() {
+            let disc_dir = cfg.join("dlm");
+            let _ = std::fs::create_dir_all(&disc_dir);
+            let _ = std::fs::write(disc_dir.join("socket.path"), path.display().to_string());
+        }
+
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(s) => s,
@@ -65,15 +73,18 @@ pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
                             let _ = writer
                                 .write_all(b"{\"status\":\"ok\"}\n")
                                 .await;
+                            let _ = writer.flush().await;
                         } else {
                             let _ = writer
                                 .write_all(b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n")
                                 .await;
+                            let _ = writer.flush().await;
                         }
                     } else {
                         let _ = writer
                             .write_all(b"{\"status\":\"error\",\"msg\":\"no url\"}\n")
                             .await;
+                        let _ = writer.flush().await;
                     }
                 }
             });

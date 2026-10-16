@@ -29,6 +29,10 @@ echo "  ✓ host script: $HOST_PATH"
 #    $HOME/relative path tidak diterima Chrome maupun Firefox).
 install_manifest() {
     local target_dir="$1" template="$2"
+    if [ ! -f "$SCRIPT_DIR/$template" ]; then
+        echo "  ⚠ template $template tidak ditemukan, lewati"
+        return 0
+    fi
     mkdir -p "$target_dir"
     sed "s|@DLM_HOST_PATH@|$HOST_PATH|" "$SCRIPT_DIR/$template" \
         > "$target_dir/$HOST_NAME.json"
