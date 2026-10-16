@@ -1,70 +1,142 @@
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyEvent},
+    event::{self, Event as CrosstermEvent, KeyCode, KeyEvent},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::config::Config;
-use crate::download::engine::{DownloadEngine, DownloadEvent};
-use crate::download::task::{DownloadTask, Status};
-use crate::event::{Event, EventHandler};
+use crate::download::{DownloadEvent, Downloader, FileInfo};
 use crate::ui;
 
+// ─── App State ───
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadStatus {
+    Probing,
+    Downloading,
+    Completed,
+    Error(String),
+}
+
+pub struct AppState {
+    pub status: DownloadStatus,
+    pub file_info: Option<FileInfo>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed_bps: f64,
+    pub output_dir: PathBuf,
+}
+
+impl AppState {
+    pub fn new(output_dir: PathBuf) -> Self {
+        Self {
+            status: DownloadStatus::Probing,
+            file_info: None,
+            downloaded: 0,
+            total: 0,
+            speed_bps: 0.0,
+            output_dir,
+        }
+    }
+
+    pub fn progress(&self) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.downloaded as f64 / self.total as f64).min(1.0)
+    }
+
+    pub fn eta_secs(&self) -> Option<u64> {
+        if self.speed_bps <= 0.0 || self.total == 0 {
+            return None;
+        }
+        let remaining = self.total.saturating_sub(self.downloaded);
+        Some((remaining as f64 / self.speed_bps) as u64)
+    }
+}
+
+// ─── App ───
+
 pub struct App {
-    pub config: Config,
-    pub tasks: Vec<DownloadTask>,
-    pub list_state: ratatui::widgets::ListState,
-    pub engine: DownloadEngine,
+    pub state: AppState,
     pub should_quit: bool,
 }
 
 impl App {
-    pub async fn new(config: Config) -> Result<Self> {
-        let temp_dir = config.download_dir.join(".dlm_tmp");
-        let engine = DownloadEngine::new(temp_dir)?;
-
-        Ok(Self {
-            config,
-            tasks: Vec::new(),
-            list_state: ratatui::widgets::ListState::default(),
-            engine,
+    pub fn new(output_dir: PathBuf) -> Self {
+        Self {
+            state: AppState::new(output_dir),
             should_quit: false,
-        })
+        }
     }
 
-    pub async fn run(&mut self) -> Result<()> {
-        // Setup terminal
+    pub async fn run(&mut self, url: &str) -> Result<()> {
+        // ── Setup terminal ──
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(stdout, EnterAlternateScreen)?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
 
-        let mut events = EventHandler::new(Duration::from_millis(100));
-        let (dl_tx, mut dl_rx) = mpsc::channel::<DownloadEvent>(100);
+        // ── Spawn download task ──
+        let (tx, mut rx) = mpsc::channel::<DownloadEvent>(32);
+        let url = url.to_string();
+        let output_dir = self.state.output_dir.clone();
 
+        tokio::spawn(async move {
+            let downloader = match Downloader::new() {
+                Ok(d) => d,
+                Err(e) => {
+                    tx.send(DownloadEvent::Error(format!("Init error: {:#}", e)))
+                        .await
+                        .ok();
+                    return;
+                }
+            };
+
+            // 1. Probe
+            let info = match downloader.probe(&url).await {
+                Ok(info) => info,
+                Err(e) => {
+                    tx.send(DownloadEvent::Error(format!("Probe gagal: {:#}", e)))
+                        .await
+                        .ok();
+                    return;
+                }
+            };
+
+            let output_path = output_dir.join(&info.filename);
+            tx.send(DownloadEvent::Started(info.clone())).await.ok();
+
+            // 2. Download
+            if let Err(e) = downloader.download(&info, &output_path, tx.clone()).await {
+                tx.send(DownloadEvent::Error(format!("{:#}", e)))
+                    .await
+                    .ok();
+            }
+        });
+
+        // ── Main loop ──
         loop {
-            // ── Render ──
-            terminal.draw(|f| ui::draw(f, self))?;
+            // Render TUI
+            terminal.draw(|f| ui::draw(f, &self.state))?;
 
-            // ── Handle events ──
-            tokio::select! {
-                Some(event) = events.next() => {
-                    match event {
-                        Event::Key(key) => self.handle_key(key, dl_tx.clone()).await?,
-                        Event::Tick => { /* update speed calculations, etc */ }
-                        Event::Quit => self.should_quit = true,
-                        _ => {}
-                    }
+            // Poll keyboard (non-blocking, max 50ms)
+            if event::poll(Duration::from_millis(50))? {
+                if let CrosstermEvent::Key(key) = event::read()? {
+                    self.handle_key(key);
                 }
-                Some(dl_event) = dl_rx.recv() => {
-                    self.handle_download_event(dl_event);
-                }
+            }
+
+            // Drain semua download events
+            while let Ok(ev) = rx.try_recv() {
+                self.handle_download_event(ev);
             }
 
             if self.should_quit {
@@ -72,84 +144,69 @@ impl App {
             }
         }
 
-        // Restore terminal
+        // ── Restore terminal ──
         disable_raw_mode()?;
-        execute!(
-            terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        )?;
+        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
+
+        // Print hasil ke stdout setelah TUI ditutup
+        match &self.state.status {
+            DownloadStatus::Completed => {
+                if let Some(info) = &self.state.file_info {
+                    println!("✅ Download selesai: {}/{}",
+                        self.state.output_dir.display(), info.filename);
+                }
+            }
+            DownloadStatus::Error(msg) => {
+                eprintln!("❌ Error: {}", msg);
+            }
+            _ => {}
+        }
 
         Ok(())
     }
 
-    fn handle_key(
-        &mut self,
-        key: KeyEvent,
-        _dl_tx: mpsc::Sender<DownloadEvent>,
-    ) -> Result<()> {
+    fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('a') => {
-                // TODO: Buka dialog "Add URL"
-                // self.show_add_dialog = true;
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.should_quit = true;
             }
-            KeyCode::Char('p') => {
-                // TODO: Pause selected download
-            }
-            KeyCode::Char('r') => {
-                // TODO: Resume selected download
-            }
-            KeyCode::Char('d') => {
-                // TODO: Delete selected download
-            }
-            KeyCode::Up => {
-                let i = self.list_state.selected().unwrap_or(0).saturating_sub(1);
-                self.list_state.select(Some(i));
-            }
-            KeyCode::Down => {
-                let i = self.list_state.selected().unwrap_or(0) + 1;
-                if i < self.tasks.len() {
-                    self.list_state.select(Some(i));
-                }
+            KeyCode::Char('c')
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                self.should_quit = true;
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn handle_download_event(&mut self, event: DownloadEvent) {
         match event {
+            DownloadEvent::Started(info) => {
+                self.state.total = info.total_size;
+                self.state.file_info = Some(info);
+                self.state.status = DownloadStatus::Downloading;
+            }
             DownloadEvent::Progress {
-                task_id,
                 downloaded,
+                total,
                 speed_bps,
             } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.downloaded = downloaded;
-                    task.speed_bps = speed_bps;
+                self.state.downloaded = downloaded;
+                if total > 0 {
+                    self.state.total = total;
                 }
+                self.state.speed_bps = speed_bps;
             }
-            DownloadEvent::Finished { task_id } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Completed;
-                    task.speed_bps = 0.0;
-                }
-                // Kirim notifikasi desktop
-                if let Some(task) = self.tasks.iter().find(|t| t.id == task_id) {
-                    let _ = notify_rust::Notification::new()
-                        .summary("Download Selesai")
-                        .body(&task.filename)
-                        .show();
-                }
+            DownloadEvent::Completed => {
+                self.state.status = DownloadStatus::Completed;
+                self.state.speed_bps = 0.0;
             }
-            DownloadEvent::Error { task_id, message } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = Status::Failed(message);
-                }
+            DownloadEvent::Error(msg) => {
+                self.state.status = DownloadStatus::Error(msg);
             }
-            _ => {}
         }
     }
 }
