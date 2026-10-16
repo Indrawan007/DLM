@@ -39,6 +39,8 @@ Use `dlm --help` for the command-line summary.
 
 The application creates a default configuration on first launch. `max_concurrent` and `num_chunks` are normalized to safe ranges. The legacy `bandwidth_limit_mbps` setting is interpreted as **MiB/s**; `0` means unlimited. The configured limit is shared across concurrent downloads.
 
+Failed downloads (network errors, server errors, or workers that stop unexpectedly) are retried automatically: `max_retries` (default `3`, `0` disables) attempts with exponential backoff starting at `retry_delay_secs` (default `5`, capped at 300 s). Pausing or removing a task never triggers a retry. Pressing `r` retries immediately and resets the counter. Automatic retries are not restored after restarting DLM; press `r` on tasks that stayed in error.
+
 Clipboard monitoring requires `wl-paste` from `wl-clipboard`. It can be disabled with `clipboard_monitor = false`. Desktop notifications can be disabled with `notifications = false`.
 
 ## Browser extension

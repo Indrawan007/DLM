@@ -20,6 +20,12 @@ pub struct Config {
     pub clipboard_monitor: bool,
     #[serde(default = "default_true")]
     pub socket_server: bool,
+    /// Automatic retries after a failed download (0 disables retries).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    /// Base delay before the first automatic retry; doubles on each attempt.
+    #[serde(default = "default_retry_delay_secs")]
+    pub retry_delay_secs: u64,
     #[serde(default = "default_user_agent")]
     pub user_agent: String,
     #[serde(default)]
@@ -77,6 +83,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_retries() -> u32 {
+    3
+}
+
+fn default_retry_delay_secs() -> u64 {
+    5
+}
+
 fn default_user_agent() -> String {
     "dlm/0.6".to_string()
 }
@@ -91,6 +105,8 @@ impl Default for Config {
             notifications: true,
             clipboard_monitor: true,
             socket_server: true,
+            max_retries: default_max_retries(),
+            retry_delay_secs: default_retry_delay_secs(),
             user_agent: default_user_agent(),
             theme: ThemeConfig::default(),
             hyprland: HyprlandConfig::default(),
@@ -158,6 +174,8 @@ impl Config {
     fn normalized(mut self) -> Self {
         self.max_concurrent = self.max_concurrent.clamp(1, 64);
         self.num_chunks = self.num_chunks.clamp(1, 64);
+        self.max_retries = self.max_retries.min(20);
+        self.retry_delay_secs = self.retry_delay_secs.clamp(1, 3600);
 
         if !self.bandwidth_limit_mbps.is_finite() || self.bandwidth_limit_mbps < 0.0 {
             self.bandwidth_limit_mbps = 0.0;

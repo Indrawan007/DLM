@@ -26,6 +26,9 @@ use crate::stats::Stats;
 use crate::theme::Theme;
 use crate::ui;
 
+/// Upper bound for the backoff between automatic retries.
+const MAX_RETRY_DELAY_SECS: u64 = 300;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Probing,
@@ -73,6 +76,10 @@ pub struct DownloadTask {
     probe_worker: Option<JoinHandle<()>>,
     last_total: u64,
     last_time: Instant,
+    /// Automatic retries already scheduled for this task.
+    pub retry_count: u32,
+    /// When the next automatic retry should start, if one is pending.
+    pub retry_at: Option<Instant>,
 }
 
 impl DownloadTask {
@@ -260,6 +267,8 @@ impl App {
                 probe_worker: None,
                 last_total: db_task.downloaded,
                 last_time: Instant::now(),
+                retry_count: 0,
+                retry_at: None,
             });
         }
         Ok(())
@@ -311,6 +320,8 @@ impl App {
                 probe_worker: None,
                 last_total: 0,
                 last_time: Instant::now(),
+                retry_count: 0,
+                retry_at: None,
             },
         );
         self.selected = 0;
@@ -537,6 +548,7 @@ impl App {
                 received_event = true;
             }
             self.recover_stalled_workers(finished_workers);
+            self.process_scheduled_retries();
             if received_event {
                 for task in &mut self.tasks {
                     if task.status.is_active() {
@@ -671,6 +683,8 @@ impl App {
         }
 
         let id = task.id.clone();
+        task.retry_count = 0;
+        task.retry_at = None;
         if task.filename == "probing..." {
             task.status = Status::Probing;
             self.start_probe(&id);
@@ -776,6 +790,52 @@ impl App {
         unreachable!("u64 filename counter exhausted")
     }
 
+    /// Schedules an automatic retry with exponential backoff. Returns false when
+    /// retries are exhausted or disabled, in which case the failure is final.
+    fn schedule_retry(&mut self, task_id: &str) -> bool {
+        let max_retries = self.config.max_retries;
+        let base_delay = self.config.retry_delay_secs;
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return false;
+        };
+        if task.retry_count >= max_retries {
+            return false;
+        }
+        task.retry_count += 1;
+        let factor = 1u64 << (task.retry_count - 1).min(8);
+        let delay = base_delay.saturating_mul(factor).min(MAX_RETRY_DELAY_SECS);
+        task.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+        true
+    }
+
+    /// Starts tasks whose automatic retry time has arrived.
+    fn process_scheduled_retries(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| task.retry_at.is_some_and(|at| at <= now))
+            .map(|task| task.id.clone())
+            .collect();
+        for id in due {
+            let mut probe = false;
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                task.retry_at = None;
+                if task.filename == "probing..." {
+                    task.status = Status::Probing;
+                    probe = true;
+                } else {
+                    task.status = Status::Paused;
+                }
+            }
+            if probe {
+                self.start_probe(&id);
+            } else {
+                self.try_start_download(&id);
+            }
+        }
+    }
+
     /// A worker that panicked (or otherwise exited without sending a terminal
     /// event) would leave its task active forever and hold a concurrency slot.
     /// Mark such tasks as failed so the queue keeps moving.
@@ -810,7 +870,8 @@ impl App {
                 "menyimpan status error worker",
                 self.db.update_status(&id, "error"),
             );
-            if self.config.notifications {
+            let retrying = self.schedule_retry(&id);
+            if self.config.notifications && !retrying {
                 notify::notify_download_error(&filename, MESSAGE);
             }
             self.fill_queue();
@@ -849,7 +910,8 @@ impl App {
                         self.db.update_status(&task_id, "error"),
                     );
                 }
-                if self.config.notifications && !filename.is_empty() {
+                let retrying = !filename.is_empty() && self.schedule_retry(&task_id);
+                if self.config.notifications && !filename.is_empty() && !retrying {
                     notify::notify_download_error(&filename, &error);
                 }
             }
@@ -982,7 +1044,8 @@ impl App {
                         self.db.update_progress(&task_id, task.downloaded, task.total_size),
                     );
                 }
-                if self.config.notifications && !filename.is_empty() {
+                let retrying = !filename.is_empty() && self.schedule_retry(&task_id);
+                if self.config.notifications && !filename.is_empty() && !retrying {
                     notify::notify_download_error(&filename, &msg);
                 }
                 self.fill_queue();
@@ -1099,6 +1162,8 @@ mod tests {
             probe_worker: None,
             last_total: 0,
             last_time: Instant::now(),
+                retry_count: 0,
+                retry_at: None,
         };
         assert_eq!(task.progress(), 1.0);
     }

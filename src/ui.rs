@@ -109,7 +109,16 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         Status::Probing => "  Probing...  ".into(), Status::Queued => "  Queued  ".into(),
         Status::Paused => format!("  {:.1}% PAUSED  ", progress * 100.0),
         Status::Completed => "  100%  ".into(),
-        Status::Error(e) => format!("  ERROR: {}  ", e),
+        Status::Error(e) => match task.retry_at {
+            Some(at) => format!(
+                "  ERROR: {} — retry {}/{} in {}s  ",
+                e,
+                task.retry_count,
+                app.config.max_retries,
+                at.saturating_duration_since(std::time::Instant::now()).as_secs()
+            ),
+            None => format!("  ERROR: {}  ", e),
+        },
         _ => format!("  {:.1}%  ", progress * 100.0),
     };
     let color = match &task.status {
@@ -194,6 +203,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
         format!("  🔀 Concurrent: {}", cfg.max_concurrent),
         format!("  📦 Chunks    : {}", cfg.num_chunks),
         format!("  📊 BW Limit  : {}", bw),
+        format!("  🔁 Retry     : {}x, base {}s", cfg.max_retries, cfg.retry_delay_secs),
         format!("  🔔 Notify    : {}", cfg.notifications),
         format!("  📋 Clipboard : {}", cfg.clipboard_monitor),
         format!("  🌐 Socket    : {}", cfg.socket_server),
