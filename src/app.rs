@@ -513,11 +513,30 @@ impl App {
                 self.add_url(url);
             }
 
+            // Snapshot finished workers BEFORE draining events. A worker always
+            // sends its final event before it finishes, so anything it sent is
+            // already in the channel by the time the drain below runs.
+            let finished_workers: Vec<String> = self
+                .tasks
+                .iter()
+                .filter(|task| {
+                    (task.status.is_active()
+                        && task.worker.as_ref().is_some_and(|worker| worker.is_finished()))
+                        || (task.status == Status::Probing
+                            && task
+                                .probe_worker
+                                .as_ref()
+                                .is_some_and(|worker| worker.is_finished()))
+                })
+                .map(|task| task.id.clone())
+                .collect();
+
             let mut received_event = false;
             while let Ok(event) = self.event_rx.try_recv() {
                 self.handle_event(event);
                 received_event = true;
             }
+            self.recover_stalled_workers(finished_workers);
             if received_event {
                 for task in &mut self.tasks {
                     if task.status.is_active() {
@@ -757,6 +776,47 @@ impl App {
         unreachable!("u64 filename counter exhausted")
     }
 
+    /// A worker that panicked (or otherwise exited without sending a terminal
+    /// event) would leave its task active forever and hold a concurrency slot.
+    /// Mark such tasks as failed so the queue keeps moving.
+    fn recover_stalled_workers(&mut self, task_ids: Vec<String>) {
+        const MESSAGE: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
+        for id in task_ids {
+            let mut filename = None;
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                if task.status.is_active()
+                    && task.worker.as_ref().is_some_and(|worker| worker.is_finished())
+                {
+                    task.worker = None;
+                    task.cancel_token = None;
+                    task.speed_bps = 0.0;
+                    task.status = Status::Error(MESSAGE.to_string());
+                    filename = Some(task.filename.clone());
+                } else if task.status == Status::Probing
+                    && task
+                        .probe_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.is_finished())
+                {
+                    task.probe_worker = None;
+                    task.status = Status::Error(MESSAGE.to_string());
+                    filename = Some(task.filename.clone());
+                }
+            }
+            let Some(filename) = filename else {
+                continue;
+            };
+            report_db_error(
+                "menyimpan status error worker",
+                self.db.update_status(&id, "error"),
+            );
+            if self.config.notifications {
+                notify::notify_download_error(&filename, MESSAGE);
+            }
+            self.fill_queue();
+        }
+    }
+
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Probed { task_id, info } => {
@@ -979,6 +1039,16 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+/// Shortens `value` to at most `limit` characters (not bytes), appending "..."
+/// when truncated. Slicing by byte index would panic on multi-byte UTF-8.
+pub fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_string();
+    }
+    let kept: String = value.chars().take(limit.saturating_sub(3)).collect();
+    format!("{kept}...")
 }
 
 pub fn format_speed(bytes_per_second: f64) -> String {

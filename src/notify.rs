@@ -1,5 +1,7 @@
 use notify_rust::Notification;
 
+use crate::app::truncate_chars;
+
 /// Kirim notifikasi desktop (non-blocking)
 pub fn notify_download_complete(filename: &str, size: &str) {
     let title = "✅ Download Selesai";
@@ -33,11 +35,7 @@ pub fn notify_download_error(filename: &str, error: &str) {
 }
 
 pub fn notify_clipboard_url(url: &str) {
-    let display = if url.len() > 50 {
-        format!("{}...", &url[..47])
-    } else {
-        url.to_string()
-    };
+    let display = truncate_chars(url, 50);
 
     std::thread::spawn(move || {
         let _ = Notification::new()

@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "DLM Download Manager",
+  "version": "0.6.0",
+  "description": "Send links to the local DLM download manager",
+  "permissions": ["nativeMessaging", "contextMenus"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "dlm@dlm.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "action": {
+    "default_title": "Send to DLM"
+  }
+}

@@ -1,5 +1,13 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+
+# Build from the repository root no matter where the script is invoked from.
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "cargo tidak ditemukan. Install Rust terlebih dahulu: https://rustup.rs" >&2
+    exit 1
+fi
 
 echo "🔨 Building DLM v0.6.0 (release)..."
 cargo build --release
@@ -74,12 +82,15 @@ echo ""
 echo "📋 Optional dependencies:"
 echo "   wl-clipboard  → clipboard monitor"
 echo "   dunst/mako    → desktop notifications"
-echo "   socat         → browser extension"
 echo ""
-read -p "Install optional deps? [y/N] " -n 1 -r
-echo
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-    sudo pacman -S --needed wl-clipboard dunst socat
+if command -v pacman >/dev/null 2>&1; then
+    read -p "Install optional deps dengan pacman? [y/N] " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        sudo pacman -S --needed wl-clipboard dunst
+    fi
+else
+    echo "pacman tidak ditemukan; install wl-clipboard dan dunst/mako dengan package manager Anda."
 fi
 
 echo ""

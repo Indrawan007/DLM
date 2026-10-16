@@ -91,18 +91,22 @@ impl Default for Theme {
 }
 
 /// Parse color string → ratatui::Color
-/// Support: "Red", "Green", "#FF5733", "Rgb(255,87,51)"
+/// Support: named colors (e.g. "Red", "DarkGray") and "#RRGGBB"
 fn parse_color(s: &str) -> Color {
     let s = s.trim();
 
     // Hex format: #RRGGBB
-    if s.starts_with('#') && s.len() == 7 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&s[1..3], 16),
-            u8::from_str_radix(&s[3..5], 16),
-            u8::from_str_radix(&s[5..7], 16),
-        ) {
-            return Color::Rgb(r, g, b);
+    // Only slice after checking the value is pure ASCII; byte slicing a
+    // non-ASCII string at the wrong offset panics.
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 && hex.is_ascii() {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            ) {
+                return Color::Rgb(r, g, b);
+            }
         }
     }
 

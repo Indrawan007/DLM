@@ -35,7 +35,7 @@ Use `dlm --help` for the command-line summary.
 - Configuration: `${XDG_CONFIG_HOME:-~/.config}/dlm/config.toml`
 - Download history: `${XDG_CONFIG_HOME:-~/.config}/dlm/dlm.db`
 - Downloads: the configured `download_dir` (default: `~/Downloads/dlm`)
-- Browser socket: `$XDG_RUNTIME_DIR/dlm.sock`; when no runtime directory is set, DLM uses `${XDG_CACHE_HOME:-~/.cache}/dlm/dlm.sock`.
+- Browser socket: `$DLM_SOCKET` if set; otherwise `$XDG_RUNTIME_DIR/dlm.sock`; when no runtime directory is set, DLM uses `${XDG_CACHE_HOME:-~/.cache}/dlm/dlm.sock`. The socket is owner-only (`0600`).
 
 The application creates a default configuration on first launch. `max_concurrent` and `num_chunks` are normalized to safe ranges. The legacy `bandwidth_limit_mbps` setting is interpreted as **MiB/s**; `0` means unlimited. The configured limit is shared across concurrent downloads.
 
@@ -45,7 +45,7 @@ Clipboard monitoring requires `wl-paste` from `wl-clipboard`. It can be disabled
 
 The extension sends links from the context menu to DLM using the browser's native-messaging protocol; it does not intercept normal browser downloads.
 
-1. Load the unpacked Chromium extension from `browser/extension` (Chrome: `chrome://extensions`; Chromium: `chrome://extensions`) or the Firefox extension from `browser/extension/firefox/manifest.json` (`about:debugging`).
+1. Load the unpacked Chromium extension from `browser/extension` (Chrome: `chrome://extensions`; Chromium: `chrome://extensions`) or the Firefox extension from `browser/extension/firefox/manifest.json` (`about:debugging` → *This Firefox* → *Load Temporary Add-on*).
 2. For Chrome/Chromium, copy the extension ID shown by the browser and install the native host with that ID:
 
    ```sh

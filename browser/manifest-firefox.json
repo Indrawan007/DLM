@@ -1,0 +1,9 @@
+{
+  "name": "com.dlm.downloader",
+  "description": "DLM Download Manager",
+  "path": "dlm-host.sh",
+  "type": "stdio",
+  "allowed_extensions": [
+    "dlm@dlm.local"
+  ]
+}
