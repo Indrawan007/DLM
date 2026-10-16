@@ -955,9 +955,12 @@ impl App {
             }
             DownloadEvent::Error { task_id, msg } => {
                 let mut filename = String::new();
-                let mut was_pausing = false;
+                let was_pausing = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == task_id)
+                    .is_some_and(|task| task.status == Status::Pausing);
                 if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    was_pausing = task.status == Status::Pausing;
                     task.status = if was_pausing {
                         Status::Paused
                     } else {
