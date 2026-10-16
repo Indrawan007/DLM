@@ -1,226 +1,345 @@
 use ratatui::{prelude::*, widgets::*};
 
-use crate::app::{format_bytes, format_speed, AppState, DownloadStatus};
+use crate::app::{format_bytes, format_speed, App, Status};
 
-pub fn draw(frame: &mut Frame, state: &AppState) {
-    // Dynamic layout: lebih banyak chunk = lebih banyak baris
-    let num_chunk_rows = if state.num_chunks > 1 {
-        state.num_chunks as u16
-    } else {
-        0
-    };
-
-    let mut constraints = vec![
-        Constraint::Length(3), // Header
-        Constraint::Length(2), // Filename
-        Constraint::Length(1), // URL
-        Constraint::Length(1), // Connections
-        Constraint::Length(1), // Spacer
-        Constraint::Length(3), // Main progress
-        Constraint::Length(1), // Stats
-    ];
-
-    if num_chunk_rows > 0 {
-        constraints.push(Constraint::Length(1)); // Spacer
-        for _ in 0..num_chunk_rows {
-            constraints.push(Constraint::Length(1)); // Per-chunk bar
-        }
-    }
-
-    constraints.push(Constraint::Min(1));   // Filler
-    constraints.push(Constraint::Length(3)); // Footer
-
+pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(constraints)
+        .constraints([
+            Constraint::Length(3), // Header
+            Constraint::Min(8),   // List + Detail
+            Constraint::Length(3), // Footer
+        ])
         .split(frame.area());
 
-    let mut row = 0;
+    draw_header(frame, chunks[0]);
+    draw_main(frame, chunks[1], app);
+    draw_footer(frame, chunks[2]);
 
-    // ── Header ──
-    let header = Paragraph::new("  ⬇  DLM v0.3 — Pause/Resume Download Manager")
-        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-        .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(header, chunks[row]);
-    row += 1;
+    // Overlays
+    if app.show_add_dialog {
+        draw_add_dialog(frame, app);
+    }
+    if app.show_delete_confirm {
+        draw_delete_confirm(frame, app);
+    }
+}
 
-    // ── Filename ──
-    let filename = state
-        .file_info
-        .as_ref()
-        .map(|f| f.filename.as_str())
-        .unwrap_or("Connecting...");
-    frame.render_widget(
-        Paragraph::new(format!("  📄  {}", filename))
-            .style(Style::default().add_modifier(Modifier::BOLD)),
-        chunks[row],
-    );
-    row += 1;
+fn draw_header(frame: &mut Frame, area: Rect) {
+    let header = Paragraph::new(format!(
+        "  ⬇  DLM v0.4 — Queue Manager  ({} active / {} max)",
+        app_active_count_placeholder(),
+        2
+    ))
+    .style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(header, area);
+}
 
-    // ── URL ──
-    let url = state
-        .file_info
-        .as_ref()
-        .map(|f| f.url.as_str())
-        .unwrap_or("");
-    let display_url = if url.len() > 70 {
-        format!("{}...", &url[..67])
-    } else {
-        url.to_string()
-    };
-    frame.render_widget(
-        Paragraph::new(format!("  🔗  {}", display_url))
-            .style(Style::default().fg(Color::DarkGray)),
-        chunks[row],
-    );
-    row += 1;
+// Helper untuk header (count dihitung di draw_main)
+fn app_active_count_placeholder() -> String {
+    "?".to_string()
+}
 
-    // ── Connections ──
-    let conn_info = if state.num_chunks > 1 {
-        format!("  🔀  {} parallel connections", state.num_chunks)
-    } else {
-        "  🔗  Single connection".to_string()
-    };
-    frame.render_widget(
-        Paragraph::new(conn_info).style(Style::default().fg(Color::Magenta)),
-        chunks[row],
-    );
-    row += 1;
-
-    // Spacer
-    row += 1;
-
-    // ── Main Progress Bar ──
-    let progress = state.progress();
-    let gauge_label = match &state.status {
-        DownloadStatus::Merging => "  Merging...  ".to_string(),
-        DownloadStatus::Paused => format!("  {:.1}% (PAUSED)  ", progress * 100.0),
-        DownloadStatus::Completed => "  100%  ".to_string(),
-        _ if state.total_size > 0 => format!("  {:.1}%  ", progress * 100.0),
-        _ if state.total_downloaded > 0 => {
-            format!("  {}  ", format_bytes(state.total_downloaded))
-        }
-        _ => "  Waiting...  ".to_string(),
-    };
-
-    let gauge_color = match &state.status {
-        DownloadStatus::Completed => Color::Green,
-        DownloadStatus::Error(_) => Color::Red,
-        DownloadStatus::Paused => Color::Yellow,
-        DownloadStatus::Merging => Color::Yellow,
-        _ => Color::Blue,
-    };
-
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(gauge_color).bg(Color::DarkGray))
-        .ratio(progress)
-        .label(gauge_label);
-    frame.render_widget(gauge, chunks[row]);
-    row += 1;
-
-    // ── Stats ──
-    let stats_text = match &state.status {
-        DownloadStatus::Downloading => {
-            let sizes = if state.total_size > 0 {
-                format!(
-                    "{} / {}",
-                    format_bytes(state.total_downloaded),
-                    format_bytes(state.total_size)
-                )
-            } else {
-                format_bytes(state.total_downloaded)
-            };
-            format!(
-                "  {}    ⚡ {}    {}",
-                sizes,
-                format_speed(state.speed_bps),
-                state
-                    .eta_secs()
-                    .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
-                    .unwrap_or_else(|| "ETA --:--".to_string())
-            )
-        }
-        DownloadStatus::Paused => {
-            format!(
-                "  {} / {}    ⏸  PAUSED",
-                format_bytes(state.total_downloaded),
-                format_bytes(state.total_size)
-            )
-        }
-        DownloadStatus::Merging => "  🔧  Menggabungkan chunks...".to_string(),
-        DownloadStatus::Completed => {
-            format!("  {} total", format_bytes(state.total_downloaded))
-        }
-        _ => String::new(),
-    };
-    frame.render_widget(
-        Paragraph::new(stats_text).style(Style::default().fg(Color::Yellow)),
-        chunks[row],
-    );
-    row += 1;
-
-    // ── Per-Chunk Progress Bars ──
-    if state.num_chunks > 1 {
-        row += 1; // spacer
-
-        for i in 0..state.num_chunks {
-            let downloaded = state
-                .chunk_progress
-                .get(i)
-                .copied()
-                .unwrap_or(0);
-            let total = state
-                .chunk_sizes
-                .get(i)
-                .copied()
-                .unwrap_or(1);
-
-            let ratio = if total > 0 {
-                (downloaded as f64 / total as f64).min(1.0)
-            } else {
-                0.0
-            };
-
-            let chunk_color = if ratio >= 1.0 {
-                Color::Green
-            } else if state.status == DownloadStatus::Paused {
-                Color::Yellow
-            } else {
-                Color::Cyan
-            };
-
-            let label = format!(
-                " C{} {:>5.1}%  {}/{}",
-                i,
-                ratio * 100.0,
-                format_bytes(downloaded),
-                format_bytes(total)
-            );
-
-            let bar = Gauge::default()
-                .gauge_style(Style::default().fg(chunk_color).bg(Color::DarkGray))
-                .ratio(ratio)
-                .label(label);
-
-            if row < chunks.len() {
-                frame.render_widget(bar, chunks[row]);
-            }
-            row += 1;
-        }
+fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
+    if app.tasks.is_empty() {
+        let empty = Paragraph::new(
+            "\n\n    Belum ada download.\n    Tekan [a] untuk menambah URL.",
+        )
+        .style(Style::default().fg(Color::DarkGray))
+        .alignment(Alignment::Center)
+        .block(Block::default().borders(Borders::ALL).title(" Downloads "));
+        frame.render_widget(empty, area);
+        return;
     }
 
-    // ── Footer ──
-    let footer_area = chunks[chunks.len() - 1];
-    let hint = match &state.status {
-        DownloadStatus::Downloading => "  [p] Pause  [q] Quit",
-        DownloadStatus::Paused => "  [p] Resume  [q] Quit",
-        DownloadStatus::Completed => "  [q] Quit  —  Download selesai!",
-        DownloadStatus::Error(_) => "  [q] Quit  —  Terjadi kesalahan",
-        DownloadStatus::Merging => "  ⏳  Tunggu, sedang merging...",
-        _ => "  [q] Quit",
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(app.tasks.len() as u16 + 2), // List
+            Constraint::Min(4),                              // Detail
+        ])
+        .split(area);
+
+    draw_list(frame, layout[0], app);
+    draw_detail(frame, layout[1], app);
+}
+
+fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = app
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| {
+            let icon = match &task.status {
+                Status::Probing => "🔍",
+                Status::Queued => "⏳",
+                Status::Downloading => "⏬",
+                Status::Paused => "⏸ ",
+                Status::Merging => "🔧",
+                Status::Completed => "✅",
+                Status::Error(_) => "❌",
+            };
+
+            let pct = if task.total_size > 0 {
+                format!("{:>5.1}%", task.progress() * 100.0)
+            } else {
+                "  --  ".to_string()
+            };
+
+            let size = if task.total_size > 0 {
+                format!(
+                    "{}/{}",
+                    format_bytes(task.downloaded),
+                    format_bytes(task.total_size)
+                )
+            } else {
+                format_bytes(task.downloaded)
+            };
+
+            let speed = if task.status.is_active() {
+                format_speed(task.speed_bps)
+            } else {
+                "--".to_string()
+            };
+
+            let name = if task.filename.len() > 30 {
+                format!("{}...", &task.filename[..27])
+            } else {
+                task.filename.clone()
+            };
+
+            let line = format!(
+                " {} {:<30}  {}  {:>14}  {:>8}",
+                icon, name, pct, size, speed
+            );
+
+            let style = if i == app.selected {
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                match &task.status {
+                    Status::Completed => Style::default().fg(Color::Green),
+                    Status::Error(_) => Style::default().fg(Color::Red),
+                    Status::Downloading => Style::default().fg(Color::Yellow),
+                    Status::Paused => Style::default().fg(Color::DarkGray),
+                    _ => Style::default(),
+                }
+            };
+
+            ListItem::new(line).style(style)
+        })
+        .collect();
+
+    let active = app.tasks.iter().filter(|t| t.status.is_active()).count();
+    let title = format!(
+        " Downloads ({})  [{} active/{} max] ",
+        app.tasks.len(),
+        active,
+        app.max_concurrent
+    );
+
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(list, area);
+}
+
+fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
+    let task = match app.tasks.get(app.selected) {
+        Some(t) => t,
+        None => return,
     };
-    let footer = Paragraph::new(hint)
-        .style(Style::default().fg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(footer, footer_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Detail: {} ", task.filename));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // URL
+            Constraint::Length(1), // Progress bar
+            Constraint::Length(1), // Stats
+            Constraint::Min(1),   // Chunk bars
+        ])
+        .split(inner);
+
+    // URL
+    let url = if task.url.len() > 60 {
+        format!("{}...", &task.url[..57])
+    } else {
+        task.url.clone()
+    };
+    frame.render_widget(
+        Paragraph::new(format!(" 🔗 {}", url)).style(Style::default().fg(Color::DarkGray)),
+        rows[0],
+    );
+
+    // Progress bar
+    let progress = task.progress();
+    let label = match &task.status {
+        Status::Probing => "  Probing...  ".to_string(),
+        Status::Queued => "  Queued  ".to_string(),
+        Status::Paused => format!("  {:.1}% PAUSED  ", progress * 100.0),
+        Status::Completed => "  100%  ".to_string(),
+        Status::Error(e) => format!("  ERROR: {}  ", e),
+        _ => format!("  {:.1}%  ", progress * 100.0),
+    };
+    let color = match &task.status {
+        Status::Completed => Color::Green,
+        Status::Error(_) => Color::Red,
+        Status::Paused => Color::Yellow,
+        _ => Color::Blue,
+    };
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(color).bg(Color::DarkGray))
+        .ratio(progress)
+        .label(label);
+    frame.render_widget(gauge, rows[1]);
+
+    // Stats
+    let stats = if task.status.is_active() {
+        let eta = task
+            .eta_secs()
+            .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
+            .unwrap_or_else(|| "ETA --:--".to_string());
+        format!(
+            " ⚡ {}  {}  {}",
+            format_speed(task.speed_bps),
+            format_bytes(task.downloaded),
+            eta
+        )
+    } else {
+        format!(" {} total", format_bytes(task.downloaded))
+    };
+    frame.render_widget(
+        Paragraph::new(stats).style(Style::default().fg(Color::Yellow)),
+        rows[2],
+    );
+
+    // Per-chunk bars (compact, 2 per line)
+    if task.num_chunks > 1 && !task.chunk_progress.is_empty() {
+        let mut line = String::new();
+        for i in 0..task.num_chunks {
+            let d = task.chunk_progress.get(i).copied().unwrap_or(0);
+            let t = task.chunk_sizes.get(i).copied().unwrap_or(1);
+            let pct = if t > 0 { d as f64 / t as f64 } else { 0.0 };
+            let bar_len = 10;
+            let filled = (pct * bar_len as f64) as usize;
+            line.push_str(&format!(
+                " C{}[{}{}] {:>3.0}% ",
+                i,
+                "█".repeat(filled),
+                "░".repeat(bar_len - filled),
+                pct * 100.0
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(Color::Cyan)),
+            rows[3],
+        );
+    }
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect) {
+    let footer = Paragraph::new(
+        "  [a] Add  [↑↓] Navigate  [p] Pause/Resume  [d] Delete  [q] Quit",
+    )
+    .style(Style::default().fg(Color::DarkGray))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, area);
+}
+
+// ── Dialogs ──
+
+fn draw_add_dialog(frame: &mut Frame, app: &App) {
+    let area = centered_rect(60, 7, frame.area());
+
+    // Clear background
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Add Download ")
+        .style(Style::default().fg(Color::Green));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(" URL:").style(Style::default().fg(Color::Yellow)),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(format!(" {}█", app.url_input))
+            .style(Style::default().fg(Color::White)),
+        rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(" [Enter] Confirm   [Esc] Cancel")
+            .style(Style::default().fg(Color::DarkGray)),
+        rows[2],
+    );
+}
+
+fn draw_delete_confirm(frame: &mut Frame, app: &App) {
+    let area = centered_rect(40, 5, frame.area());
+    frame.render_widget(Clear, area);
+
+    let name = app
+        .tasks
+        .get(app.selected)
+        .map(|t| t.filename.as_str())
+        .unwrap_or("?");
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Confirm Delete ")
+        .style(Style::default().fg(Color::Red));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
+
+    let display_name = if name.len() > 30 {
+        format!("{}...", &name[..27])
+    } else {
+        name.to_string()
+    };
+
+    frame.render_widget(
+        Paragraph::new(format!(" Hapus \"{}\"?", display_name))
+            .style(Style::default().fg(Color::White)),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(" [y] Yes   [n/Esc] No")
+            .style(Style::default().fg(Color::DarkGray)),
+        rows[1],
+    );
+}
+
+fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
+    let width = r.width * percent_x / 100;
+    let x = r.x + (r.width.saturating_sub(width)) / 2;
+    let y = r.y + (r.height.saturating_sub(height)) / 2;
+    Rect::new(x, y, width, height)
 }
