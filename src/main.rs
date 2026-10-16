@@ -1,6 +1,9 @@
 mod app;
+mod clipboard;
+mod config;
 mod db;
 mod download;
+mod notify;
 mod ui;
 
 use anyhow::Result;

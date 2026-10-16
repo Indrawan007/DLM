@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex};
@@ -30,36 +31,14 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
-    Probed {
-        task_id: String,
-        info: FileInfo,
-    },
-    ProbeFailed {
-        task_id: String,
-        error: String,
-    },
-    Started {
-        task_id: String,
-        num_chunks: usize,
-    },
-    ChunkProgress {
-        task_id: String,
-        chunk_index: usize,
-        downloaded: u64,
-    },
-    Merging {
-        task_id: String,
-    },
-    Completed {
-        task_id: String,
-    },
-    Paused {
-        task_id: String,
-    },
-    Error {
-        task_id: String,
-        msg: String,
-    },
+    Probed { task_id: String, info: FileInfo },
+    ProbeFailed { task_id: String, error: String },
+    Started { task_id: String, num_chunks: usize },
+    ChunkProgress { task_id: String, chunk_index: usize, downloaded: u64 },
+    Merging { task_id: String },
+    Completed { task_id: String },
+    Paused { task_id: String },
+    Error { task_id: String, msg: String },
 }
 
 // ═══════════════════════════════════════════
@@ -69,18 +48,23 @@ pub enum DownloadEvent {
 pub struct Downloader {
     client: Client,
     num_chunks: usize,
+    speed_limit_bps: u64, // 0 = unlimited
 }
 
 impl Downloader {
-    pub fn new(num_chunks: usize) -> Result<Self> {
+    pub fn new(num_chunks: usize, speed_limit_bps: u64, user_agent: &str) -> Result<Self> {
         let client = Client::builder()
-            .user_agent("dlm/0.4")
+            .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(600))
             .pool_max_idle_per_host(20)
             .build()
             .context("Gagal membuat HTTP client")?;
-        Ok(Self { client, num_chunks })
+        Ok(Self {
+            client,
+            num_chunks,
+            speed_limit_bps,
+        })
     }
 
     // ── Probe ──
@@ -144,47 +128,30 @@ impl Downloader {
         let tid = task_id.to_string();
 
         if !info.accept_ranges || info.total_size == 0 || info.total_size < 1_048_576 {
-            tx.send(DownloadEvent::Started {
-                task_id: tid.clone(),
-                num_chunks: 1,
-            })
-            .await
-            .ok();
-            return self
-                .download_single(info, &output_path, &tid, tx, cancel)
-                .await;
+            tx.send(DownloadEvent::Started { task_id: tid.clone(), num_chunks: 1 })
+                .await.ok();
+            return self.download_single(info, &output_path, &tid, tx, cancel).await;
         }
 
         let num_chunks = self.num_chunks.min(info.total_size as usize).max(1);
-        tx.send(DownloadEvent::Started {
-            task_id: tid.clone(),
-            num_chunks,
-        })
-        .await
-        .ok();
-        self.download_chunked(info, &output_path, num_chunks, &tid, tx, cancel)
-            .await
+        tx.send(DownloadEvent::Started { task_id: tid.clone(), num_chunks })
+            .await.ok();
+        self.download_chunked(info, &output_path, num_chunks, &tid, tx, cancel).await
     }
 
     // ── Single ──
 
     async fn download_single(
-        &self,
-        info: &FileInfo,
-        output_path: &Path,
-        task_id: &str,
-        tx: mpsc::Sender<DownloadEvent>,
-        cancel: CancellationToken,
+        &self, info: &FileInfo, output_path: &Path, task_id: &str,
+        tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
     ) -> Result<()> {
         let part_path = part_file_path(output_path, 0);
         let existing = file_size(&part_path).await;
 
         let resp = if existing > 0 && info.accept_ranges {
-            self.client
-                .get(&info.url)
+            self.client.get(&info.url)
                 .header("Range", format!("bytes={}-", existing))
-                .send()
-                .await?
+                .send().await?
         } else {
             self.client.get(&info.url).send().await?
         };
@@ -194,83 +161,70 @@ impl Downloader {
         }
 
         let mut file = if existing > 0 {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&part_path)
-                .await?
+            tokio::fs::OpenOptions::new().append(true).open(&part_path).await?
         } else {
             File::create(&part_path).await?
         };
 
         let mut stream = resp.bytes_stream();
         let mut downloaded = existing;
+        let limit = self.speed_limit_bps;
+        let mut window_start = Instant::now();
+        let mut window_bytes: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
             if cancel.is_cancelled() {
                 file.flush().await?;
-                tx.send(DownloadEvent::Paused {
-                    task_id: task_id.to_string(),
-                })
-                .await
-                .ok();
+                tx.send(DownloadEvent::Paused { task_id: task_id.to_string() }).await.ok();
                 return Ok(());
             }
+
             let data = chunk?;
+            let len = data.len() as u64;
             file.write_all(&data).await?;
-            downloaded += data.len() as u64;
+            downloaded += len;
+            window_bytes += len;
+
+            // ★ Bandwidth limiter
+            if limit > 0 {
+                throttle(&mut window_start, &mut window_bytes, limit).await;
+            }
+
             tx.send(DownloadEvent::ChunkProgress {
-                task_id: task_id.to_string(),
-                chunk_index: 0,
-                downloaded,
-            })
-            .await
-            .ok();
+                task_id: task_id.to_string(), chunk_index: 0, downloaded,
+            }).await.ok();
         }
 
         file.flush().await?;
         tokio::fs::rename(&part_path, output_path).await?;
-        tx.send(DownloadEvent::Completed {
-            task_id: task_id.to_string(),
-        })
-        .await
-        .ok();
+        tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
         Ok(())
     }
 
     // ── Chunked ──
 
     async fn download_chunked(
-        &self,
-        info: &FileInfo,
-        output_path: &Path,
-        num_chunks: usize,
-        task_id: &str,
-        tx: mpsc::Sender<DownloadEvent>,
-        cancel: CancellationToken,
+        &self, info: &FileInfo, output_path: &Path, num_chunks: usize,
+        task_id: &str, tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
     ) -> Result<()> {
         let total_size = info.total_size;
         let chunk_size = total_size / num_chunks as u64;
 
-        let chunks: Vec<ChunkInfo> = (0..num_chunks)
-            .map(|i| {
-                let start = i as u64 * chunk_size;
-                let end = if i == num_chunks - 1 {
-                    total_size - 1
-                } else {
-                    start + chunk_size - 1
-                };
-                ChunkInfo {
-                    index: i,
-                    start,
-                    end,
-                    size: end - start + 1,
-                }
-            })
-            .collect();
+        let chunks: Vec<ChunkInfo> = (0..num_chunks).map(|i| {
+            let start = i as u64 * chunk_size;
+            let end = if i == num_chunks - 1 { total_size - 1 } else { start + chunk_size - 1 };
+            ChunkInfo { index: i, start, end, size: end - start + 1 }
+        }).collect();
 
-        let progress: Arc<Mutex<Vec<u64>>> =
-            Arc::new(Mutex::new(vec![0u64; num_chunks]));
+        let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
         let mut handles = Vec::new();
+
+        // ★ Bandwidth limit per-chunk = total / num_chunks
+        let per_chunk_limit = if self.speed_limit_bps > 0 {
+            self.speed_limit_bps / num_chunks as u64
+        } else {
+            0
+        };
 
         for chunk in &chunks {
             let client = self.client.clone();
@@ -283,12 +237,10 @@ impl Downloader {
             let tid = task_id.to_string();
 
             handles.push(tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    chunk.index as u64 * 100,
-                ))
-                .await;
-                download_one_chunk(client, &url, &chunk, &part_path, progress, tx, cancel, &tid)
-                    .await
+                tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100)).await;
+                download_one_chunk(
+                    client, &url, &chunk, &part_path, progress, tx, cancel, &tid, per_chunk_limit,
+                ).await
             }));
         }
 
@@ -297,15 +249,12 @@ impl Downloader {
             match handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    if cancel.is_cancelled() {
-                        was_cancelled = true;
-                    } else {
+                    if cancel.is_cancelled() { was_cancelled = true; }
+                    else {
                         tx.send(DownloadEvent::Error {
                             task_id: task_id.to_string(),
                             msg: format!("Chunk {} gagal: {:#}", i, e),
-                        })
-                        .await
-                        .ok();
+                        }).await.ok();
                         return Err(anyhow::anyhow!("Chunk {} failed", i));
                     }
                 }
@@ -314,26 +263,43 @@ impl Downloader {
         }
 
         if was_cancelled || cancel.is_cancelled() {
-            tx.send(DownloadEvent::Paused {
-                task_id: task_id.to_string(),
-            })
-            .await
-            .ok();
+            tx.send(DownloadEvent::Paused { task_id: task_id.to_string() }).await.ok();
             return Ok(());
         }
 
-        tx.send(DownloadEvent::Merging {
-            task_id: task_id.to_string(),
-        })
-        .await
-        .ok();
+        tx.send(DownloadEvent::Merging { task_id: task_id.to_string() }).await.ok();
         merge_chunks(output_path, &chunks).await?;
-        tx.send(DownloadEvent::Completed {
-            task_id: task_id.to_string(),
-        })
-        .await
-        .ok();
+        tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
         Ok(())
+    }
+}
+
+// ═══════════════════════════════════════════
+//  ★ BANDWIDTH THROTTLE
+// ═══════════════════════════════════════════
+
+/// Simple window-based rate limiter.
+/// Jika bytes dalam window melebihi limit, sleep sisa waktu window.
+async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps: u64) {
+    if limit_bps == 0 {
+        return;
+    }
+
+    let window_secs = 0.5; // 500ms window
+    let max_bytes_per_window = (limit_bps as f64 * window_secs) as u64;
+
+    if *window_bytes >= max_bytes_per_window {
+        let elapsed = window_start.elapsed().as_secs_f64();
+        let expected = *window_bytes as f64 / limit_bps as f64;
+        if expected > elapsed {
+            let sleep_dur = std::time::Duration::from_secs_f64(expected - elapsed);
+            tokio::time::sleep(sleep_dur).await;
+        }
+        *window_start = Instant::now();
+        *window_bytes = 0;
+    } else if window_start.elapsed().as_secs_f64() >= window_secs {
+        *window_start = Instant::now();
+        *window_bytes = 0;
     }
 }
 
@@ -342,14 +308,9 @@ impl Downloader {
 // ═══════════════════════════════════════════
 
 async fn download_one_chunk(
-    client: Client,
-    url: &str,
-    chunk: &ChunkInfo,
-    part_path: &Path,
-    progress: Arc<Mutex<Vec<u64>>>,
-    tx: mpsc::Sender<DownloadEvent>,
-    cancel: CancellationToken,
-    task_id: &str,
+    client: Client, url: &str, chunk: &ChunkInfo, part_path: &Path,
+    progress: Arc<Mutex<Vec<u64>>>, tx: mpsc::Sender<DownloadEvent>,
+    cancel: CancellationToken, task_id: &str, speed_limit_bps: u64,
 ) -> Result<()> {
     let existing = file_size(part_path).await;
     let actual_start = chunk.start + existing;
@@ -358,20 +319,14 @@ async fn download_one_chunk(
         let mut p = progress.lock().await;
         p[chunk.index] = chunk.size;
         tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(),
-            chunk_index: chunk.index,
-            downloaded: chunk.size,
-        })
-        .await
-        .ok();
+            task_id: task_id.to_string(), chunk_index: chunk.index, downloaded: chunk.size,
+        }).await.ok();
         return Ok(());
     }
 
-    let resp = client
-        .get(url)
+    let resp = client.get(url)
         .header("Range", format!("bytes={}-{}", actual_start, chunk.end))
-        .send()
-        .await
+        .send().await
         .with_context(|| format!("Chunk {} connect", chunk.index))?;
 
     if resp.status() != 206 && !resp.status().is_success() {
@@ -379,16 +334,15 @@ async fn download_one_chunk(
     }
 
     let mut file = if existing > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(part_path)
-            .await?
+        tokio::fs::OpenOptions::new().append(true).open(part_path).await?
     } else {
         File::create(part_path).await?
     };
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
 
     while let Some(data_result) = stream.next().await {
         if cancel.is_cancelled() {
@@ -399,8 +353,15 @@ async fn download_one_chunk(
         }
 
         let data = data_result?;
+        let len = data.len() as u64;
         file.write_all(&data).await?;
-        downloaded += data.len() as u64;
+        downloaded += len;
+        window_bytes += len;
+
+        // ★ Bandwidth limiter per-chunk
+        if speed_limit_bps > 0 {
+            throttle(&mut window_start, &mut window_bytes, speed_limit_bps).await;
+        }
 
         {
             let mut p = progress.lock().await;
@@ -408,12 +369,8 @@ async fn download_one_chunk(
         }
 
         tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(),
-            chunk_index: chunk.index,
-            downloaded,
-        })
-        .await
-        .ok();
+            task_id: task_id.to_string(), chunk_index: chunk.index, downloaded,
+        }).await.ok();
     }
 
     file.flush().await?;
@@ -422,12 +379,8 @@ async fn download_one_chunk(
         p[chunk.index] = chunk.size;
     }
     tx.send(DownloadEvent::ChunkProgress {
-        task_id: task_id.to_string(),
-        chunk_index: chunk.index,
-        downloaded: chunk.size,
-    })
-    .await
-    .ok();
+        task_id: task_id.to_string(), chunk_index: chunk.index, downloaded: chunk.size,
+    }).await.ok();
     Ok(())
 }
 
@@ -455,36 +408,26 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
 }
 
 pub async fn file_size(path: &Path) -> u64 {
-    tokio::fs::metadata(path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0)
+    tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0)
 }
 
 fn get_content_length(resp: &reqwest::Response) -> u64 {
-    resp.headers()
-        .get("content-length")
+    resp.headers().get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }
 
 fn check_accept_ranges(resp: &reqwest::Response) -> bool {
-    resp.headers()
-        .get("accept-ranges")
+    resp.headers().get("accept-ranges")
         .and_then(|v| v.to_str().ok())
         .map(|v| v == "bytes")
         .unwrap_or(false)
 }
 
 fn extract_filename(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|segs| segs.last())
-                .map(|s| s.to_string())
-        })
+    url::Url::parse(url).ok()
+        .and_then(|u| u.path_segments().and_then(|s| s.last()).map(String::from))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "download".to_string())
 }
