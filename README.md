@@ -67,6 +67,42 @@ Jalankan DLM, lalu klik kanan link di browser → "Download with DLM".
 
 Sekarang tekan `Super + D` untuk membuka DLM di special workspace.
 
+## Update dari versi sebelumnya
+
+1. Tutup DLM yang sedang berjalan (tekan `q` atau kill proses).
+2. Ambil perubahan terbaru:
+   ```bash
+   cd DLM
+   git pull
+   ```
+3. Build ulang:
+   ```bash
+   cargo build --release
+   ```
+4. Ganti binary:
+   ```bash
+   cp target/release/dlm ~/.local/bin/dlm
+   chmod +x ~/.local/bin/dlm
+   ```
+5. Update integrasi browser (jika ada perubahan host/manifest):
+   ```bash
+   cd browser
+   ./install.sh
+   ```
+   Lalu reload ekstensi di browser (Chrome: `chrome://extensions` → reload).
+6. Hyprland: pastikan `~/.config/dlm/dlm.sh` terbaru:
+   ```bash
+   cp hyprland/dlm.sh ~/.config/dlm/dlm.sh
+   chmod +x ~/.config/dlm/dlm.sh
+   hyprctl reload
+   ```
+7. (Opsional) Hapus socket lama jika koneksi bermasalah:
+   ```bash
+   rm -f ~/.cache/dlm.sock /run/user/$(id -u)/dlm.sock ~/.config/dlm/socket.path
+   ```
+
+Catatan: config (`~/.config/dlm/config.toml`) dan database (`~/.local/share/dlm` atau sesuai) dipertahankan; field baru otomatis pakai default.
+
 ## Penggunaan (TUI)
 
 - `a` tambah URL
