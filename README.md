@@ -45,11 +45,16 @@ Clipboard monitoring requires `wl-paste` from `wl-clipboard`. It can be disabled
 
 The extension sends links from the context menu to DLM using the browser's native-messaging protocol; it does not intercept normal browser downloads.
 
-1. Load the unpacked Chromium extension from `browser/extension` (Chrome: `chrome://extensions`; Chromium: `chrome://extensions`) or the Firefox extension from `browser/extension/firefox/manifest.json` (`about:debugging` → *This Firefox* → *Load Temporary Add-on*).
+1. Load the unpacked Chromium extension from `browser/extension` (Chrome, Chromium, Helium: `chrome://extensions`) or the Firefox extension from `browser/extension/firefox/manifest.json` (`about:debugging` → *This Firefox* → *Load Temporary Add-on*).
 2. For Chrome/Chromium, copy the extension ID shown by the browser and install the native host with that ID:
 
    ```sh
    DLM_CHROME_EXTENSION_ID=<32-character-extension-id> ./browser/install.sh
+   ```
+
+   The installer registers the host for Chrome, Chromium, and Helium (`~/.config/net.imput.helium`). Helium users must set the ID shown by Helium:
+
+   ```sh
    ```
 
    If the ID is omitted, the installer writes a placeholder host origin; rerun it with the real ID before using the extension.

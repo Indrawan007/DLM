@@ -7,9 +7,11 @@ DLM_DIR="$CONFIG_HOME/dlm"
 FF_DIR="$HOME/.mozilla/native-messaging-hosts"
 CHROME_DIR="$CONFIG_HOME/google-chrome/NativeMessagingHosts"
 CHROMIUM_DIR="$CONFIG_HOME/chromium/NativeMessagingHosts"
+# Helium (Chromium-based) keeps its profile under net.imput.helium on Linux.
+HELIUM_DIR="$CONFIG_HOME/net.imput.helium/NativeMessagingHosts"
 HOST_PATH="$DLM_DIR/dlm-host.sh"
 
-mkdir -p "$DLM_DIR" "$FF_DIR" "$CHROME_DIR" "$CHROMIUM_DIR"
+mkdir -p "$DLM_DIR" "$FF_DIR" "$CHROME_DIR" "$CHROMIUM_DIR" "$HELIUM_DIR"
 install -m 755 "$SCRIPT_DIR/dlm-host.sh" "$DLM_DIR/dlm-host.sh"
 install -m 755 "$SCRIPT_DIR/dlm-host.py" "$DLM_DIR/dlm-host.py"
 
@@ -26,7 +28,7 @@ python3 - \
     "$CHROME_ID" \
     "$FF_DIR" \
     "$CHROME_DIR" \
-    "$CHROMIUM_DIR" <<'PY'
+    "$CHROMIUM_DIR" "$HELIUM_DIR" <<'PY'
 import json
 import pathlib
 import sys
@@ -51,7 +53,7 @@ PY
 
 printf '\n✅ Integrasi native messaging DLM terpasang.\n'
 printf '\nLangkah berikutnya:\n'
-printf '  • Chrome/Chromium: load unpacked dari %s/extension, lalu salin ID extension.\n' "$SCRIPT_DIR"
+printf '  • Chrome/Chromium/Helium: load unpacked dari %s/extension, lalu salin ID extension.\n' "$SCRIPT_DIR"
 printf '    Jalankan ulang installer: DLM_CHROME_EXTENSION_ID=<ID> %s/install.sh\n' "$SCRIPT_DIR"
 printf '  • Firefox: load sementara %s/extension/firefox/manifest.json dari about:debugging.\n' "$SCRIPT_DIR"
 printf '  • Restart DLM dan browser setelah manifest host terpasang.\n'
