@@ -1,0 +1,9 @@
+{
+  "name": "com.dlm.downloader",
+  "description": "DLM Download Manager native messaging host",
+  "path": "@DLM_HOST_PATH@",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://nolokffffkmahnakmmdffemfjfienmin/"
+  ]
+}
