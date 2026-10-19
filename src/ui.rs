@@ -67,8 +67,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
             format!("{}/{}", format_bytes(task.downloaded), format_bytes(task.total_size))
         } else { format_bytes(task.downloaded) };
         let speed = if task.status.is_active() { format_speed(task.speed_bps) } else { "--".to_string() };
-        let name = if task.filename.len() > 30 { format!("{}...", &task.filename[..27]) }
-                   else { task.filename.clone() };
+        let name = truncate(&task.filename, 29);
         let line = format!(" {} {:<30}  {}  {:>14}  {:>8}", icon, name, pct, size, speed);
         let style = if i == app.selected {
             Style::default().fg(Color::White).bg(t.selected_bg).add_modifier(Modifier::BOLD)
@@ -103,7 +102,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    let url = if task.url.len() > 60 { format!("{}...", &task.url[..57]) } else { task.url.clone() };
+    let url = truncate(&task.url, 57);
     frame.render_widget(Paragraph::new(format!(" 🔗 {}", url)).style(Style::default().fg(t.muted)), rows[0]);
 
     let progress = task.progress();
@@ -176,7 +175,7 @@ fn draw_delete_confirm(frame: &mut Frame, app: &App) {
     frame.render_widget(block, area);
     let rows = Layout::default().direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)]).split(inner);
-    let dn = if name.len() > 30 { format!("{}...", &name[..27]) } else { name.to_string() };
+    let dn = truncate(name, 29);
     frame.render_widget(Paragraph::new(format!(" Hapus \"{}\"?", dn)), rows[0]);
     frame.render_widget(Paragraph::new(" [y] Yes  [n] No").style(Style::default().fg(t.muted)), rows[1]);
 }
@@ -192,8 +191,8 @@ fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = vec![
-        format!(" Hapus {} item selesai dari daftar?", count),
+    let lines = [
+        format!(" Hapus {count} item selesai dari daftar?"),
         " File hasil download tetap disimpan.".to_string(),
         " [y] Hapus dari daftar  [n] Batal".to_string(),
     ];
@@ -204,7 +203,7 @@ fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
 }
 
 fn draw_config_info(frame: &mut Frame, app: &App) {
-    let area = centered_rect(55, 13, frame.area());
+    let area = centered_rect(55, 15, frame.area());
     frame.render_widget(Clear, area);
     let t = &app.theme;
     let block = Block::default().borders(Borders::ALL).title(" Config ").style(Style::default().fg(t.accent));
@@ -220,6 +219,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
         format!("  📊 BW Limit  : {}", bw),
         format!("  🔔 Notify    : {}", cfg.notifications),
         format!("  📋 Clipboard : {}", cfg.clipboard_monitor),
+        format!("  📥 Auto-add  : {}", cfg.clipboard_auto_add),
         format!("  🌐 Socket    : {}", cfg.socket_server),
         format!("  🔌 Socket path: {}", crate::server::socket_path().display()),
         format!("  🖥️  Hyprland  : {}", cfg.hyprland.enabled),
@@ -231,7 +231,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
 
 // ★ NEW: Stats overlay
 fn draw_stats(frame: &mut Frame, app: &App) {
-    let area = centered_rect(50, 14, frame.area());
+    let area = centered_rect(50, 16, frame.area());
     frame.render_widget(Clear, area);
     let t = &app.theme;
     let block = Block::default().borders(Borders::ALL)
@@ -244,7 +244,8 @@ fn draw_stats(frame: &mut Frame, app: &App) {
         format!("  Total Downloads : {}", s.total_downloads),
         format!("  ✅ Completed    : {}", s.completed),
         format!("  ❌ Failed       : {}", s.failed),
-        format!("  ⏸  Paused/Queue : {}", s.paused),
+        format!("  ⏸  Paused       : {}", s.paused),
+        format!("  ⏳ Queued       : {}", s.queued),
         String::new(),
         format!("  Total Downloaded: {}", format_bytes(s.total_bytes)),
         format!("  Largest File    : {} ({})", s.largest_file, format_bytes(s.largest_size)),
@@ -260,4 +261,59 @@ fn draw_stats(frame: &mut Frame, app: &App) {
 fn centered_rect(pct: u16, h: u16, r: Rect) -> Rect {
     let w = r.width * pct / 100;
     Rect::new(r.x + (r.width.saturating_sub(w)) / 2, r.y + (r.height.saturating_sub(h)) / 2, w, h)
+}
+
+/// Potong string ke maksimal `max` byte tanpa memutus karakter UTF-8.
+///
+/// Slicing byte langsung (`&s[..27]`) akan panic kalau posisi potong jatuh di
+/// tengah karakter multi-byte — dan nama file dari Content-Disposition bebas
+/// berisi UTF-8 (mis. "Laporan ✓.zip"), jadi pemotongan wajib lewat sini.
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn keeps_short_text_untouched() {
+        assert_eq!(truncate("video.mp4", 30), "video.mp4");
+    }
+
+    #[test]
+    fn truncates_ascii_and_appends_ellipsis() {
+        assert_eq!(truncate("0123456789", 6), "012345…");
+    }
+
+    #[test]
+    fn never_splits_a_multibyte_char() {
+        // "✓" = 3 byte. Potong di tengah karakter harus mundur ke batas aman,
+        // bukan panic seperti `&s[..4]`.
+        let name = "ab✓cd.zip";
+        for max in 0..=name.len() + 2 {
+            let out = truncate(name, max);
+            assert!(out.chars().all(|c| !c.is_control()));
+            // Tidak pernah lebih panjang dari batas + ellipsis (1 char).
+            assert!(out.chars().count() <= max + 1);
+        }
+        assert_eq!(truncate("Laporan ✓.zip", 9), "Laporan …");
+    }
+
+    #[test]
+    fn handles_emoji_and_zero_width() {
+        // "🎬" = 4 byte, jadi batas 4 jatuh pas di akhir karakter pertama.
+        assert_eq!(truncate("🎬🎬🎬🎬", 4), "🎬…");
+        // Batas 3 dan 5 jatuh di tengah karakter -> mundur ke batas aman.
+        assert_eq!(truncate("🎬🎬🎬🎬", 3), "…");
+        assert_eq!(truncate("🎬🎬🎬🎬", 5), "🎬…");
+        assert_eq!(truncate("", 5), "");
+    }
 }

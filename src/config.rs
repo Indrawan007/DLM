@@ -24,6 +24,12 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub clipboard_monitor: bool,
 
+    /// Kalau false, URL dari clipboard hanya dinotifikasi (tidak otomatis
+    /// masuk antrian unduh). Default false: copy link apa pun tidak boleh
+    /// diam-diam memicu download.
+    #[serde(default)]
+    pub clipboard_auto_add: bool,
+
     #[serde(default = "default_true")]
     pub socket_server: bool,
 
@@ -85,6 +91,7 @@ impl Default for Config {
             bandwidth_limit_mbps: 0.0,
             notifications: true,
             clipboard_monitor: true,
+            clipboard_auto_add: false,
             socket_server: true,
             user_agent: default_user_agent(),
             theme: ThemeConfig::default(),
@@ -94,15 +101,42 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Batas atas jumlah chunk. Di atas ini tiap chunk jadi sangat kecil dan
+    /// server bisa menolak banyak koneksi Range sekaligus.
+    pub const MAX_CHUNKS: usize = 32;
+
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
-            Ok(toml::from_str(&content)?)
+            let mut config: Config = toml::from_str(&content)?;
+            config.sanitize();
+            Ok(config)
         } else {
             let config = Config::default();
             config.save()?;
             Ok(config)
+        }
+    }
+
+    /// Kunci nilai config ke rentang yang aman.
+    ///
+    /// Tanpa ini, `max_concurrent = 0` membuat `fill_queue()` tidak pernah
+    /// memulai unduhan (semua task nyangkut di Queued selamanya) dan
+    /// `num_chunks = 0` membuat pembagian chunk gagal.
+    pub fn sanitize(&mut self) {
+        if self.max_concurrent == 0 {
+            self.max_concurrent = default_max_concurrent();
+        }
+        self.num_chunks = self.num_chunks.clamp(1, Self::MAX_CHUNKS);
+        if self.bandwidth_limit_mbps < 0.0 || self.bandwidth_limit_mbps.is_nan() {
+            self.bandwidth_limit_mbps = 0.0;
+        }
+        if self.download_dir.trim().is_empty() {
+            self.download_dir = default_download_dir();
+        }
+        if self.user_agent.trim().is_empty() {
+            self.user_agent = default_user_agent();
         }
     }
 
@@ -128,17 +162,81 @@ impl Config {
 
     pub fn resolved_download_dir(&self) -> PathBuf {
         let dir = &self.download_dir;
-        if dir.starts_with("~/") {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(&dir[2..])
-        } else {
-            PathBuf::from(dir)
+        match dir.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
+            None => PathBuf::from(dir),
         }
     }
 
     pub fn bandwidth_limit_bps(&self) -> u64 {
         if self.bandwidth_limit_mbps <= 0.0 { 0 }
         else { (self.bandwidth_limit_mbps * 1_048_576.0) as u64 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    fn cfg() -> Config {
+        Config::default()
+    }
+
+    #[test]
+    fn zero_max_concurrent_is_replaced_with_a_usable_default() {
+        let mut c = cfg();
+        c.max_concurrent = 0;
+        c.sanitize();
+        assert_eq!(c.max_concurrent, 2);
+    }
+
+    #[test]
+    fn zero_chunks_and_oversized_chunks_are_clamped() {
+        let mut c = cfg();
+        c.num_chunks = 0;
+        c.sanitize();
+        assert_eq!(c.num_chunks, 1);
+
+        c.num_chunks = 10_000;
+        c.sanitize();
+        assert_eq!(c.num_chunks, Config::MAX_CHUNKS);
+    }
+
+    #[test]
+    fn negative_or_nan_bandwidth_limit_becomes_unlimited() {
+        let mut c = cfg();
+        c.bandwidth_limit_mbps = -5.0;
+        c.sanitize();
+        assert_eq!(c.bandwidth_limit_bps(), 0);
+
+        c.bandwidth_limit_mbps = f64::NAN;
+        c.sanitize();
+        assert!(c.bandwidth_limit_mbps.is_sign_positive());
+        assert_eq!(c.bandwidth_limit_mbps, 0.0);
+    }
+
+    #[test]
+    fn empty_download_dir_and_user_agent_are_restored() {
+        let mut c = cfg();
+        c.download_dir = "   ".into();
+        c.user_agent = "".into();
+        c.sanitize();
+        assert!(!c.download_dir.trim().is_empty());
+        assert_eq!(c.user_agent, "dlm/0.6");
+    }
+
+    #[test]
+    fn clipboard_auto_add_defaults_to_off() {
+        assert!(!cfg().clipboard_auto_add);
+        assert!(cfg().clipboard_monitor);
+    }
+
+    #[test]
+    fn missing_keys_in_toml_fall_back_to_defaults() {
+        // Config lama (tanpa clipboard_auto_add) harus tetap bisa dibaca.
+        let parsed: Config = toml::from_str("max_concurrent = 3\n").unwrap();
+        assert_eq!(parsed.max_concurrent, 3);
+        assert!(!parsed.clipboard_auto_add);
+        assert_eq!(parsed.num_chunks, 4);
     }
 }

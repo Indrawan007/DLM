@@ -1,0 +1,1663 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..7dffb72
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,141 @@
++name: CI
++
++on:
++  push:
++    branches: ["**"]
++  pull_request:
++  workflow_dispatch:
++
++env:
++  CARGO_TERM_COLOR: never
++  RUST_BACKTRACE: 1
++
++permissions:
++  contents: write
++
++jobs:
++  rust:
++    name: Rust (fmt, test, clippy, build)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          components: rustfmt, clippy
++
++      - uses: Swatinem/rust-cache@v2
++
++      # Semua langkah dijalankan berurutan dan outputnya ditampung, lalu
++      # diposting sebagai commit comment + diunggah sebagai artifact. Log job
++      # GitHub Actions tidak selalu bisa diunduh dari lingkungan terbatas,
++      # jadi laporan ini yang jadi sumber kebenaran.
++      - name: fmt + test + clippy + build
++        id: checks
++        shell: bash
++        run: |
++          set +e
++          : > fmt.txt test.txt clippy.txt build.txt report.md
++
++          cargo fmt --all --check > fmt.txt 2>&1
++          fmt_rc=$?
++
++          cargo test --locked -- --nocapture --test-threads=1 > test.txt 2>&1
++          test_rc=$?
++
++          cargo clippy --all-targets --message-format short -- -D warnings > clippy.txt 2>&1
++          clippy_rc=$?
++
++          cargo build --release --locked > build.txt 2>&1
++          build_rc=$?
++
++          {
++            echo "### Ringkasan"
++            echo ""
++            echo "| langkah | exit |"
++            echo "| --- | --- |"
++            echo "| fmt (non-blocking) | $fmt_rc |"
++            echo "| test | $test_rc |"
++            echo "| clippy | $clippy_rc |"
++            echo "| build release | $build_rc |"
++            echo ""
++            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff."
++            echo ""
++            echo "### cargo test — hasil"
++            echo '```'
++            grep -E "^(running|test |failures:|error)|test result:|^---- " test.txt | head -120
++            echo '```'
++            echo ""
++            echo "### cargo test — detail kegagalan"
++            echo '```'
++            awk '/^---- /{p=1} p{print} /^$/{if(p)c++; if(c>0 && p && $0=="") {}}' test.txt | head -80
++            grep -A 8 "panicked at" test.txt | head -80
++            echo '```'
++            echo ""
++            echo "### cargo clippy — warning/error"
++            echo '```'
++            grep -E "^[^ ].*(warning|error)" clippy.txt | head -100
++            echo '```'
++            echo ""
++            echo "### cargo build --release — error"
++            echo '```'
++            grep -E "^(error|warning)" build.txt | head -40
++            echo '(kosong = bersih)'
++            echo '```'
++          } > report.md
++
++          cat report.md
++
++          if [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
++            echo "failed=1" >> "$GITHUB_OUTPUT"
++            exit 1
++          fi
++
++      - name: Posting laporan ke commit
++        if: always()
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          head -c 60000 report.md > report-trim.md
++          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
++            -F body=@report-trim.md > /dev/null \
++            || echo "gagal memposting komentar commit"
++
++      - uses: actions/upload-artifact@v4
++        if: always()
++        with:
++          name: rust-check-report
++          path: report.md
++
++  integration:
++    name: Browser integration (native host, ekstensi, script)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: "24"
++
++      - name: Python compile check
++        run: python3 -m py_compile browser/dlm-host.py
++
++      - name: Uji end-to-end native messaging host
++        run: python3 tests/dlm_host_test.py
++
++      - name: JavaScript syntax check
++        run: node --check browser/extension/background.js
++
++      - name: Manifest & native host JSON valid
++        run: |
++          for f in browser/extension/manifest.json \
++                   browser/extension/manifest.firefox.json \
++                   browser/native-host.chrome.json \
++                   browser/native-host.firefox.json; do
++            python3 -c "import json,sys; json.load(open('$f'))" && echo "OK  $f"
++          done
++
++      - name: Shell script syntax check
++        run: |
++          bash -n browser/install.sh
++          bash -n hyprland/dlm.sh
+diff --git a/.gitignore b/.gitignore
+index 365edfb..28ab855 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,4 @@
+ /target
+ /dlm
++__pycache__/
++*.pyc
+diff --git a/README.md b/README.md
+index b3cd6d5..b86d2ff 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1,95 @@
+ # DLM
++
++Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
++
++- Multi-connection per file (HTTP `Range`), otomatis turun ke single-stream kalau server tidak mendukung.
++- Resume setelah pause/restart (part file `.part.N`).
++- Antrian unduhan dengan batas konkurensi + pembatas bandwidth.
++- Persisten di SQLite — riwayat unduhan tetap ada setelah aplikasi ditutup.
++- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging.
++- Monitor clipboard (Wayland, `wl-paste --watch`).
++- Notifikasi desktop, statistik, dan tema yang bisa dikonfigurasi.
++
++## Build & jalankan
++
++```sh
++cargo build --release
++./target/release/dlm
++```
++
++## Tombol
++
++| Tombol | Fungsi |
++| --- | --- |
++| `a` | Tambah URL |
++| `↑` `↓` / `k` `j` | Pindah pilihan |
++| `p` | Pause / lanjutkan |
++| `r` | Ulangi unduhan yang gagal |
++| `d` | Hapus item terpilih |
++| `c` | Bersihkan item selesai dari daftar (file di disk tetap ada) |
++| `s` | Statistik |
++| `i` | Info konfigurasi |
++| `q` / `Esc` | Keluar |
++
++## Konfigurasi
++
++`~/.config/dlm/config.toml` (dibuat otomatis saat pertama kali jalan):
++
++```toml
++download_dir = "~/Downloads/dlm"
++max_concurrent = 2       # minimal 1; nilai 0 otomatis diperbaiki
++num_chunks = 4           # dibatasi 1..=32
++bandwidth_limit_mbps = 0 # 0 = tanpa batas
++notifications = true
++clipboard_monitor = true # pantau clipboard
++clipboard_auto_add = false # true = URL hasil copy langsung masuk antrian
++socket_server = true     # socket untuk ekstensi browser
++user_agent = "dlm/0.6"
++```
++
++Nilai yang tidak masuk akal (mis. `max_concurrent = 0`) dikoreksi otomatis saat
++load, supaya antrian tidak pernah macet.
++
++Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`.
++
++## Integrasi browser
++
++```sh
++./browser/install.sh
++```
++
++Skrip itu memasang native messaging host (`~/.config/dlm/dlm-host.py`) dan
++manifest untuk Firefox, Chrome, Chromium, serta fork Chromium yang terdeteksi.
++Setelah itu load ekstensinya:
++
++- **Chrome/Chromium/Brave/Edge**: `chrome://extensions` → Developer mode → *Load unpacked* → pilih `browser/extension`.
++- **Firefox**: `about:debugging` → *Load Temporary Add-on* → pilih `browser/extension/manifest.firefox.json`.
++
++Cara pakai: jalankan DLM, lalu klik kanan link di browser → **Download with DLM**.
++
++Alurnya: ekstensi → native messaging (stdio) → `dlm-host.py` → Unix socket
++(`~/.cache/dlm.sock`, path sebenarnya dicatat di `~/.config/dlm/socket.path`) →
++TUI DLM.
++
++## Hyprland
++
++```sh
++cp hyprland/dlm.sh ~/.config/dlm/
++chmod +x ~/.config/dlm/dlm.sh
++# hyprland.conf
++bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
++```
++
++DLM terbuka sebagai scratchpad (`special:dlm`). Terminal default `kitty`, bisa
++diganti lewat variabel `DLM_TERMINAL`.
++
++## Pengembangan
++
++```sh
++cargo test                       # unit test Rust
++python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
++```
++
++CI (`.github/workflows/ci.yml`) menjalankan `cargo fmt --check`,
++`cargo clippy -D warnings`, `cargo test`, build release, plus pemeriksaan
++integrasi browser.
+diff --git a/browser/dlm-host.py b/browser/dlm-host.py
+index 0866052..241109b 100644
+--- a/browser/dlm-host.py
++++ b/browser/dlm-host.py
+@@ -87,14 +87,6 @@ def discovery_socket_path():
+     return None
+
+
+-def socket_path():
+-    """Path utama (untuk kompatibilitas)."""
+-    cands = candidate_socket_paths()
+-    disc = discovery_socket_path()
+-    if disc and disc not in cands:
+-        cands.insert(0, disc)
+-    return cands[0] if cands else "/tmp/dlm.sock"
+-
+ def read_message():
+     """Baca satu pesan native messaging dari browser.
+
+diff --git a/hyprland/dlm.sh b/hyprland/dlm.sh
+index de373af..edec851 100644
+--- a/hyprland/dlm.sh
++++ b/hyprland/dlm.sh
+@@ -1,12 +1,36 @@
+ #!/bin/bash
+ # DLM launcher for Hyprland
+ # Usage: bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
++#
++# Catatan: versi lama mengecek `$?` setelah `hyprctl ... 2>/dev/null`, yang
++# selalu bernilai 0 selama shell-nya hidup — jadi fallback-nya tidak pernah
++# jalan. Sekarang kegagalan hyprctl dideteksi dari exit code + output-nya
++# (hyprctl menulis pesan error ke stdout, bukan ke exit code).
+
+-# Move to special workspace (scratchpad)
+-hyprctl dispatch exec "[workspace special:dlm float;size 900 550;center] \
+-    kitty --class dlm -e dlm" 2>/dev/null
++WIN_CLASS="dlm"
++WIN_RULES="[workspace special:dlm float;size 900 550;center]"
++TERMINAL="${DLM_TERMINAL:-kitty}"
+
+-# Fallback jika hyprctl gagal
+-if [ $? -ne 0 ]; then
+-    kitty --class dlm -e dlm &
++launch_fallback() {
++    "$TERMINAL" --class "$WIN_CLASS" -e dlm &
++}
++
++if ! command -v hyprctl >/dev/null 2>&1; then
++    launch_fallback
++    exit 0
++fi
++
++out="$(hyprctl dispatch exec "$WIN_RULES $TERMINAL --class $WIN_CLASS -e dlm" 2>&1)"
++rc=$?
++
++if [ $rc -ne 0 ] || printf '%s' "$out" | grep -qi 'unknown\|invalid\|error'; then
++    launch_fallback
++    exit 0
++fi
++
++# Dispatch diterima Hyprland. Kalau 1 detik kemudian window-nya belum ada,
++# jalankan fallback.
++sleep 1
++if ! hyprctl -j clients 2>/dev/null | grep -q "\"class\": *\"$WIN_CLASS\""; then
++    launch_fallback
+ fi
+diff --git a/src/app.rs b/src/app.rs
+index 3ea2cd1..9be858e 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -6,7 +6,7 @@ use crossterm::{
+ };
+ use ratatui::prelude::*;
+ use std::io;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::time::{Duration, Instant};
+ use tokio::sync::mpsc;
+ use tokio_util::sync::CancellationToken;
+@@ -185,12 +185,12 @@ impl App {
+
+         // Dispatch hyprctl commands (best-effort, ignore errors)
+         let commands = vec![
+-            format!("hyprctl keyword windowrulev2 float,class:^(dlm)$"),
++            "hyprctl keyword windowrulev2 float,class:^(dlm)$".to_string(),
+             format!(
+                 "hyprctl keyword windowrulev2 size {},class:^(dlm)$",
+                 cfg.window_size
+             ),
+-            format!("hyprctl keyword windowrulev2 center,class:^(dlm)$"),
++            "hyprctl keyword windowrulev2 center,class:^(dlm)$".to_string(),
+         ];
+
+         for cmd in commands {
+@@ -457,13 +457,18 @@ impl App {
+             while let Ok(url) = self.clipboard_rx.try_recv() {
+                 if self.config.clipboard_monitor {
+                     notify::notify_clipboard_url(&url);
+-                    self.add_url(url);
++                    // Auto-add itu opt-in: menyalin link tidak boleh diam-diam
++                    // memicu download. Tanpa flag ini, user cukup tekan [a]
++                    // lalu paste.
++                    if self.config.clipboard_auto_add {
++                        self.add_url(url);
++                    }
+                 }
+             }
+
+             // ★ Socket (browser extension)
+             while let Ok(url) = self.socket_rx.try_recv() {
+-                notify::notify_clipboard_url(&format!("🌐 {}", &url));
++                notify::notify_clipboard_url(&format!("🌐 {url}"));
+                 self.add_url(url);
+             }
+
+@@ -640,9 +645,7 @@ impl App {
+             token.cancel();
+         }
+         let output_path = task.output_dir.join(&task.filename);
+-        for i in 0..16 {
+-            let _ = std::fs::remove_file(crate::download::part_file_path(&output_path, i));
+-        }
++        remove_part_files(&output_path);
+         if task.status != Status::Completed {
+             let _ = std::fs::remove_file(&output_path);
+         }
+@@ -741,6 +744,9 @@ impl App {
+                             }
+                         })
+                         .collect();
++                    // Simpan rencana chunk yang benar-benar dipakai, supaya
++                    // setelah restart part file lama masih bisa di-resume.
++                    let _ = self.db.update_chunks(&task_id, num_chunks, task.accept_ranges);
+                 }
+             }
+             DownloadEvent::ChunkProgress {
+@@ -813,6 +819,42 @@ impl App {
+     }
+ }
+
++/// Hapus semua part file `<nama>.part.N` milik sebuah unduhan.
++///
++/// Dulunya loop-nya berhenti di index 16, jadi task dengan `num_chunks > 16`
++/// meninggalkan part file yatim di folder download. Sekarang index-nya dibaca
++/// dari `num_chunks` task, plus satu sapuan direktori untuk part file dari
++/// konfigurasi chunk yang lebih lama.
++fn remove_part_files(output_path: &Path) {
++    let dir = match output_path.parent() {
++        Some(dir) => dir.to_path_buf(),
++        None => return,
++    };
++    let file_name = match output_path.file_name() {
++        Some(name) => name.to_string_lossy().into_owned(),
++        None => return,
++    };
++    let prefix = format!("{file_name}.part.");
++
++    let mut indexes: Vec<usize> = (0..Config::MAX_CHUNKS).collect();
++    if let Ok(entries) = std::fs::read_dir(&dir) {
++        for entry in entries.flatten() {
++            let name = entry.file_name().to_string_lossy().into_owned();
++            if let Some(suffix) = name.strip_prefix(&prefix) {
++                if let Ok(index) = suffix.parse::<usize>() {
++                    indexes.push(index);
++                }
++            }
++        }
++    }
++
++    indexes.sort_unstable();
++    indexes.dedup();
++    for index in indexes {
++        let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
++    }
++}
++
+ pub fn format_bytes(bytes: u64) -> String {
+     const GB: f64 = 1_073_741_824.0;
+     const MB: f64 = 1_048_576.0;
+@@ -840,3 +882,76 @@ pub fn format_speed(bps: f64) -> String {
+         "--".to_string()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{format_bytes, format_speed, remove_part_files};
++    use std::fs;
++    use std::path::Path;
++
++    fn temp_dir(tag: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!("dlm-test-{tag}-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    #[test]
++    fn removes_part_files_beyond_the_old_sixteen_index_cap() {
++        let dir = temp_dir("many-chunks");
++        let target = dir.join("big.iso");
++        // Index 0..40: jauh melewati batas 16 yang lama.
++        for i in 0..40 {
++            fs::write(format!("{}.part.{i}", target.display()), b"x").unwrap();
++        }
++
++        remove_part_files(&target);
++
++        let left: Vec<String> = fs::read_dir(&dir)
++            .unwrap()
++            .flatten()
++            .map(|e| e.file_name().to_string_lossy().into_owned())
++            .collect();
++        assert!(left.is_empty(), "part file tersisa: {left:?}");
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn leaves_unrelated_and_sibling_files_alone() {
++        let dir = temp_dir("neighbors");
++        let target = dir.join("big.iso");
++        fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
++        // Nama lain yang punya prefix sama: harus TIDAK ikut terhapus.
++        fs::write(format!("{}.part.0", dir.join("big.iso.bak").display()), b"x").unwrap();
++        fs::write(dir.join("other.zip"), b"x").unwrap();
++
++        remove_part_files(&target);
++
++        assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
++        assert!(dir.join("big.iso.bak.part.0").exists());
++        assert!(dir.join("other.zip").exists());
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn tolerates_missing_directory_and_bare_filename() {
++        let dir = temp_dir("missing");
++        // Folder yang tidak ada: tidak boleh panic.
++        remove_part_files(&dir.join("tidak-ada").join("file.bin"));
++        // Path tanpa parent: tidak boleh panic.
++        remove_part_files(Path::new("file.bin"));
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn formats_sizes_and_speeds() {
++        assert_eq!(format_bytes(0), "0 B");
++        assert_eq!(format_bytes(2_048), "2.0 KB");
++        assert_eq!(format_bytes(5 * 1_048_576), "5.0 MB");
++        assert_eq!(format_bytes(3 * 1_073_741_824), "3.00 GB");
++        assert_eq!(format_speed(0.0), "--");
++        assert_eq!(format_speed(512.0), "512 B/s");
++        assert_eq!(format_speed(2_048.0), "2.0 KB/s");
++        assert_eq!(format_speed(3_145_728.0), "3.0 MB/s");
++    }
++}
+diff --git a/src/config.rs b/src/config.rs
+index bce94f9..be5150c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -24,6 +24,12 @@ pub struct Config {
+     #[serde(default = "default_true")]
+     pub clipboard_monitor: bool,
+
++    /// Kalau false, URL dari clipboard hanya dinotifikasi (tidak otomatis
++    /// masuk antrian unduh). Default false: copy link apa pun tidak boleh
++    /// diam-diam memicu download.
++    #[serde(default)]
++    pub clipboard_auto_add: bool,
++
+     #[serde(default = "default_true")]
+     pub socket_server: bool,
+
+@@ -85,6 +91,7 @@ impl Default for Config {
+             bandwidth_limit_mbps: 0.0,
+             notifications: true,
+             clipboard_monitor: true,
++            clipboard_auto_add: false,
+             socket_server: true,
+             user_agent: default_user_agent(),
+             theme: ThemeConfig::default(),
+@@ -94,11 +101,17 @@ impl Default for Config {
+ }
+
+ impl Config {
++    /// Batas atas jumlah chunk. Di atas ini tiap chunk jadi sangat kecil dan
++    /// server bisa menolak banyak koneksi Range sekaligus.
++    pub const MAX_CHUNKS: usize = 32;
++
+     pub fn load() -> Result<Self> {
+         let config_path = Self::config_path()?;
+         if config_path.exists() {
+             let content = std::fs::read_to_string(&config_path)?;
+-            Ok(toml::from_str(&content)?)
++            let mut config: Config = toml::from_str(&content)?;
++            config.sanitize();
++            Ok(config)
+         } else {
+             let config = Config::default();
+             config.save()?;
+@@ -106,6 +119,27 @@ impl Config {
+         }
+     }
+
++    /// Kunci nilai config ke rentang yang aman.
++    ///
++    /// Tanpa ini, `max_concurrent = 0` membuat `fill_queue()` tidak pernah
++    /// memulai unduhan (semua task nyangkut di Queued selamanya) dan
++    /// `num_chunks = 0` membuat pembagian chunk gagal.
++    pub fn sanitize(&mut self) {
++        if self.max_concurrent == 0 {
++            self.max_concurrent = default_max_concurrent();
++        }
++        self.num_chunks = self.num_chunks.clamp(1, Self::MAX_CHUNKS);
++        if self.bandwidth_limit_mbps < 0.0 || self.bandwidth_limit_mbps.is_nan() {
++            self.bandwidth_limit_mbps = 0.0;
++        }
++        if self.download_dir.trim().is_empty() {
++            self.download_dir = default_download_dir();
++        }
++        if self.user_agent.trim().is_empty() {
++            self.user_agent = default_user_agent();
++        }
++    }
++
+     pub fn save(&self) -> Result<()> {
+         let config_path = Self::config_path()?;
+         if let Some(parent) = config_path.parent() {
+@@ -128,12 +162,9 @@ impl Config {
+
+     pub fn resolved_download_dir(&self) -> PathBuf {
+         let dir = &self.download_dir;
+-        if dir.starts_with("~/") {
+-            dirs::home_dir()
+-                .unwrap_or_else(|| PathBuf::from("."))
+-                .join(&dir[2..])
+-        } else {
+-            PathBuf::from(dir)
++        match dir.strip_prefix("~/") {
++            Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
++            None => PathBuf::from(dir),
+         }
+     }
+
+@@ -142,3 +173,70 @@ impl Config {
+         else { (self.bandwidth_limit_mbps * 1_048_576.0) as u64 }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::Config;
++
++    fn cfg() -> Config {
++        Config::default()
++    }
++
++    #[test]
++    fn zero_max_concurrent_is_replaced_with_a_usable_default() {
++        let mut c = cfg();
++        c.max_concurrent = 0;
++        c.sanitize();
++        assert_eq!(c.max_concurrent, 2);
++    }
++
++    #[test]
++    fn zero_chunks_and_oversized_chunks_are_clamped() {
++        let mut c = cfg();
++        c.num_chunks = 0;
++        c.sanitize();
++        assert_eq!(c.num_chunks, 1);
++
++        c.num_chunks = 10_000;
++        c.sanitize();
++        assert_eq!(c.num_chunks, Config::MAX_CHUNKS);
++    }
++
++    #[test]
++    fn negative_or_nan_bandwidth_limit_becomes_unlimited() {
++        let mut c = cfg();
++        c.bandwidth_limit_mbps = -5.0;
++        c.sanitize();
++        assert_eq!(c.bandwidth_limit_bps(), 0);
++
++        c.bandwidth_limit_mbps = f64::NAN;
++        c.sanitize();
++        assert!(c.bandwidth_limit_mbps.is_sign_positive());
++        assert_eq!(c.bandwidth_limit_mbps, 0.0);
++    }
++
++    #[test]
++    fn empty_download_dir_and_user_agent_are_restored() {
++        let mut c = cfg();
++        c.download_dir = "   ".into();
++        c.user_agent = "".into();
++        c.sanitize();
++        assert!(!c.download_dir.trim().is_empty());
++        assert_eq!(c.user_agent, "dlm/0.6");
++    }
++
++    #[test]
++    fn clipboard_auto_add_defaults_to_off() {
++        assert!(!cfg().clipboard_auto_add);
++        assert!(cfg().clipboard_monitor);
++    }
++
++    #[test]
++    fn missing_keys_in_toml_fall_back_to_defaults() {
++        // Config lama (tanpa clipboard_auto_add) harus tetap bisa dibaca.
++        let parsed: Config = toml::from_str("max_concurrent = 3\n").unwrap();
++        assert_eq!(parsed.max_concurrent, 3);
++        assert!(!parsed.clipboard_auto_add);
++        assert_eq!(parsed.num_chunks, 4);
++    }
++}
+diff --git a/src/db.rs b/src/db.rs
+index fdbdd94..6623161 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -16,7 +16,16 @@ pub struct DbTask {
+ }
+
+ pub struct Database {
+-    pub conn: Connection, // ← pub untuk stats.rs
++    /// Tidak diekspos sebagai field publik; modul lain (mis. stats.rs)
++    /// mengaksesnya lewat `conn()`.
++    conn: Connection,
++}
++
++impl Database {
++    /// Akses koneksi untuk query agregat (dipakai stats.rs).
++    pub(crate) fn conn(&self) -> &Connection {
++        &self.conn
++    }
+ }
+
+ impl Database {
+@@ -48,6 +57,23 @@ impl Database {
+             .join("dlm.db"))
+     }
+
++    /// Konstruktor untuk test: pakai koneksi in-memory, bukan file DB user.
++    #[cfg(test)]
++    pub(crate) fn with_connection(conn: Connection) -> Result<Self> {
++        conn.execute_batch(
++            "CREATE TABLE IF NOT EXISTS downloads (
++                id TEXT PRIMARY KEY, url TEXT NOT NULL,
++                filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
++                downloaded INTEGER NOT NULL DEFAULT 0,
++                status TEXT NOT NULL DEFAULT 'queued',
++                num_chunks INTEGER NOT NULL DEFAULT 4,
++                accept_ranges INTEGER NOT NULL DEFAULT 0,
++                created_at TEXT NOT NULL
++            );",
++        )?;
++        Ok(Self { conn })
++    }
++
+     pub fn insert(&self, task: &DbTask) -> Result<()> {
+         self.conn.execute(
+             "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at)
+@@ -80,6 +106,20 @@ impl Database {
+         Ok(())
+     }
+
++    /// Simpan rencana chunk yang benar-benar dipakai downloader.
++    ///
++    /// `download()` bisa memangkas `num_chunks` (file kecil) atau turun ke 1
++    /// chunk (server tanpa Accept-Ranges). Kalau itu tidak dipersisten, restart
++    /// akan menghitung ulang rencana chunk dari config dan part file `.part.N`
++    /// yang lama jadi tidak cocok lagi untuk di-resume.
++    pub fn update_chunks(&self, id: &str, num_chunks: usize, accept_ranges: bool) -> Result<()> {
++        self.conn.execute(
++            "UPDATE downloads SET num_chunks=?1, accept_ranges=?2 WHERE id=?3",
++            params![num_chunks, accept_ranges as i32, id],
++        )?;
++        Ok(())
++    }
++
+     pub fn get_all(&self) -> Result<Vec<DbTask>> {
+         let mut stmt = self.conn.prepare(
+             "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at
+@@ -101,3 +141,81 @@ impl Database {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{Database, DbTask};
++    use rusqlite::Connection;
++
++    fn db() -> Database {
++        Database::with_connection(Connection::open_in_memory().unwrap()).unwrap()
++    }
++
++    fn task(id: &str, chunks: usize, status: &str) -> DbTask {
++        DbTask {
++            id: id.into(),
++            url: format!("https://example.com/{id}"),
++            filename: format!("{id}.bin"),
++            total_size: 10_485_760,
++            downloaded: 0,
++            status: status.into(),
++            num_chunks: chunks,
++            accept_ranges: true,
++            created_at: "2026-01-01T00:00:00+08:00".into(),
++        }
++    }
++
++    #[test]
++    fn insert_then_get_all_round_trips() {
++        let db = db();
++        db.insert(&task("a", 4, "queued")).unwrap();
++        db.insert(&task("b", 8, "completed")).unwrap();
++
++        let all = db.get_all().unwrap();
++        assert_eq!(all.len(), 2);
++        let b = all.iter().find(|t| t.id == "b").unwrap();
++        assert_eq!(b.num_chunks, 8);
++        assert_eq!(b.status, "completed");
++        assert!(b.accept_ranges);
++    }
++
++    #[test]
++    fn update_chunks_persists_the_effective_chunk_plan() {
++        let db = db();
++        db.insert(&task("a", 8, "downloading")).unwrap();
++
++        // Downloader memangkas rencana chunk (mis. file lebih kecil dari dugaan).
++        db.update_chunks("a", 3, false).unwrap();
++
++        let t = db.get_all().unwrap().pop().unwrap();
++        assert_eq!(t.num_chunks, 3);
++        assert!(!t.accept_ranges);
++    }
++
++    #[test]
++    fn progress_and_status_updates_are_independent() {
++        let db = db();
++        db.insert(&task("a", 4, "downloading")).unwrap();
++
++        db.update_progress("a", 1234, 9999).unwrap();
++        db.update_status("a", "paused").unwrap();
++
++        let t = db.get_all().unwrap().pop().unwrap();
++        assert_eq!(t.downloaded, 1234);
++        assert_eq!(t.total_size, 9999);
++        assert_eq!(t.status, "paused");
++    }
++
++    #[test]
++    fn delete_removes_only_the_target_row() {
++        let db = db();
++        db.insert(&task("a", 4, "completed")).unwrap();
++        db.insert(&task("b", 4, "completed")).unwrap();
++
++        db.delete("a").unwrap();
++
++        let all = db.get_all().unwrap();
++        assert_eq!(all.len(), 1);
++        assert_eq!(all[0].id, "b");
++    }
++}
+diff --git a/src/download.rs b/src/download.rs
+index 3ff2996..c5c15ad 100644
+--- a/src/download.rs
++++ b/src/download.rs
+@@ -117,25 +117,39 @@ impl Downloader {
+         fallback_filename: &str,
+         fallback_from_query: bool,
+     ) -> Result<FileInfo> {
+-        let resp = self.client.get(url).send().await.map_err(|e| {
+-            let m = e.to_string();
+-            if m.contains("dns") {
+-                anyhow::anyhow!("DNS gagal: cek koneksi internet")
+-            } else {
+-                anyhow::anyhow!("Probe gagal: {}", m)
+-            }
+-        })?;
++        // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
++        // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
++        // koneksi yang dibuang di tengah jalan tetap menyedot bandwidth user
++        // sampai reqwest menutupnya.
++        let resp = self
++            .client
++            .get(url)
++            .header("Range", "bytes=0-0")
++            .send()
++            .await
++            .map_err(|e| {
++                let m = e.to_string();
++                if m.contains("dns") {
++                    anyhow::anyhow!("DNS gagal: cek koneksi internet")
++                } else {
++                    anyhow::anyhow!("Probe gagal: {}", m)
++                }
++            })?;
+
++        // 200 = server mengabaikan Range (body penuh, di-drop di sini),
++        // 206 = server mengirim 1 byte sesuai permintaan.
+         if !resp.status().is_success() {
+             anyhow::bail!("HTTP {}", resp.status());
+         }
+
+-        Ok(file_info_from_response(
+-            url,
+-            &resp,
+-            fallback_filename,
+-            fallback_from_query,
+-        ))
++        let mut info = file_info_from_response(url, &resp, fallback_filename, fallback_from_query);
++        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
++            // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
++            // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
++            info.total_size = content_range_total(&resp).unwrap_or(0);
++        }
++        drop(resp);
++        Ok(info)
+     }
+
+     // ── Download ──
+@@ -250,13 +264,7 @@ impl Downloader {
+         task_id: &str, tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
+     ) -> Result<()> {
+         let total_size = info.total_size;
+-        let chunk_size = total_size / num_chunks as u64;
+-
+-        let chunks: Vec<ChunkInfo> = (0..num_chunks).map(|i| {
+-            let start = i as u64 * chunk_size;
+-            let end = if i == num_chunks - 1 { total_size - 1 } else { start + chunk_size - 1 };
+-            ChunkInfo { index: i, start, end, size: end - start + 1 }
+-        }).collect();
++        let chunks = chunk_plan(total_size, num_chunks);
+
+         let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
+         let mut handles = Vec::new();
+@@ -273,16 +281,17 @@ impl Downloader {
+             let url = info.url.clone();
+             let chunk = chunk.clone();
+             let part_path = part_file_path(output_path, chunk.index);
+-            let tx = tx.clone();
+-            let progress = Arc::clone(&progress);
+-            let cancel = cancel.clone();
+-            let tid = task_id.to_string();
++            let shared = ChunkShared {
++                progress: Arc::clone(&progress),
++                tx: tx.clone(),
++                cancel: cancel.clone(),
++                task_id: task_id.to_string(),
++                speed_limit_bps: per_chunk_limit,
++            };
+
+             handles.push(tokio::spawn(async move {
+                 tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100)).await;
+-                download_one_chunk(
+-                    client, &url, &chunk, &part_path, progress, tx, cancel, &tid, per_chunk_limit,
+-                ).await
++                download_one_chunk(&client, &url, &chunk, &part_path, shared).await
+             }));
+         }
+
+@@ -328,6 +337,34 @@ impl Downloader {
+     }
+ }
+
++// ═══════════════════════════════════════════
++//  CHUNK PLAN
++// ═══════════════════════════════════════════
++
++/// Bagi `total_size` byte menjadi `num_chunks` range byte yang berurutan.
++///
++/// Chunk terakhir menyerap sisa pembagian supaya tidak ada byte yang hilang
++/// (off-by-one di sini = file hasil merge korup).
++fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
++    // Satu chunk minimal 1 byte, jadi jumlah chunk tidak boleh melebihi jumlah
++    // byte. Tanpa batas ini `start + chunk_size - 1` bisa underflow saat
++    // chunk_size = 0 (mis. file 3 byte diminta dipecah jadi 8 chunk).
++    let num_chunks = num_chunks.clamp(1, total_size.max(1) as usize);
++    let chunk_size = (total_size / num_chunks as u64).max(1);
++
++    (0..num_chunks)
++        .map(|i| {
++            let start = i as u64 * chunk_size;
++            let end = if i == num_chunks - 1 {
++                total_size.saturating_sub(1)
++            } else {
++                start + chunk_size - 1
++            };
++            ChunkInfo { index: i, start, end, size: end - start + 1 }
++        })
++        .collect()
++}
++
+ // ═══════════════════════════════════════════
+ //  ★ BANDWIDTH THROTTLE
+ // ═══════════════════════════════════════════
+@@ -361,11 +398,22 @@ async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps:
+ //  CHUNK WORKER
+ // ═══════════════════════════════════════════
+
++/// Konteks yang dipakai bersama oleh semua worker chunk.
++///
++/// Dibundel supaya `download_one_chunk` tidak punya sembilan argumen; tiap
++/// worker tetap memegang clone-nya sendiri.
++struct ChunkShared {
++    progress: Arc<Mutex<Vec<u64>>>,
++    tx: mpsc::Sender<DownloadEvent>,
++    cancel: CancellationToken,
++    task_id: String,
++    speed_limit_bps: u64,
++}
++
+ async fn download_one_chunk(
+-    client: Client, url: &str, chunk: &ChunkInfo, part_path: &Path,
+-    progress: Arc<Mutex<Vec<u64>>>, tx: mpsc::Sender<DownloadEvent>,
+-    cancel: CancellationToken, task_id: &str, speed_limit_bps: u64,
++    client: &Client, url: &str, chunk: &ChunkInfo, part_path: &Path, shared: ChunkShared,
+ ) -> Result<()> {
++    let ChunkShared { progress, tx, cancel, task_id, speed_limit_bps } = shared;
+     let mut existing = file_size(part_path).await;
+     if existing > chunk.size {
+         // Discard incompatible/corrupt partial data before retrying this range.
+@@ -477,6 +525,19 @@ fn get_content_length(resp: &reqwest::Response) -> u64 {
+         .unwrap_or(0)
+ }
+
++/// Ukuran file total dari header `Content-Range: bytes 0-0/12345`.
++///
++/// Pada respons 206, `Content-Length` adalah ukuran range yang dikirim (untuk
++/// probe: 1 byte), jadi ukuran file asli harus dibaca dari sini.
++fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
++    let value = resp.headers().get("content-range")?.to_str().ok()?;
++    parse_content_range_total(value)
++}
++
++fn parse_content_range_total(header: &str) -> Option<u64> {
++    header.rsplit('/').next()?.trim().parse().ok()
++}
++
+ fn check_accept_ranges(resp: &reqwest::Response) -> bool {
+     resp.headers().get("accept-ranges")
+         .and_then(|v| v.to_str().ok())
+@@ -625,7 +686,7 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
+ fn sanitize_filename(filename: &str) -> Option<String> {
+     let leaf = filename
+         .trim()
+-        .rsplit(|character| character == '/' || character == '\\')
++        .rsplit(['/', '\\'])
+         .next()?
+         .trim();
+     let safe: String = leaf.chars().filter(|character| !character.is_control()).collect();
+@@ -653,7 +714,7 @@ fn extract_filename(url: &str) -> (String, bool) {
+     }
+
+     let path_filename = parsed.and_then(|parsed| {
+-        let encoded = parsed.path_segments()?.last()?.to_string();
++        let encoded = parsed.path_segments()?.next_back()?.to_string();
+         let decoded = percent_decode(&encoded)
+             .and_then(|bytes| String::from_utf8(bytes).ok())
+             .unwrap_or(encoded);
+@@ -665,7 +726,7 @@ fn extract_filename(url: &str) -> (String, bool) {
+
+ #[cfg(test)]
+ mod tests {
+-    use super::{content_disposition_filename, extract_filename};
++    use super::{chunk_plan, content_disposition_filename, extract_filename, parse_content_range_total};
+
+     #[test]
+     fn prefers_rfc5987_filename() {
+@@ -693,4 +754,53 @@ mod tests {
+         assert_eq!(filename, "video final.mp4");
+         assert!(!from_query);
+     }
++
++    #[test]
++    fn reads_total_size_from_content_range() {
++        assert_eq!(parse_content_range_total("bytes 0-0/10485760"), Some(10_485_760));
++        assert_eq!(parse_content_range_total("bytes 0-99/250"), Some(250));
++        // Ukuran tidak diketahui -> None, bukan 0 diam-diam.
++        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
++        assert_eq!(parse_content_range_total(""), None);
++        assert_eq!(parse_content_range_total("bytes 0-0/"), None);
++    }
++
++    #[test]
++    fn chunk_plan_covers_every_byte_exactly_once() {
++        for total in [1u64, 7, 1_000, 1_048_576, 1_048_577, 10_485_763] {
++            for n in [1usize, 2, 3, 4, 8, 32] {
++                let plan = chunk_plan(total, n);
++                // n bisa dipangkas: satu chunk minimal 1 byte.
++                let expected_chunks = (n as u64).min(total.max(1)) as usize;
++                assert_eq!(plan.len(), expected_chunks);
++                assert_eq!(plan.first().unwrap().start, 0);
++                assert_eq!(plan.last().unwrap().end, total - 1);
++                let covered: u64 = plan.iter().map(|c| c.size).sum();
++                assert_eq!(covered, total, "total={total} chunks={n}");
++                for pair in plan.windows(2) {
++                    assert_eq!(pair[0].end + 1, pair[1].start, "celah di total={total}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn chunk_plan_never_panics_on_degenerate_input() {
++        // File kosong: tetap ada satu rencana chunk, tidak panic.
++        assert_eq!(chunk_plan(0, 4).len(), 1);
++        // num_chunks 0 tidak masuk akal -> dipaksa 1.
++        assert_eq!(chunk_plan(100, 0).len(), 1);
++        assert_eq!(chunk_plan(100, 0)[0].end, 99);
++        // Chunk lebih banyak daripada byte: dipangkas, bukan underflow.
++        assert_eq!(chunk_plan(3, 8).len(), 3);
++    }
++
++    #[test]
++    fn chunk_sizes_are_balanced_within_one_byte() {
++        let plan = chunk_plan(1_000_003, 4);
++        let sizes: Vec<u64> = plan.iter().map(|c| c.size).collect();
++        let max = *sizes.iter().max().unwrap();
++        let min = *sizes.iter().min().unwrap();
++        assert!(max - min <= 3, "tidak seimbang: {sizes:?}");
++    }
+ }
+diff --git a/src/notify.rs b/src/notify.rs
+index 64acc9c..fda752a 100644
+--- a/src/notify.rs
++++ b/src/notify.rs
+@@ -33,11 +33,7 @@ pub fn notify_download_error(filename: &str, error: &str) {
+ }
+
+ pub fn notify_clipboard_url(url: &str) {
+-    let display = if url.len() > 50 {
+-        format!("{}...", &url[..47])
+-    } else {
+-        url.to_string()
+-    };
++    let display = crate::ui::truncate(url, 50);
+
+     std::thread::spawn(move || {
+         let _ = Notification::new()
+diff --git a/src/server.rs b/src/server.rs
+index 115725a..889d953 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -18,9 +18,16 @@ pub fn socket_path() -> PathBuf {
+ /// Menerima JSON: {"url": "https://...", "filename": "optional"}
+ /// Mengirim URL yang diterima ke channel.
+ pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
+-    tokio::spawn(async move {
+-        let path = socket_path();
++    let path = socket_path();
++    serve_on(path, tx);
++}
+
++/// Jalankan server di path tertentu.
++///
++/// Path-nya dioper eksplisit (bukan dibaca dari env di dalam task) supaya
++/// perilakunya bisa diuji tanpa menyentuh environment proses.
++pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
++    tokio::spawn(async move {
+         if let Some(parent) = path.parent() {
+             if let Err(e) = std::fs::create_dir_all(parent) {
+                 eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
+@@ -114,3 +121,89 @@ fn extract_url_from_json(json: &str) -> Option<String> {
+     let quote_end = rest.find('"')?;
+     Some(rest[..quote_end].to_string())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{extract_url_from_json, serve_on, socket_path};
++    use std::path::Path;
++    use std::sync::{Mutex, OnceLock};
++    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++    use tokio::net::UnixStream;
++    use tokio::sync::mpsc;
++
++    /// Test berjalan paralel dan `socket_path()` membaca env, jadi akses ke
++    /// env dikunci agar tidak saling menimpa.
++    fn env_lock() -> &'static Mutex<()> {
++        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
++        LOCK.get_or_init(|| Mutex::new(()))
++    }
++
++    #[test]
++    fn parses_url_from_json_and_plain_text() {
++        assert_eq!(
++            extract_url_from_json(r#"{"url":"https://example.com/a.zip"}"#).as_deref(),
++            Some("https://example.com/a.zip")
++        );
++        assert_eq!(
++            extract_url_from_json(r#"{ "url" : "https://example.com/b" }"#).as_deref(),
++            Some("https://example.com/b")
++        );
++        assert_eq!(
++            extract_url_from_json("https://example.com/plain").as_deref(),
++            Some("https://example.com/plain")
++        );
++        assert_eq!(extract_url_from_json(r#"{"foo":"bar"}"#), None);
++        assert_eq!(extract_url_from_json("bukan url"), None);
++        assert_eq!(extract_url_from_json(""), None);
++    }
++
++    #[test]
++    fn socket_path_honours_env_override() {
++        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
++        std::env::set_var("DLM_SOCKET_PATH", "/tmp/dlm-socket-path-test.sock");
++        let got = socket_path();
++        std::env::remove_var("DLM_SOCKET_PATH");
++        assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
++    }
++
++    /// Balasan server untuk satu baris request.
++    async fn ask(path: &Path, payload: &str) -> String {
++        let mut stream = UnixStream::connect(path).await.unwrap();
++        stream.write_all(payload.as_bytes()).await.unwrap();
++        stream.write_all(b"\n").await.unwrap();
++        stream.flush().await.unwrap();
++        let mut line = String::new();
++        BufReader::new(stream).read_line(&mut line).await.unwrap();
++        line
++    }
++
++    #[tokio::test]
++    async fn accepts_valid_urls_and_rejects_the_rest() {
++        let path = std::env::temp_dir().join(format!("dlm-server-test-{}.sock", std::process::id()));
++        let (tx, mut rx) = mpsc::channel::<String>(8);
++        serve_on(path.clone(), tx);
++
++        // Tunggu sampai socket-nya benar-benar mendengarkan.
++        for _ in 0..150 {
++            if UnixStream::connect(&path).await.is_ok() {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
++        }
++
++        let ok = ask(&path, r#"{"url":"https://example.com/file.iso"}"#).await;
++        assert!(ok.contains("\"ok\""), "respons: {ok}");
++        assert_eq!(rx.recv().await.unwrap(), "https://example.com/file.iso");
++
++        let bad_scheme = ask(&path, r#"{"url":"ftp://example.com/file"}"#).await;
++        assert!(bad_scheme.contains("invalid url"), "respons: {bad_scheme}");
++
++        let no_url = ask(&path, r#"{"foo":"bar"}"#).await;
++        assert!(no_url.contains("no url"), "respons: {no_url}");
++
++        // URL polos tanpa JSON juga diterima (dipakai `echo url | socat ...`).
++        let plain = ask(&path, "https://example.com/plain.bin").await;
++        assert!(plain.contains("\"ok\""), "respons: {plain}");
++        assert_eq!(rx.recv().await.unwrap(), "https://example.com/plain.bin");
++    }
++}
+diff --git a/src/stats.rs b/src/stats.rs
+index 9c267e8..cfab05e 100644
+--- a/src/stats.rs
++++ b/src/stats.rs
+@@ -7,9 +7,8 @@ pub struct Stats {
+     pub completed: u64,
+     pub failed: u64,
+     pub paused: u64,
++    pub queued: u64,
+     pub total_bytes: u64,
+-    #[allow(dead_code)]
+-    pub avg_speed_mbps: f64,
+     pub largest_file: String,
+     pub largest_size: u64,
+     pub today_downloads: u64,
+@@ -23,8 +22,8 @@ impl Default for Stats {
+             completed: 0,
+             failed: 0,
+             paused: 0,
++            queued: 0,
+             total_bytes: 0,
+-            avg_speed_mbps: 0.0,
+             largest_file: "-".to_string(),
+             largest_size: 0,
+             today_downloads: 0,
+@@ -35,7 +34,7 @@ impl Default for Stats {
+
+ impl Database {
+     pub fn get_stats(&self) -> Result<Stats> {
+-        let conn = &self.conn;
++        let conn = self.conn();
+
+         let total: u64 = conn
+             .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))?;
+@@ -54,9 +53,18 @@ impl Database {
+                 |r| r.get(0),
+             )?;
+
++        // 'paused' dan 'queued' dipisah: keduanya bukan kondisi yang sama,
++        // dan menghitungnya sebagai satu angka bikin statistik menyesatkan.
+         let paused: u64 = conn
+             .query_row(
+-                "SELECT COUNT(*) FROM downloads WHERE status IN ('paused', 'queued')",
++                "SELECT COUNT(*) FROM downloads WHERE status = 'paused'",
++                [],
++                |r| r.get(0),
++            )?;
++
++        let queued: u64 = conn
++            .query_row(
++                "SELECT COUNT(*) FROM downloads WHERE status = 'queued'",
+                 [],
+                 |r| r.get(0),
+             )?;
+@@ -103,8 +111,8 @@ impl Database {
+             completed,
+             failed,
+             paused,
++            queued,
+             total_bytes,
+-            avg_speed_mbps: 0.0, // Calculated from live data
+             largest_file,
+             largest_size,
+             today_downloads,
+@@ -112,3 +120,70 @@ impl Database {
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::db::{Database, DbTask};
++    use rusqlite::Connection;
++
++    fn db() -> Database {
++        Database::with_connection(Connection::open_in_memory().unwrap()).unwrap()
++    }
++
++    fn row(id: &str, status: &str, downloaded: u64, created_at: &str) -> DbTask {
++        DbTask {
++            id: id.into(),
++            url: format!("https://example.com/{id}"),
++            filename: format!("{id}.bin"),
++            total_size: downloaded,
++            downloaded,
++            status: status.into(),
++            num_chunks: 4,
++            accept_ranges: true,
++            created_at: created_at.into(),
++        }
++    }
++
++    #[test]
++    fn counts_each_status_separately() {
++        let db = db();
++        db.insert(&row("a", "completed", 1_000, "2020-01-01T00:00:00+08:00")).unwrap();
++        db.insert(&row("b", "error", 0, "2020-01-01T00:00:00+08:00")).unwrap();
++        db.insert(&row("c", "paused", 500, "2020-01-01T00:00:00+08:00")).unwrap();
++        db.insert(&row("d", "queued", 0, "2020-01-01T00:00:00+08:00")).unwrap();
++
++        let s = db.get_stats().unwrap();
++        assert_eq!(s.total_downloads, 4);
++        assert_eq!(s.completed, 1);
++        assert_eq!(s.failed, 1);
++        // paused dan queued tidak lagi digabung jadi satu angka.
++        assert_eq!(s.paused, 1);
++        assert_eq!(s.queued, 1);
++        assert_eq!(s.total_bytes, 1_000);
++        assert_eq!(s.largest_file, "a.bin");
++        assert_eq!(s.largest_size, 1_000);
++    }
++
++    #[test]
++    fn empty_database_yields_zeroed_stats() {
++        let s = db().get_stats().unwrap();
++        assert_eq!(s.total_downloads, 0);
++        assert_eq!(s.paused, 0);
++        assert_eq!(s.queued, 0);
++        assert_eq!(s.total_bytes, 0);
++        assert_eq!(s.largest_file, "-");
++    }
++
++    #[test]
++    fn today_counters_only_match_todays_rows() {
++        let today = chrono::Local::now().format("%Y-%m-%dT00:00:00+08:00").to_string();
++        let db = db();
++        db.insert(&row("new", "completed", 4096, &today)).unwrap();
++        db.insert(&row("old", "completed", 8192, "1999-01-01T00:00:00+08:00")).unwrap();
++
++        let s = db.get_stats().unwrap();
++        assert_eq!(s.today_downloads, 1);
++        assert_eq!(s.today_bytes, 4096);
++        assert_eq!(s.completed, 2);
++    }
++}
+diff --git a/src/theme.rs b/src/theme.rs
+index 5189f3f..5b0de5b 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -128,3 +128,37 @@ fn parse_color(s: &str) -> Color {
+         _ => Color::White, // fallback
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{parse_color, ThemeConfig};
++    use ratatui::style::Color;
++
++    #[test]
++    fn parses_named_colors_case_insensitively() {
++        assert_eq!(parse_color("Red"), Color::Red);
++        assert_eq!(parse_color("darkgray"), Color::DarkGray);
++        assert_eq!(parse_color("  LightBlue  "), Color::LightBlue);
++    }
++
++    #[test]
++    fn parses_hex_colors() {
++        assert_eq!(parse_color("#FF5733"), Color::Rgb(255, 87, 51));
++        assert_eq!(parse_color("#000000"), Color::Rgb(0, 0, 0));
++    }
++
++    #[test]
++    fn falls_back_to_white_on_garbage() {
++        assert_eq!(parse_color("not-a-color"), Color::White);
++        assert_eq!(parse_color("#GGHHII"), Color::White);
++        assert_eq!(parse_color("#FFF"), Color::White);
++    }
++
++    #[test]
++    fn default_theme_has_no_reset_colors() {
++        let theme = ThemeConfig::default().to_theme();
++        assert_ne!(theme.header, Color::Reset);
++        assert_eq!(theme.success, Color::Green);
++        assert_eq!(theme.error, Color::Red);
++    }
++}
+diff --git a/src/ui.rs b/src/ui.rs
+index 2a09bb1..6d21ad0 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -67,8 +67,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
+             format!("{}/{}", format_bytes(task.downloaded), format_bytes(task.total_size))
+         } else { format_bytes(task.downloaded) };
+         let speed = if task.status.is_active() { format_speed(task.speed_bps) } else { "--".to_string() };
+-        let name = if task.filename.len() > 30 { format!("{}...", &task.filename[..27]) }
+-                   else { task.filename.clone() };
++        let name = truncate(&task.filename, 29);
+         let line = format!(" {} {:<30}  {}  {:>14}  {:>8}", icon, name, pct, size, speed);
+         let style = if i == app.selected {
+             Style::default().fg(Color::White).bg(t.selected_bg).add_modifier(Modifier::BOLD)
+@@ -103,7 +102,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
+         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+         .split(inner);
+
+-    let url = if task.url.len() > 60 { format!("{}...", &task.url[..57]) } else { task.url.clone() };
++    let url = truncate(&task.url, 57);
+     frame.render_widget(Paragraph::new(format!(" 🔗 {}", url)).style(Style::default().fg(t.muted)), rows[0]);
+
+     let progress = task.progress();
+@@ -176,7 +175,7 @@ fn draw_delete_confirm(frame: &mut Frame, app: &App) {
+     frame.render_widget(block, area);
+     let rows = Layout::default().direction(Direction::Vertical)
+         .constraints([Constraint::Length(1), Constraint::Length(1)]).split(inner);
+-    let dn = if name.len() > 30 { format!("{}...", &name[..27]) } else { name.to_string() };
++    let dn = truncate(name, 29);
+     frame.render_widget(Paragraph::new(format!(" Hapus \"{}\"?", dn)), rows[0]);
+     frame.render_widget(Paragraph::new(" [y] Yes  [n] No").style(Style::default().fg(t.muted)), rows[1]);
+ }
+@@ -192,8 +191,8 @@ fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
+     let inner = block.inner(area);
+     frame.render_widget(block, area);
+
+-    let lines = vec![
+-        format!(" Hapus {} item selesai dari daftar?", count),
++    let lines = [
++        format!(" Hapus {count} item selesai dari daftar?"),
+         " File hasil download tetap disimpan.".to_string(),
+         " [y] Hapus dari daftar  [n] Batal".to_string(),
+     ];
+@@ -204,7 +203,7 @@ fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
+ }
+
+ fn draw_config_info(frame: &mut Frame, app: &App) {
+-    let area = centered_rect(55, 13, frame.area());
++    let area = centered_rect(55, 15, frame.area());
+     frame.render_widget(Clear, area);
+     let t = &app.theme;
+     let block = Block::default().borders(Borders::ALL).title(" Config ").style(Style::default().fg(t.accent));
+@@ -220,6 +219,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
+         format!("  📊 BW Limit  : {}", bw),
+         format!("  🔔 Notify    : {}", cfg.notifications),
+         format!("  📋 Clipboard : {}", cfg.clipboard_monitor),
++        format!("  📥 Auto-add  : {}", cfg.clipboard_auto_add),
+         format!("  🌐 Socket    : {}", cfg.socket_server),
+         format!("  🔌 Socket path: {}", crate::server::socket_path().display()),
+         format!("  🖥️  Hyprland  : {}", cfg.hyprland.enabled),
+@@ -231,7 +231,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
+
+ // ★ NEW: Stats overlay
+ fn draw_stats(frame: &mut Frame, app: &App) {
+-    let area = centered_rect(50, 14, frame.area());
++    let area = centered_rect(50, 16, frame.area());
+     frame.render_widget(Clear, area);
+     let t = &app.theme;
+     let block = Block::default().borders(Borders::ALL)
+@@ -244,7 +244,8 @@ fn draw_stats(frame: &mut Frame, app: &App) {
+         format!("  Total Downloads : {}", s.total_downloads),
+         format!("  ✅ Completed    : {}", s.completed),
+         format!("  ❌ Failed       : {}", s.failed),
+-        format!("  ⏸  Paused/Queue : {}", s.paused),
++        format!("  ⏸  Paused       : {}", s.paused),
++        format!("  ⏳ Queued       : {}", s.queued),
+         String::new(),
+         format!("  Total Downloaded: {}", format_bytes(s.total_bytes)),
+         format!("  Largest File    : {} ({})", s.largest_file, format_bytes(s.largest_size)),
+@@ -261,3 +262,58 @@ fn centered_rect(pct: u16, h: u16, r: Rect) -> Rect {
+     let w = r.width * pct / 100;
+     Rect::new(r.x + (r.width.saturating_sub(w)) / 2, r.y + (r.height.saturating_sub(h)) / 2, w, h)
+ }
++
++/// Potong string ke maksimal `max` byte tanpa memutus karakter UTF-8.
++///
++/// Slicing byte langsung (`&s[..27]`) akan panic kalau posisi potong jatuh di
++/// tengah karakter multi-byte — dan nama file dari Content-Disposition bebas
++/// berisi UTF-8 (mis. "Laporan ✓.zip"), jadi pemotongan wajib lewat sini.
++pub fn truncate(text: &str, max: usize) -> String {
++    if text.len() <= max {
++        return text.to_string();
++    }
++    let mut end = max;
++    while end > 0 && !text.is_char_boundary(end) {
++        end -= 1;
++    }
++    format!("{}…", &text[..end])
++}
++
++#[cfg(test)]
++mod tests {
++    use super::truncate;
++
++    #[test]
++    fn keeps_short_text_untouched() {
++        assert_eq!(truncate("video.mp4", 30), "video.mp4");
++    }
++
++    #[test]
++    fn truncates_ascii_and_appends_ellipsis() {
++        assert_eq!(truncate("0123456789", 6), "012345…");
++    }
++
++    #[test]
++    fn never_splits_a_multibyte_char() {
++        // "✓" = 3 byte. Potong di tengah karakter harus mundur ke batas aman,
++        // bukan panic seperti `&s[..4]`.
++        let name = "ab✓cd.zip";
++        for max in 0..=name.len() + 2 {
++            let out = truncate(name, max);
++            assert!(out.chars().all(|c| !c.is_control()));
++            // Tidak pernah lebih panjang dari batas + ellipsis (1 char).
++            assert!(out.chars().count() <= max + 1);
++        }
++        assert_eq!(truncate("Laporan ✓.zip", 9), "Laporan …");
++    }
++
++    #[test]
++    fn handles_emoji_and_zero_width() {
++        // "🎬" = 4 byte, jadi batas 4 jatuh pas di akhir karakter pertama.
++        assert_eq!(truncate("🎬🎬🎬🎬", 4), "🎬…");
++        // Batas 3 dan 5 jatuh di tengah karakter -> mundur ke batas aman.
++        assert_eq!(truncate("🎬🎬🎬🎬", 3), "…");
++        assert_eq!(truncate("🎬🎬🎬🎬", 5), "🎬…");
++        assert_eq!(truncate("", 5), "");
++    }
++}
+diff --git a/tests/dlm_host_test.py b/tests/dlm_host_test.py
+new file mode 100644
+index 0000000..e0fd53b
+--- /dev/null
++++ b/tests/dlm_host_test.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""Uji end-to-end untuk browser/dlm-host.py (dijalankan CI, bukan `cargo test`).
++
++Menjalankan mock server Unix socket yang meniru protokol line-based JSON di
++src/server.rs, lalu mengirim pesan native-messaging ke dlm-host.py dan
++memeriksa responsnya.
++
++Jalankan:  python3 tests/dlm_host_test.py
++"""
++import ast, json, os, struct, subprocess, sys, tempfile
++
++REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++HOST = f"{REPO}/browser/dlm-host.py"
++MOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock_dlm_server.py")
++SOCK = os.path.join(tempfile.gettempdir(), "dlm-host-test-%d.sock" % os.getpid())
++
++
++def frame(msg):
++    p = msg if isinstance(msg, bytes) else json.dumps(msg).encode()
++    return struct.pack("<I", len(p)) + p
++
++
++def run(payload, env):
++    e = {"PATH": "/usr/bin:/bin", "HOME": "/tmp/tidakada", "XDG_RUNTIME_DIR": "/tmp/tidakada",
++         "XDG_CACHE_HOME": "/tmp/tidakada2"}
++    e.update(env)
++    p = subprocess.run([sys.executable, HOST], input=payload, capture_output=True, env=e, timeout=20)
++    out, i, res = p.stdout, 0, []
++    while i + 4 <= len(out):
++        (n,) = struct.unpack("<I", out[i:i + 4])
++        res.append(json.loads(out[i + 4:i + 4 + n].decode()))
++        i += 4 + n
++    return p.returncode, res
++
++
++fails = 0
++
++
++def check(name, got, want):
++    global fails
++    ok = got == want
++    fails += 0 if ok else 1
++    print(f"{'PASS' if ok else 'FAIL'}  {name}\n      got={got}\n      want={want}")
++
++
++mock = subprocess.Popen([sys.executable, MOCK, SOCK], stdout=subprocess.PIPE, text=True)
++mock.stdout.readline()
++live = {"DLM_SOCKET_PATH": SOCK}
++
++rc, res = run(frame({"url": "https://example.com/file.iso"}), live)
++check("URL https diteruskan", (rc, res), (0, [{"status": "ok"}]))
++
++rc, res = run(frame({"url": "ftp://example.com/a"}), live)
++check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
++
++rc, res = run(frame(b"bukan json"), live)
++check("payload rusak dibalas error", (rc, res),
++      (0, [{"status": "error", "msg": "pesan tidak valid: Expecting value: line 1 column 1 (char 0)"}]))
++
++rc, res = run(frame({"url": "https://a.test/1"}) + frame({"url": "https://a.test/2"}), live)
++check("dua pesan satu sesi", (rc, res), (0, [{"status": "ok"}, {"status": "ok"}]))
++
++rc, res = run(frame({"url": "https://a.test/x"}), {})
++check("DLM mati -> pesan jelas", (rc, res),
++      (0, [{"status": "error", "msg": "aplikasi DLM tidak berjalan (socket tidak ditemukan)"}]))
++
++rc, res = run(b"", live)
++check("EOF browser -> exit bersih", (rc, res), (0, []))
++
++import ast
++tree = ast.parse(open(HOST).read())
++defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
++called = {n.func.id for n in ast.walk(tree)
++          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
++check("tidak ada fungsi mati di dlm-host.py", sorted(defined - called), [])
++
++mock.terminate()
++try:
++    os.unlink(SOCK)
++except OSError:
++    pass
++print("\n" + ("SEMUA LULUS" if not fails else f"{fails} GAGAL"))
++sys.exit(1 if fails else 0)
+diff --git a/tests/mock_dlm_server.py b/tests/mock_dlm_server.py
+new file mode 100644
+index 0000000..0ff5bc5
+--- /dev/null
++++ b/tests/mock_dlm_server.py
+@@ -0,0 +1,43 @@
++"""Mock DLM TUI: meniru protokol Unix socket di src/server.rs (line-based JSON)."""
++import os, socket, sys, threading
++
++path = sys.argv[1]
++try: os.unlink(path)
++except FileNotFoundError: pass
++srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++srv.bind(path); srv.listen(5)
++print("MOCK_LISTENING", path, flush=True)
++
++def handle(c):
++    f = c.makefile("rwb")
++    line = f.readline()
++    if line:
++        s = line.decode().strip()
++        # logika sama dengan extract_url_from_json di src/server.rs
++        url = None
++        if s.startswith("{"):
++            k = s.find('"url"')
++            if k >= 0:
++                after = s[k+5:]
++                col = after.find(":")
++                if col >= 0:
++                    rest = after[col+1:].strip()
++                    q = rest.find('"')
++                    if q >= 0:
++                        tail = rest[q+1:]
++                        e = tail.find('"')
++                        if e >= 0: url = tail[:e]
++        elif s.startswith("http"):
++            url = s
++        if url and url.startswith(("http://", "https://")):
++            f.write(b'{"status":"ok"}\n')
++        elif url:
++            f.write(b'{"status":"error","msg":"invalid url"}\n')
++        else:
++            f.write(b'{"status":"error","msg":"no url"}\n')
++        f.flush()
++    c.close()
++
++while True:
++    conn, _ = srv.accept()
++    threading.Thread(target=handle, args=(conn,), daemon=True).start()

@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: write
+
+jobs:
+  rust:
+    name: Rust (fmt, test, clippy, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Semua langkah dijalankan berurutan dan outputnya ditampung, lalu
+      # diposting sebagai commit comment + diunggah sebagai artifact. Log job
+      # GitHub Actions tidak selalu bisa diunduh dari lingkungan terbatas,
+      # jadi laporan ini yang jadi sumber kebenaran.
+      - name: fmt + test + clippy + build
+        id: checks
+        shell: bash
+        run: |
+          set +e
+          : > fmt.txt test.txt clippy.txt build.txt report.md
+
+          cargo fmt --all --check > fmt.txt 2>&1
+          fmt_rc=$?
+
+          cargo test --locked -- --nocapture --test-threads=1 > test.txt 2>&1
+          test_rc=$?
+
+          cargo clippy --all-targets --message-format short -- -D warnings > clippy.txt 2>&1
+          clippy_rc=$?
+
+          cargo build --release --locked > build.txt 2>&1
+          build_rc=$?
+
+          {
+            echo "### Ringkasan"
+            echo ""
+            echo "| langkah | exit |"
+            echo "| --- | --- |"
+            echo "| fmt (non-blocking) | $fmt_rc |"
+            echo "| test | $test_rc |"
+            echo "| clippy | $clippy_rc |"
+            echo "| build release | $build_rc |"
+            echo ""
+            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff."
+            echo ""
+            echo "### cargo test — hasil"
+            echo '```'
+            grep -E "^(running|test |failures:|error)|test result:|^---- " test.txt | head -120
+            echo '```'
+            echo ""
+            echo "### cargo test — detail kegagalan"
+            echo '```'
+            awk '/^---- /{p=1} p{print} /^$/{if(p)c++; if(c>0 && p && $0=="") {}}' test.txt | head -80
+            grep -A 8 "panicked at" test.txt | head -80
+            echo '```'
+            echo ""
+            echo "### cargo clippy — warning/error"
+            echo '```'
+            grep -E "^[^ ].*(warning|error)" clippy.txt | head -100
+            echo '```'
+            echo ""
+            echo "### cargo build --release — error"
+            echo '```'
+            grep -E "^(error|warning)" build.txt | head -40
+            echo '(kosong = bersih)'
+            echo '```'
+          } > report.md
+
+          cat report.md
+
+          if [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
+            echo "failed=1" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Posting laporan ke commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          head -c 60000 report.md > report-trim.md
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
+            -F body=@report-trim.md > /dev/null \
+            || echo "gagal memposting komentar commit"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-check-report
+          path: report.md
+
+  integration:
+    name: Browser integration (native host, ekstensi, script)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Python compile check
+        run: python3 -m py_compile browser/dlm-host.py
+
+      - name: Uji end-to-end native messaging host
+        run: python3 tests/dlm_host_test.py
+
+      - name: JavaScript syntax check
+        run: node --check browser/extension/background.js
+
+      - name: Manifest & native host JSON valid
+        run: |
+          for f in browser/extension/manifest.json \
+                   browser/extension/manifest.firefox.json \
+                   browser/native-host.chrome.json \
+                   browser/native-host.firefox.json; do
+            python3 -c "import json,sys; json.load(open('$f'))" && echo "OK  $f"
+          done
+
+      - name: Shell script syntax check
+        run: |
+          bash -n browser/install.sh
+          bash -n hyprland/dlm.sh

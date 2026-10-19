@@ -1,2 +1,5 @@
 /target
 /dlm
+__pycache__/
+*.pyc
+dlm-fix.patch
