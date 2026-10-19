@@ -117,23 +117,38 @@ impl Downloader {
         fallback_filename: &str,
         fallback_from_query: bool,
     ) -> Result<FileInfo> {
-        let resp = self.client.get(url).send().await.map_err(|e| {
-            let m = e.to_string();
-            if m.contains("dns") {
-                anyhow::anyhow!("DNS gagal: cek koneksi internet")
-            } else {
-                anyhow::anyhow!("Probe gagal: {}", m)
-            }
-        })?;
+        // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
+        // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
+        // koneksi yang dibuang di tengah jalan tetap menyedot bandwidth user
+        // sampai reqwest menutupnya.
+        let resp = self
+            .client
+            .get(url)
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .map_err(|e| {
+                let m = e.to_string();
+                if m.contains("dns") {
+                    anyhow::anyhow!("DNS gagal: cek koneksi internet")
+                } else {
+                    anyhow::anyhow!("Probe gagal: {}", m)
+                }
+            })?;
 
+        // 200 = server mengabaikan Range (body penuh, di-drop di sini),
+        // 206 = server mengirim 1 byte sesuai permintaan.
         if !resp.status().is_success() {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let info = file_info_from_response(url, &resp, fallback_filename, fallback_from_query);
-        // Kita cuma butuh header. Tanpa abort(), koneksi tetap membaca body
-        // sampai habis di background dan membuang bandwidth user.
-        resp.abort();
+        let mut info = file_info_from_response(url, &resp, fallback_filename, fallback_from_query);
+        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
+            // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
+            info.total_size = content_range_total(&resp).unwrap_or(0);
+        }
+        drop(resp);
         Ok(info)
     }
 
@@ -495,6 +510,15 @@ fn get_content_length(resp: &reqwest::Response) -> u64 {
         .unwrap_or(0)
 }
 
+/// Ukuran file total dari header `Content-Range: bytes 0-0/12345`.
+///
+/// Pada respons 206, `Content-Length` adalah ukuran range yang dikirim (untuk
+/// probe: 1 byte), jadi ukuran file asli harus dibaca dari sini.
+fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let value = resp.headers().get("content-range")?.to_str().ok()?;
+    value.rsplit('/').next()?.trim().parse().ok()
+}
+
 fn check_accept_ranges(resp: &reqwest::Response) -> bool {
     resp.headers().get("accept-ranges")
         .and_then(|v| v.to_str().ok())
@@ -683,7 +707,7 @@ fn extract_filename(url: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_plan, content_disposition_filename, extract_filename};
+    use super::{chunk_plan, content_disposition_filename, content_range_total, extract_filename};
 
     #[test]
     fn prefers_rfc5987_filename() {
@@ -710,6 +734,35 @@ mod tests {
         let (filename, from_query) = extract_filename("https://example.com/video%20final.mp4");
         assert_eq!(filename, "video final.mp4");
         assert!(!from_query);
+    }
+
+    #[test]
+    fn reads_total_size_from_content_range() {
+        let resp = reqwest::Response::from(
+            http::Response::builder()
+                .status(206)
+                .header("content-range", "bytes 0-0/10485760")
+                .header("content-length", "1")
+                .body("")
+                .unwrap(),
+        );
+        assert_eq!(content_range_total(&resp), Some(10_485_760));
+
+        // Server yang tidak mengirim Content-Range -> None, bukan 0 diam-diam.
+        let tanpa = reqwest::Response::from(
+            http::Response::builder().status(200).body("").unwrap(),
+        );
+        assert_eq!(content_range_total(&tanpa), None);
+
+        // Format "bytes 0-0/*" (ukuran tidak diketahui) tidak boleh jadi angka.
+        let bintang = reqwest::Response::from(
+            http::Response::builder()
+                .status(206)
+                .header("content-range", "bytes 0-0/*")
+                .body("")
+                .unwrap(),
+        );
+        assert_eq!(content_range_total(&bintang), None);
     }
 
     #[test]

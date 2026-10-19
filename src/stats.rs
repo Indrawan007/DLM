@@ -34,7 +34,7 @@ impl Default for Stats {
 
 impl Database {
     pub fn get_stats(&self) -> Result<Stats> {
-        let conn = &self.conn;
+        let conn = self.conn();
 
         let total: u64 = conn
             .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))?;

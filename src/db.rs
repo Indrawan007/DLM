@@ -16,9 +16,16 @@ pub struct DbTask {
 }
 
 pub struct Database {
-    /// Koneksinya privat; modul lain (mis. stats.rs) mengaksesnya lewat
-    /// `impl Database` di crate yang sama, bukan lewat field publik.
+    /// Tidak diekspos sebagai field publik; modul lain (mis. stats.rs)
+    /// mengaksesnya lewat `conn()`.
     conn: Connection,
+}
+
+impl Database {
+    /// Akses koneksi untuk query agregat (dipakai stats.rs).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
 }
 
 impl Database {
@@ -52,7 +59,7 @@ impl Database {
 
     /// Konstruktor untuk test: pakai koneksi in-memory, bukan file DB user.
     #[cfg(test)]
-    fn with_connection(conn: Connection) -> Result<Self> {
+    pub(crate) fn with_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY, url TEXT NOT NULL,
