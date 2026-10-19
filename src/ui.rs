@@ -191,8 +191,8 @@ fn draw_clear_completed_confirm(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = vec![
-        format!(" Hapus {} item selesai dari daftar?", count),
+    let lines = [
+        format!(" Hapus {count} item selesai dari daftar?"),
         " File hasil download tetap disimpan.".to_string(),
         " [y] Hapus dari daftar  [n] Batal".to_string(),
     ];

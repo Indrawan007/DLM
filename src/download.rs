@@ -281,16 +281,17 @@ impl Downloader {
             let url = info.url.clone();
             let chunk = chunk.clone();
             let part_path = part_file_path(output_path, chunk.index);
-            let tx = tx.clone();
-            let progress = Arc::clone(&progress);
-            let cancel = cancel.clone();
-            let tid = task_id.to_string();
+            let shared = ChunkShared {
+                progress: Arc::clone(&progress),
+                tx: tx.clone(),
+                cancel: cancel.clone(),
+                task_id: task_id.to_string(),
+                speed_limit_bps: per_chunk_limit,
+            };
 
             handles.push(tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100)).await;
-                download_one_chunk(
-                    client, &url, &chunk, &part_path, progress, tx, cancel, &tid, per_chunk_limit,
-                ).await
+                download_one_chunk(&client, &url, &chunk, &part_path, shared).await
             }));
         }
 
@@ -394,11 +395,22 @@ async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps:
 //  CHUNK WORKER
 // ═══════════════════════════════════════════
 
+/// Konteks yang dipakai bersama oleh semua worker chunk.
+///
+/// Dibundel supaya `download_one_chunk` tidak punya sembilan argumen; tiap
+/// worker tetap memegang clone-nya sendiri.
+struct ChunkShared {
+    progress: Arc<Mutex<Vec<u64>>>,
+    tx: mpsc::Sender<DownloadEvent>,
+    cancel: CancellationToken,
+    task_id: String,
+    speed_limit_bps: u64,
+}
+
 async fn download_one_chunk(
-    client: Client, url: &str, chunk: &ChunkInfo, part_path: &Path,
-    progress: Arc<Mutex<Vec<u64>>>, tx: mpsc::Sender<DownloadEvent>,
-    cancel: CancellationToken, task_id: &str, speed_limit_bps: u64,
+    client: &Client, url: &str, chunk: &ChunkInfo, part_path: &Path, shared: ChunkShared,
 ) -> Result<()> {
+    let ChunkShared { progress, tx, cancel, task_id, speed_limit_bps } = shared;
     let mut existing = file_size(part_path).await;
     if existing > chunk.size {
         // Discard incompatible/corrupt partial data before retrying this range.
@@ -516,7 +528,11 @@ fn get_content_length(resp: &reqwest::Response) -> u64 {
 /// probe: 1 byte), jadi ukuran file asli harus dibaca dari sini.
 fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
     let value = resp.headers().get("content-range")?.to_str().ok()?;
-    value.rsplit('/').next()?.trim().parse().ok()
+    parse_content_range_total(value)
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    header.rsplit('/').next()?.trim().parse().ok()
 }
 
 fn check_accept_ranges(resp: &reqwest::Response) -> bool {
@@ -667,7 +683,7 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
 fn sanitize_filename(filename: &str) -> Option<String> {
     let leaf = filename
         .trim()
-        .rsplit(|character| character == '/' || character == '\\')
+        .rsplit(['/', '\\'])
         .next()?
         .trim();
     let safe: String = leaf.chars().filter(|character| !character.is_control()).collect();
@@ -695,7 +711,7 @@ fn extract_filename(url: &str) -> (String, bool) {
     }
 
     let path_filename = parsed.and_then(|parsed| {
-        let encoded = parsed.path_segments()?.last()?.to_string();
+        let encoded = parsed.path_segments()?.next_back()?.to_string();
         let decoded = percent_decode(&encoded)
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or(encoded);
@@ -707,7 +723,7 @@ fn extract_filename(url: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_plan, content_disposition_filename, content_range_total, extract_filename};
+    use super::{chunk_plan, content_disposition_filename, extract_filename, parse_content_range_total};
 
     #[test]
     fn prefers_rfc5987_filename() {
@@ -738,31 +754,12 @@ mod tests {
 
     #[test]
     fn reads_total_size_from_content_range() {
-        let resp = reqwest::Response::from(
-            http::Response::builder()
-                .status(206)
-                .header("content-range", "bytes 0-0/10485760")
-                .header("content-length", "1")
-                .body("")
-                .unwrap(),
-        );
-        assert_eq!(content_range_total(&resp), Some(10_485_760));
-
-        // Server yang tidak mengirim Content-Range -> None, bukan 0 diam-diam.
-        let tanpa = reqwest::Response::from(
-            http::Response::builder().status(200).body("").unwrap(),
-        );
-        assert_eq!(content_range_total(&tanpa), None);
-
-        // Format "bytes 0-0/*" (ukuran tidak diketahui) tidak boleh jadi angka.
-        let bintang = reqwest::Response::from(
-            http::Response::builder()
-                .status(206)
-                .header("content-range", "bytes 0-0/*")
-                .body("")
-                .unwrap(),
-        );
-        assert_eq!(content_range_total(&bintang), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/10485760"), Some(10_485_760));
+        assert_eq!(parse_content_range_total("bytes 0-99/250"), Some(250));
+        // Ukuran tidak diketahui -> None, bukan 0 diam-diam.
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total(""), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/"), None);
     }
 
     #[test]

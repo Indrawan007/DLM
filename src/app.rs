@@ -185,12 +185,12 @@ impl App {
 
         // Dispatch hyprctl commands (best-effort, ignore errors)
         let commands = vec![
-            format!("hyprctl keyword windowrulev2 float,class:^(dlm)$"),
+            "hyprctl keyword windowrulev2 float,class:^(dlm)$".to_string(),
             format!(
                 "hyprctl keyword windowrulev2 size {},class:^(dlm)$",
                 cfg.window_size
             ),
-            format!("hyprctl keyword windowrulev2 center,class:^(dlm)$"),
+            "hyprctl keyword windowrulev2 center,class:^(dlm)$".to_string(),
         ];
 
         for cmd in commands {
@@ -468,7 +468,7 @@ impl App {
 
             // ★ Socket (browser extension)
             while let Ok(url) = self.socket_rx.try_recv() {
-                notify::notify_clipboard_url(&format!("🌐 {}", &url));
+                notify::notify_clipboard_url(&format!("🌐 {url}"));
                 self.add_url(url);
             }
 

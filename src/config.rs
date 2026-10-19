@@ -162,12 +162,9 @@ impl Config {
 
     pub fn resolved_download_dir(&self) -> PathBuf {
         let dir = &self.download_dir;
-        if dir.starts_with("~/") {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(&dir[2..])
-        } else {
-            PathBuf::from(dir)
+        match dir.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
+            None => PathBuf::from(dir),
         }
     }
 
