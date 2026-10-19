@@ -35,43 +35,55 @@ jobs:
         shell: bash
         run: |
           set +e
-          : > report.md
+          : > fmt.txt test.txt clippy.txt build.txt report.md
 
-          echo '## cargo fmt --all --check' >> report.md
-          echo '```' >> report.md
-          cargo fmt --all --check >> report.md 2>&1
+          cargo fmt --all --check > fmt.txt 2>&1
           fmt_rc=$?
-          echo '```' >> report.md
-          echo "fmt: exit $fmt_rc (non-blocking)" >> report.md
 
-          echo '## cargo test' >> report.md
-          echo '```' >> report.md
-          cargo test --locked -- --nocapture --test-threads=1 >> report.md 2>&1
+          cargo test --locked -- --nocapture --test-threads=1 > test.txt 2>&1
           test_rc=$?
-          echo '```' >> report.md
 
-          echo '## cargo clippy --all-targets -- -D warnings' >> report.md
-          echo '```' >> report.md
-          cargo clippy --all-targets --message-format short -- -D warnings >> report.md 2>&1
+          cargo clippy --all-targets --message-format short -- -D warnings > clippy.txt 2>&1
           clippy_rc=$?
-          echo '```' >> report.md
 
-          echo '## cargo build --release' >> report.md
-          echo '```' >> report.md
-          cargo build --release --locked >> report.md 2>&1
+          cargo build --release --locked > build.txt 2>&1
           build_rc=$?
-          echo '```' >> report.md
 
           {
+            echo "### Ringkasan"
+            echo ""
             echo "| langkah | exit |"
             echo "| --- | --- |"
             echo "| fmt (non-blocking) | $fmt_rc |"
             echo "| test | $test_rc |"
             echo "| clippy | $clippy_rc |"
             echo "| build release | $build_rc |"
-          } > summary.md
+            echo ""
+            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff."
+            echo ""
+            echo "### cargo test — hasil"
+            echo '```'
+            grep -E "^(running|test |failures:|error)|test result:|^---- " test.txt | head -120
+            echo '```'
+            echo ""
+            echo "### cargo test — detail kegagalan"
+            echo '```'
+            awk '/^---- /{p=1} p{print} /^$/{if(p)c++; if(c>0 && p && $0=="") {}}' test.txt | head -80
+            grep -A 8 "panicked at" test.txt | head -80
+            echo '```'
+            echo ""
+            echo "### cargo clippy — warning/error"
+            echo '```'
+            grep -E "^[^ ].*(warning|error)" clippy.txt | head -100
+            echo '```'
+            echo ""
+            echo "### cargo build --release — error"
+            echo '```'
+            grep -E "^(error|warning)" build.txt | head -40
+            echo '(kosong = bersih)'
+            echo '```'
+          } > report.md
 
-          cat summary.md >> report.md
           cat report.md
 
           if [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
