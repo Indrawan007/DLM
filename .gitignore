@@ -1,2 +1,4 @@
 /target
 /dlm
+__pycache__/
+*.pyc

@@ -16,7 +16,9 @@ pub struct DbTask {
 }
 
 pub struct Database {
-    pub conn: Connection, // ← pub untuk stats.rs
+    /// Koneksinya privat; modul lain (mis. stats.rs) mengaksesnya lewat
+    /// `impl Database` di crate yang sama, bukan lewat field publik.
+    conn: Connection,
 }
 
 impl Database {
@@ -46,6 +48,23 @@ impl Database {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("dlm")
             .join("dlm.db"))
+    }
+
+    /// Konstruktor untuk test: pakai koneksi in-memory, bukan file DB user.
+    #[cfg(test)]
+    fn with_connection(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY, url TEXT NOT NULL,
+                filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
+                downloaded INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                num_chunks INTEGER NOT NULL DEFAULT 4,
+                accept_ranges INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+        Ok(Self { conn })
     }
 
     pub fn insert(&self, task: &DbTask) -> Result<()> {
@@ -80,6 +99,20 @@ impl Database {
         Ok(())
     }
 
+    /// Simpan rencana chunk yang benar-benar dipakai downloader.
+    ///
+    /// `download()` bisa memangkas `num_chunks` (file kecil) atau turun ke 1
+    /// chunk (server tanpa Accept-Ranges). Kalau itu tidak dipersisten, restart
+    /// akan menghitung ulang rencana chunk dari config dan part file `.part.N`
+    /// yang lama jadi tidak cocok lagi untuk di-resume.
+    pub fn update_chunks(&self, id: &str, num_chunks: usize, accept_ranges: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET num_chunks=?1, accept_ranges=?2 WHERE id=?3",
+            params![num_chunks, accept_ranges as i32, id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_all(&self) -> Result<Vec<DbTask>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at
@@ -99,5 +132,83 @@ impl Database {
     pub fn delete(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM downloads WHERE id=?1", params![id])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Database, DbTask};
+    use rusqlite::Connection;
+
+    fn db() -> Database {
+        Database::with_connection(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn task(id: &str, chunks: usize, status: &str) -> DbTask {
+        DbTask {
+            id: id.into(),
+            url: format!("https://example.com/{id}"),
+            filename: format!("{id}.bin"),
+            total_size: 10_485_760,
+            downloaded: 0,
+            status: status.into(),
+            num_chunks: chunks,
+            accept_ranges: true,
+            created_at: "2026-01-01T00:00:00+08:00".into(),
+        }
+    }
+
+    #[test]
+    fn insert_then_get_all_round_trips() {
+        let db = db();
+        db.insert(&task("a", 4, "queued")).unwrap();
+        db.insert(&task("b", 8, "completed")).unwrap();
+
+        let all = db.get_all().unwrap();
+        assert_eq!(all.len(), 2);
+        let b = all.iter().find(|t| t.id == "b").unwrap();
+        assert_eq!(b.num_chunks, 8);
+        assert_eq!(b.status, "completed");
+        assert!(b.accept_ranges);
+    }
+
+    #[test]
+    fn update_chunks_persists_the_effective_chunk_plan() {
+        let db = db();
+        db.insert(&task("a", 8, "downloading")).unwrap();
+
+        // Downloader memangkas rencana chunk (mis. file lebih kecil dari dugaan).
+        db.update_chunks("a", 3, false).unwrap();
+
+        let t = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(t.num_chunks, 3);
+        assert!(!t.accept_ranges);
+    }
+
+    #[test]
+    fn progress_and_status_updates_are_independent() {
+        let db = db();
+        db.insert(&task("a", 4, "downloading")).unwrap();
+
+        db.update_progress("a", 1234, 9999).unwrap();
+        db.update_status("a", "paused").unwrap();
+
+        let t = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(t.downloaded, 1234);
+        assert_eq!(t.total_size, 9999);
+        assert_eq!(t.status, "paused");
+    }
+
+    #[test]
+    fn delete_removes_only_the_target_row() {
+        let db = db();
+        db.insert(&task("a", 4, "completed")).unwrap();
+        db.insert(&task("b", 4, "completed")).unwrap();
+
+        db.delete("a").unwrap();
+
+        let all = db.get_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "b");
     }
 }

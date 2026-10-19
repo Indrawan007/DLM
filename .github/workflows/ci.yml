@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked -- --nocapture
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+  integration:
+    name: Browser integration (native host, ekstensi, script)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Python compile check
+        run: python3 -m py_compile browser/dlm-host.py
+
+      - name: Uji end-to-end native messaging host
+        run: python3 tests/dlm_host_test.py
+
+      - name: JavaScript syntax check
+        run: node --check browser/extension/background.js
+
+      - name: Manifest & native host JSON valid
+        run: |
+          for f in browser/extension/manifest.json \
+                   browser/extension/manifest.firefox.json \
+                   browser/native-host.chrome.json \
+                   browser/native-host.firefox.json; do
+            python3 -c "import json,sys; json.load(open('$f'))" && echo "OK  $f"
+          done
+
+      - name: Shell script syntax check
+        run: |
+          bash -n browser/install.sh
+          bash -n hyprland/dlm.sh

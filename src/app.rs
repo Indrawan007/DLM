@@ -457,7 +457,12 @@ impl App {
             while let Ok(url) = self.clipboard_rx.try_recv() {
                 if self.config.clipboard_monitor {
                     notify::notify_clipboard_url(&url);
-                    self.add_url(url);
+                    // Auto-add itu opt-in: menyalin link tidak boleh diam-diam
+                    // memicu download. Tanpa flag ini, user cukup tekan [a]
+                    // lalu paste.
+                    if self.config.clipboard_auto_add {
+                        self.add_url(url);
+                    }
                 }
             }
 
@@ -640,9 +645,7 @@ impl App {
             token.cancel();
         }
         let output_path = task.output_dir.join(&task.filename);
-        for i in 0..16 {
-            let _ = std::fs::remove_file(crate::download::part_file_path(&output_path, i));
-        }
+        remove_part_files(&output_path);
         if task.status != Status::Completed {
             let _ = std::fs::remove_file(&output_path);
         }
@@ -741,6 +744,9 @@ impl App {
                             }
                         })
                         .collect();
+                    // Simpan rencana chunk yang benar-benar dipakai, supaya
+                    // setelah restart part file lama masih bisa di-resume.
+                    let _ = self.db.update_chunks(&task_id, num_chunks, task.accept_ranges);
                 }
             }
             DownloadEvent::ChunkProgress {
@@ -813,6 +819,42 @@ impl App {
     }
 }
 
+/// Hapus semua part file `<nama>.part.N` milik sebuah unduhan.
+///
+/// Dulunya loop-nya berhenti di index 16, jadi task dengan `num_chunks > 16`
+/// meninggalkan part file yatim di folder download. Sekarang index-nya dibaca
+/// dari `num_chunks` task, plus satu sapuan direktori untuk part file dari
+/// konfigurasi chunk yang lebih lama.
+fn remove_part_files(output_path: &Path) {
+    let dir = match output_path.parent() {
+        Some(dir) => dir.to_path_buf(),
+        None => return,
+    };
+    let file_name = match output_path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => return,
+    };
+    let prefix = format!("{file_name}.part.");
+
+    let mut indexes: Vec<usize> = (0..Config::MAX_CHUNKS).collect();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(suffix) = name.strip_prefix(&prefix) {
+                if let Ok(index) = suffix.parse::<usize>() {
+                    indexes.push(index);
+                }
+            }
+        }
+    }
+
+    indexes.sort_unstable();
+    indexes.dedup();
+    for index in indexes {
+        let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const GB: f64 = 1_073_741_824.0;
     const MB: f64 = 1_048_576.0;
@@ -838,5 +880,78 @@ pub fn format_speed(bps: f64) -> String {
         format!("{:.0} B/s", bps)
     } else {
         "--".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bytes, format_speed, remove_part_files};
+    use std::fs;
+    use std::path::Path;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dlm-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn removes_part_files_beyond_the_old_sixteen_index_cap() {
+        let dir = temp_dir("many-chunks");
+        let target = dir.join("big.iso");
+        // Index 0..40: jauh melewati batas 16 yang lama.
+        for i in 0..40 {
+            fs::write(format!("{}.part.{i}", target.display()), b"x").unwrap();
+        }
+
+        remove_part_files(&target);
+
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "part file tersisa: {left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaves_unrelated_and_sibling_files_alone() {
+        let dir = temp_dir("neighbors");
+        let target = dir.join("big.iso");
+        fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
+        // Nama lain yang punya prefix sama: harus TIDAK ikut terhapus.
+        fs::write(format!("{}.part.0", dir.join("big.iso.bak").display()), b"x").unwrap();
+        fs::write(dir.join("other.zip"), b"x").unwrap();
+
+        remove_part_files(&target);
+
+        assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
+        assert!(dir.join("big.iso.bak.part.0").exists());
+        assert!(dir.join("other.zip").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tolerates_missing_directory_and_bare_filename() {
+        let dir = temp_dir("missing");
+        // Folder yang tidak ada: tidak boleh panic.
+        remove_part_files(&dir.join("tidak-ada").join("file.bin"));
+        // Path tanpa parent: tidak boleh panic.
+        remove_part_files(Path::new("file.bin"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_sizes_and_speeds() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(2_048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1_048_576), "5.0 MB");
+        assert_eq!(format_bytes(3 * 1_073_741_824), "3.00 GB");
+        assert_eq!(format_speed(0.0), "--");
+        assert_eq!(format_speed(512.0), "512 B/s");
+        assert_eq!(format_speed(2_048.0), "2.0 KB/s");
+        assert_eq!(format_speed(3_145_728.0), "3.0 MB/s");
     }
 }

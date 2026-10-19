@@ -128,3 +128,37 @@ fn parse_color(s: &str) -> Color {
         _ => Color::White, // fallback
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_color, ThemeConfig};
+    use ratatui::style::Color;
+
+    #[test]
+    fn parses_named_colors_case_insensitively() {
+        assert_eq!(parse_color("Red"), Color::Red);
+        assert_eq!(parse_color("darkgray"), Color::DarkGray);
+        assert_eq!(parse_color("  LightBlue  "), Color::LightBlue);
+    }
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(parse_color("#FF5733"), Color::Rgb(255, 87, 51));
+        assert_eq!(parse_color("#000000"), Color::Rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn falls_back_to_white_on_garbage() {
+        assert_eq!(parse_color("not-a-color"), Color::White);
+        assert_eq!(parse_color("#GGHHII"), Color::White);
+        assert_eq!(parse_color("#FFF"), Color::White);
+    }
+
+    #[test]
+    fn default_theme_has_no_reset_colors() {
+        let theme = ThemeConfig::default().to_theme();
+        assert_ne!(theme.header, Color::Reset);
+        assert_eq!(theme.success, Color::Green);
+        assert_eq!(theme.error, Color::Red);
+    }
+}

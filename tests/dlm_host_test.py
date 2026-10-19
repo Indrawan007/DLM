@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Uji end-to-end untuk browser/dlm-host.py (dijalankan CI, bukan `cargo test`).
+
+Menjalankan mock server Unix socket yang meniru protokol line-based JSON di
+src/server.rs, lalu mengirim pesan native-messaging ke dlm-host.py dan
+memeriksa responsnya.
+
+Jalankan:  python3 tests/dlm_host_test.py
+"""
+import ast, json, os, struct, subprocess, sys, tempfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOST = f"{REPO}/browser/dlm-host.py"
+MOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock_dlm_server.py")
+SOCK = os.path.join(tempfile.gettempdir(), "dlm-host-test-%d.sock" % os.getpid())
+
+
+def frame(msg):
+    p = msg if isinstance(msg, bytes) else json.dumps(msg).encode()
+    return struct.pack("<I", len(p)) + p
+
+
+def run(payload, env):
+    e = {"PATH": "/usr/bin:/bin", "HOME": "/tmp/tidakada", "XDG_RUNTIME_DIR": "/tmp/tidakada",
+         "XDG_CACHE_HOME": "/tmp/tidakada2"}
+    e.update(env)
+    p = subprocess.run([sys.executable, HOST], input=payload, capture_output=True, env=e, timeout=20)
+    out, i, res = p.stdout, 0, []
+    while i + 4 <= len(out):
+        (n,) = struct.unpack("<I", out[i:i + 4])
+        res.append(json.loads(out[i + 4:i + 4 + n].decode()))
+        i += 4 + n
+    return p.returncode, res
+
+
+fails = 0
+
+
+def check(name, got, want):
+    global fails
+    ok = got == want
+    fails += 0 if ok else 1
+    print(f"{'PASS' if ok else 'FAIL'}  {name}\n      got={got}\n      want={want}")
+
+
+mock = subprocess.Popen([sys.executable, MOCK, SOCK], stdout=subprocess.PIPE, text=True)
+mock.stdout.readline()
+live = {"DLM_SOCKET_PATH": SOCK}
+
+rc, res = run(frame({"url": "https://example.com/file.iso"}), live)
+check("URL https diteruskan", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "ftp://example.com/a"}), live)
+check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
+
+rc, res = run(frame(b"bukan json"), live)
+check("payload rusak dibalas error", (rc, res),
+      (0, [{"status": "error", "msg": "pesan tidak valid: Expecting value: line 1 column 1 (char 0)"}]))
+
+rc, res = run(frame({"url": "https://a.test/1"}) + frame({"url": "https://a.test/2"}), live)
+check("dua pesan satu sesi", (rc, res), (0, [{"status": "ok"}, {"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/x"}), {})
+check("DLM mati -> pesan jelas", (rc, res),
+      (0, [{"status": "error", "msg": "aplikasi DLM tidak berjalan (socket tidak ditemukan)"}]))
+
+rc, res = run(b"", live)
+check("EOF browser -> exit bersih", (rc, res), (0, []))
+
+import ast
+tree = ast.parse(open(HOST).read())
+defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+called = {n.func.id for n in ast.walk(tree)
+          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+check("tidak ada fungsi mati di dlm-host.py", sorted(defined - called), [])
+
+mock.terminate()
+try:
+    os.unlink(SOCK)
+except OSError:
+    pass
+print("\n" + ("SEMUA LULUS" if not fails else f"{fails} GAGAL"))
+sys.exit(1 if fails else 0)

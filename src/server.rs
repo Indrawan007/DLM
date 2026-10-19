@@ -114,3 +114,95 @@ fn extract_url_from_json(json: &str) -> Option<String> {
     let quote_end = rest.find('"')?;
     Some(rest[..quote_end].to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_url_from_json, socket_path, spawn_socket_server};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
+
+    /// Test berjalan paralel dan `socket_path()` membaca env, jadi akses ke
+    /// env dikunci agar tidak saling menimpa.
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn parses_url_from_json_and_plain_text() {
+        assert_eq!(
+            extract_url_from_json(r#"{"url":"https://example.com/a.zip"}"#).as_deref(),
+            Some("https://example.com/a.zip")
+        );
+        assert_eq!(
+            extract_url_from_json(r#"{ "url" : "https://example.com/b" }"#).as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            extract_url_from_json("https://example.com/plain").as_deref(),
+            Some("https://example.com/plain")
+        );
+        assert_eq!(extract_url_from_json(r#"{"foo":"bar"}"#), None);
+        assert_eq!(extract_url_from_json("bukan url"), None);
+        assert_eq!(extract_url_from_json(""), None);
+    }
+
+    #[test]
+    fn socket_path_honours_env_override() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DLM_SOCKET_PATH", "/tmp/dlm-socket-path-test.sock");
+        let got = socket_path();
+        std::env::remove_var("DLM_SOCKET_PATH");
+        assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
+    }
+
+    /// Balasan server untuk satu baris request. Path socket dioper eksplisit
+    /// supaya test ini tidak terpengaruh perubahan env dari test lain.
+    async fn ask(path: &Path, payload: &str) -> String {
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        stream.write_all(payload.as_bytes()).await.unwrap();
+        stream.write_all(b"\n").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        line
+    }
+
+    #[tokio::test]
+    async fn accepts_valid_urls_and_rejects_the_rest() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("dlm-server-test-{}.sock", std::process::id()));
+        std::env::set_var("DLM_SOCKET_PATH", &path);
+
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        spawn_socket_server(tx);
+
+        // Tunggu sampai socket-nya benar-benar mendengarkan.
+        for _ in 0..150 {
+            if UnixStream::connect(&path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let ok = ask(&path, r#"{"url":"https://example.com/file.iso"}"#).await;
+        assert!(ok.contains("\"ok\""), "respons: {ok}");
+        assert_eq!(rx.recv().await.unwrap(), "https://example.com/file.iso");
+
+        let bad_scheme = ask(&path, r#"{"url":"ftp://example.com/file"}"#).await;
+        assert!(bad_scheme.contains("invalid url"), "respons: {bad_scheme}");
+
+        let no_url = ask(&path, r#"{"foo":"bar"}"#).await;
+        assert!(no_url.contains("no url"), "respons: {no_url}");
+
+        // URL polos tanpa JSON juga diterima (dipakai `echo url | socat ...`).
+        let plain = ask(&path, "https://example.com/plain.bin").await;
+        assert!(plain.contains("\"ok\""), "respons: {plain}");
+        assert_eq!(rx.recv().await.unwrap(), "https://example.com/plain.bin");
+
+        std::env::remove_var("DLM_SOCKET_PATH");
+    }
+}

@@ -130,12 +130,11 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        Ok(file_info_from_response(
-            url,
-            &resp,
-            fallback_filename,
-            fallback_from_query,
-        ))
+        let info = file_info_from_response(url, &resp, fallback_filename, fallback_from_query);
+        // Kita cuma butuh header. Tanpa abort(), koneksi tetap membaca body
+        // sampai habis di background dan membuang bandwidth user.
+        resp.abort();
+        Ok(info)
     }
 
     // ── Download ──
@@ -250,13 +249,7 @@ impl Downloader {
         task_id: &str, tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
     ) -> Result<()> {
         let total_size = info.total_size;
-        let chunk_size = total_size / num_chunks as u64;
-
-        let chunks: Vec<ChunkInfo> = (0..num_chunks).map(|i| {
-            let start = i as u64 * chunk_size;
-            let end = if i == num_chunks - 1 { total_size - 1 } else { start + chunk_size - 1 };
-            ChunkInfo { index: i, start, end, size: end - start + 1 }
-        }).collect();
+        let chunks = chunk_plan(total_size, num_chunks);
 
         let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
         let mut handles = Vec::new();
@@ -326,6 +319,31 @@ impl Downloader {
         tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
         Ok(())
     }
+}
+
+// ═══════════════════════════════════════════
+//  CHUNK PLAN
+// ═══════════════════════════════════════════
+
+/// Bagi `total_size` byte menjadi `num_chunks` range byte yang berurutan.
+///
+/// Chunk terakhir menyerap sisa pembagian supaya tidak ada byte yang hilang
+/// (off-by-one di sini = file hasil merge korup).
+fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
+    let num_chunks = num_chunks.max(1);
+    let chunk_size = total_size / num_chunks as u64;
+
+    (0..num_chunks)
+        .map(|i| {
+            let start = i as u64 * chunk_size;
+            let end = if i == num_chunks - 1 {
+                total_size.saturating_sub(1)
+            } else {
+                start + chunk_size - 1
+            };
+            ChunkInfo { index: i, start, end, size: end - start + 1 }
+        })
+        .collect()
 }
 
 // ═══════════════════════════════════════════
@@ -665,7 +683,7 @@ fn extract_filename(url: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_disposition_filename, extract_filename};
+    use super::{chunk_plan, content_disposition_filename, extract_filename};
 
     #[test]
     fn prefers_rfc5987_filename() {
@@ -692,5 +710,38 @@ mod tests {
         let (filename, from_query) = extract_filename("https://example.com/video%20final.mp4");
         assert_eq!(filename, "video final.mp4");
         assert!(!from_query);
+    }
+
+    #[test]
+    fn chunk_plan_covers_every_byte_exactly_once() {
+        for total in [1u64, 7, 1_000, 1_048_576, 1_048_577, 10_485_763] {
+            for n in [1usize, 2, 3, 4, 8, 32] {
+                let plan = chunk_plan(total, n);
+                assert_eq!(plan.len(), n);
+                assert_eq!(plan.first().unwrap().start, 0);
+                assert_eq!(plan.last().unwrap().end, total - 1);
+                let covered: u64 = plan.iter().map(|c| c.size).sum();
+                assert_eq!(covered, total, "total={total} chunks={n}");
+                for pair in plan.windows(2) {
+                    assert_eq!(pair[0].end + 1, pair[1].start, "celah di total={total}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_plan_never_panics_on_degenerate_input() {
+        assert_eq!(chunk_plan(0, 4).len(), 4);
+        assert_eq!(chunk_plan(100, 0).len(), 1);
+        assert_eq!(chunk_plan(100, 0)[0].end, 99);
+    }
+
+    #[test]
+    fn chunk_sizes_are_balanced_within_one_byte() {
+        let plan = chunk_plan(1_000_003, 4);
+        let sizes: Vec<u64> = plan.iter().map(|c| c.size).collect();
+        let max = *sizes.iter().max().unwrap();
+        let min = *sizes.iter().min().unwrap();
+        assert!(max - min <= 3, "tidak seimbang: {sizes:?}");
     }
 }

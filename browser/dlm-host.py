@@ -87,14 +87,6 @@ def discovery_socket_path():
     return None
 
 
-def socket_path():
-    """Path utama (untuk kompatibilitas)."""
-    cands = candidate_socket_paths()
-    disc = discovery_socket_path()
-    if disc and disc not in cands:
-        cands.insert(0, disc)
-    return cands[0] if cands else "/tmp/dlm.sock"
-
 def read_message():
     """Baca satu pesan native messaging dari browser.
 
