@@ -29,14 +29,33 @@ jobs:
       - name: Format (informasi, tidak menggagalkan build)
         run: cargo fmt --all --check || true
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
       - name: Test
         run: cargo test --locked -- --nocapture
 
       - name: Build (release)
         run: cargo build --release --locked
+
+      # Clippy terakhir: kalau ada warning, output-nya diposting sebagai commit
+      # comment supaya tetap terbaca tanpa perlu mengunduh log job.
+      - name: Clippy
+        run: |
+          set -o pipefail
+          cargo clippy --all-targets --message-format short -- -D warnings 2>&1 \
+            | tee clippy.txt
+
+      - name: Laporan clippy ke commit
+        if: always() && hashFiles('clippy.txt') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '### cargo clippy'
+            echo '```'
+            grep -E 'warning|error' clippy.txt | head -120 || echo 'bersih'
+            echo '```'
+          } > clippy-report.md
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
+            -f body="$(cat clippy-report.md)" >/dev/null || echo 'gagal posting komentar'
 
   integration:
     name: Browser integration (native host, ekstensi, script)
