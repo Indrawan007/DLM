@@ -309,7 +309,11 @@ mod tests {
 
     #[test]
     fn handles_emoji_and_zero_width() {
-        assert_eq!(truncate("🎬🎬🎬🎬", 4), "…");
+        // "🎬" = 4 byte, jadi batas 4 jatuh pas di akhir karakter pertama.
+        assert_eq!(truncate("🎬🎬🎬🎬", 4), "🎬…");
+        // Batas 3 dan 5 jatuh di tengah karakter -> mundur ke batas aman.
+        assert_eq!(truncate("🎬🎬🎬🎬", 3), "…");
+        assert_eq!(truncate("🎬🎬🎬🎬", 5), "🎬…");
         assert_eq!(truncate("", 5), "");
     }
 }
