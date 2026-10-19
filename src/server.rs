@@ -18,9 +18,16 @@ pub fn socket_path() -> PathBuf {
 /// Menerima JSON: {"url": "https://...", "filename": "optional"}
 /// Mengirim URL yang diterima ke channel.
 pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
-    tokio::spawn(async move {
-        let path = socket_path();
+    let path = socket_path();
+    serve_on(path, tx);
+}
 
+/// Jalankan server di path tertentu.
+///
+/// Path-nya dioper eksplisit (bukan dibaca dari env di dalam task) supaya
+/// perilakunya bisa diuji tanpa menyentuh environment proses.
+pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
+    tokio::spawn(async move {
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
@@ -117,7 +124,7 @@ fn extract_url_from_json(json: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_url_from_json, socket_path, spawn_socket_server};
+    use super::{extract_url_from_json, serve_on, socket_path};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -159,8 +166,7 @@ mod tests {
         assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
     }
 
-    /// Balasan server untuk satu baris request. Path socket dioper eksplisit
-    /// supaya test ini tidak terpengaruh perubahan env dari test lain.
+    /// Balasan server untuk satu baris request.
     async fn ask(path: &Path, payload: &str) -> String {
         let mut stream = UnixStream::connect(path).await.unwrap();
         stream.write_all(payload.as_bytes()).await.unwrap();
@@ -173,12 +179,9 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_valid_urls_and_rejects_the_rest() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("dlm-server-test-{}.sock", std::process::id()));
-        std::env::set_var("DLM_SOCKET_PATH", &path);
-
         let (tx, mut rx) = mpsc::channel::<String>(8);
-        spawn_socket_server(tx);
+        serve_on(path.clone(), tx);
 
         // Tunggu sampai socket-nya benar-benar mendengarkan.
         for _ in 0..150 {
@@ -202,7 +205,5 @@ mod tests {
         let plain = ask(&path, "https://example.com/plain.bin").await;
         assert!(plain.contains("\"ok\""), "respons: {plain}");
         assert_eq!(rx.recv().await.unwrap(), "https://example.com/plain.bin");
-
-        std::env::remove_var("DLM_SOCKET_PATH");
     }
 }
