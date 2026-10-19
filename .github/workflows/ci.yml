@@ -7,12 +7,15 @@ on:
   workflow_dispatch:
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
+
+permissions:
+  contents: write
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, test, build)
+    name: Rust (fmt, test, clippy, build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,39 +26,74 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Non-blocking: basis kode ini belum pernah dirapikan rustfmt. Diff-nya
-      # tetap dicetak sebagai informasi; jadikan blocking setelah satu commit
-      # `cargo fmt --all` tersendiri.
-      - name: Format (informasi, tidak menggagalkan build)
-        run: cargo fmt --all --check || true
-
-      - name: Test
-        run: cargo test --locked -- --nocapture
-
-      - name: Build (release)
-        run: cargo build --release --locked
-
-      # Clippy terakhir: kalau ada warning, output-nya diposting sebagai commit
-      # comment supaya tetap terbaca tanpa perlu mengunduh log job.
-      - name: Clippy
+      # Semua langkah dijalankan berurutan dan outputnya ditampung, lalu
+      # diposting sebagai commit comment + diunggah sebagai artifact. Log job
+      # GitHub Actions tidak selalu bisa diunduh dari lingkungan terbatas,
+      # jadi laporan ini yang jadi sumber kebenaran.
+      - name: fmt + test + clippy + build
+        id: checks
+        shell: bash
         run: |
-          set -o pipefail
-          cargo clippy --all-targets --message-format short -- -D warnings 2>&1 \
-            | tee clippy.txt
+          set +e
+          : > report.md
 
-      - name: Laporan clippy ke commit
-        if: always() && hashFiles('clippy.txt') != ''
+          echo '## cargo fmt --all --check' >> report.md
+          echo '```' >> report.md
+          cargo fmt --all --check >> report.md 2>&1
+          fmt_rc=$?
+          echo '```' >> report.md
+          echo "fmt: exit $fmt_rc (non-blocking)" >> report.md
+
+          echo '## cargo test' >> report.md
+          echo '```' >> report.md
+          cargo test --locked -- --nocapture --test-threads=1 >> report.md 2>&1
+          test_rc=$?
+          echo '```' >> report.md
+
+          echo '## cargo clippy --all-targets -- -D warnings' >> report.md
+          echo '```' >> report.md
+          cargo clippy --all-targets --message-format short -- -D warnings >> report.md 2>&1
+          clippy_rc=$?
+          echo '```' >> report.md
+
+          echo '## cargo build --release' >> report.md
+          echo '```' >> report.md
+          cargo build --release --locked >> report.md 2>&1
+          build_rc=$?
+          echo '```' >> report.md
+
+          {
+            echo "| langkah | exit |"
+            echo "| --- | --- |"
+            echo "| fmt (non-blocking) | $fmt_rc |"
+            echo "| test | $test_rc |"
+            echo "| clippy | $clippy_rc |"
+            echo "| build release | $build_rc |"
+          } > summary.md
+
+          cat summary.md >> report.md
+          cat report.md
+
+          if [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
+            echo "failed=1" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Posting laporan ke commit
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          {
-            echo '### cargo clippy'
-            echo '```'
-            grep -E 'warning|error' clippy.txt | head -120 || echo 'bersih'
-            echo '```'
-          } > clippy-report.md
+          head -c 60000 report.md > report-trim.md
           gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
-            -f body="$(cat clippy-report.md)" >/dev/null || echo 'gagal posting komentar'
+            -F body=@report-trim.md > /dev/null \
+            || echo "gagal memposting komentar commit"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-check-report
+          path: report.md
 
   integration:
     name: Browser integration (native host, ekstensi, script)
@@ -65,7 +103,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Python compile check
         run: python3 -m py_compile browser/dlm-host.py
