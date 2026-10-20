@@ -3,15 +3,25 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use std::path::PathBuf;
 
-/// Path default socket
+/// Path default socket — hanya di direktori milik user (XDG_RUNTIME_DIR / XDG_CACHE_HOME).
+///
+/// Versi lama fallback ke `/tmp/dlm.sock` yang world-writable → rentan symlink attack:
+/// user lain bisa bikin symlink `/tmp/dlm.sock → /victim/file` atau spoof socket.
+/// Sekarang fallback ke `~/.cache/dlm.sock` (0700) yang aman.
 pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("DLM_SOCKET_PATH") {
         return PathBuf::from(path);
     }
-    let dir = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("dlm.sock")
+    if let Some(dir) = dirs::runtime_dir() {
+        return dir.join("dlm.sock");
+    }
+    if let Some(dir) = dirs::cache_dir() {
+        return dir.join("dlm.sock");
+    }
+    // dirs::cache_dir sudah cover XDG_CACHE_HOME dan ~/.cache, tapi jaga-jaga
+    // untuk env HOME="/" yang bikin dirs::cache_dir = None.
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("dlm.sock")
 }
 
 /// Spawn Unix socket server.
@@ -33,9 +43,23 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
                 eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
                 return;
             }
+            // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
 
-        // Hapus socket lama jika ada
+        // Hapus socket lama jika ada — cek symlink agar tidak follow ke file victim
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    eprintln!("  ⚠ Socket path adalah symlink, hapus symlink: {}", path.display());
+                }
+            }
+        }
         let _ = std::fs::remove_file(&path);
 
         let listener = match UnixListener::bind(&path) {
