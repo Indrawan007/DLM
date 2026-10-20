@@ -135,7 +135,7 @@ impl Config {
             self.max_concurrent = default_max_concurrent();
         }
         self.num_chunks = self.num_chunks.clamp(1, Self::MAX_CHUNKS);
-        if self.bandwidth_limit_mbps < 0.0 || self.bandwidth_limit_mbps.is_nan() {
+        if self.bandwidth_limit_mbps < 0.0 || !self.bandwidth_limit_mbps.is_finite() {
             self.bandwidth_limit_mbps = 0.0;
         }
         if self.download_dir.trim().is_empty() {
@@ -167,7 +167,10 @@ impl Config {
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {
-        let dir = &self.download_dir;
+        let dir = self.download_dir.trim();
+        if dir == "~" {
+            return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        }
         match dir.strip_prefix("~/") {
             Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
             None => PathBuf::from(dir),
@@ -224,6 +227,22 @@ mod tests {
         c.sanitize();
         assert!(c.bandwidth_limit_mbps.is_sign_positive());
         assert_eq!(c.bandwidth_limit_mbps, 0.0);
+
+        c.bandwidth_limit_mbps = f64::INFINITY;
+        c.sanitize();
+        assert_eq!(c.bandwidth_limit_mbps, 0.0);
+    }
+
+    #[test]
+    fn tilde_alone_resolves_to_home() {
+        let mut c = cfg();
+        c.download_dir = "~".into();
+        assert_eq!(c.resolved_download_dir(), dirs::home_dir().unwrap());
+        c.download_dir = "~/Downloads/x".into();
+        assert_eq!(
+            c.resolved_download_dir(),
+            dirs::home_dir().unwrap().join("Downloads/x")
+        );
     }
 
     #[test]

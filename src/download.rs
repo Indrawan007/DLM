@@ -58,7 +58,12 @@ impl Downloader {
         let client = Client::builder()
             .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(600))
+            // BUKAN `.timeout()` (batas TOTAL satu request): sebelumnya
+            // unduhan sah yang berjalan >600 detik (file besar / koneksi
+            // lambat) selalu gagal tepat di menit ke-10. `read_timeout`
+            // hanya menembak kalau tidak ada byte yang terbaca selama 120
+            // detik — itu baru benar-benar koneksi macet.
+            .read_timeout(std::time::Duration::from_secs(120))
             .pool_max_idle_per_host(20)
             .build()
             .context("Gagal membuat HTTP client")?;
@@ -73,7 +78,13 @@ impl Downloader {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match self.client.head(url).send().await {
+            match self
+                .client
+                .head(url)
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     let mut head_info = file_info_from_response(
                         url,
@@ -127,6 +138,7 @@ impl Downloader {
             .client
             .get(url)
             .header("Range", "bytes=0-0")
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| {
@@ -211,6 +223,18 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
+        // Server membalas 206 tapi untuk range yang BERBEDA dari yang kita
+        // minta -> meng-append body-nya akan mengkorupsi file. Tolak.
+        if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            if let Some(start) = content_range_start(&resp) {
+                if start != existing {
+                    anyhow::bail!(
+                        "Server mengirim range mulai byte {start}, diminta {existing}"
+                    );
+                }
+            }
+        }
+
         // If the server ignored a Range request (HTTP 200), restart this part
         // instead of appending a full response to the existing partial file.
         let resume_from = if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -241,6 +265,13 @@ impl Downloader {
             let len = data.len() as u64;
             file.write_all(&data).await?;
             downloaded += len;
+            if info.total_size > 0 && downloaded > info.total_size {
+                anyhow::bail!(
+                    "Server mengirim lebih dari ukuran file ({} > {} byte)",
+                    downloaded,
+                    info.total_size
+                );
+            }
             window_bytes += len;
 
             // ★ Bandwidth limiter
@@ -254,6 +285,19 @@ impl Downloader {
         }
 
         file.flush().await?;
+
+        // Stream berakhir BUKAN jaminan file utuh: server yang menutup
+        // koneksi di tengah jalan juga mengakhiri stream. Tanpa cek ini
+        // file terpotong di-rename dan ditandai Completed. Part file
+        // dibiarkan di disk agar retry bisa resume dari titik ini.
+        if info.total_size > 0 && downloaded != info.total_size {
+            anyhow::bail!(
+                "Unduhan terputus: baru {} dari {} byte",
+                downloaded,
+                info.total_size
+            );
+        }
+
         tokio::fs::rename(&part_path, output_path).await?;
         tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
         Ok(())
@@ -454,6 +498,19 @@ async fn download_one_chunk(
         anyhow::bail!("Chunk {} expected HTTP 206, got {}", chunk.index, resp.status());
     }
 
+    // 206 untuk range yang salah = isi chunk bergeser = file hasil merge
+    // korup diam-diam. Tolak sebelum satu byte pun ditulis.
+    if let Some(start) = content_range_start(&resp) {
+        if start != actual_start {
+            anyhow::bail!(
+                "Chunk {} server mengirim range mulai byte {}, diminta {}",
+                chunk.index,
+                start,
+                actual_start
+            );
+        }
+    }
+
     let mut file = if existing > 0 {
         tokio::fs::OpenOptions::new().append(true).open(part_path).await?
     } else {
@@ -477,6 +534,14 @@ async fn download_one_chunk(
         let len = data.len() as u64;
         file.write_all(&data).await?;
         downloaded += len;
+        if downloaded > chunk.size {
+            anyhow::bail!(
+                "Chunk {} melebihi ukuran rangenya ({} > {} byte)",
+                chunk.index,
+                downloaded,
+                chunk.size
+            );
+        }
         window_bytes += len;
 
         // ★ Bandwidth limiter per-chunk
@@ -495,12 +560,25 @@ async fn download_one_chunk(
     }
 
     file.flush().await?;
+
+    // Versi lama di sini memaksa progress = chunk.size dan melaporkan
+    // chunk selesai, berapa pun byte yang benar-benar diterima. Koneksi
+    // yang putus diam-diam menghasilkan chunk pendek yang lolos ke merge
+    // dan mengkorupsi file akhir.
+    if downloaded != chunk.size {
+        anyhow::bail!(
+            "Chunk {} tidak lengkap: {} dari {} byte",
+            chunk.index,
+            downloaded,
+            chunk.size
+        );
+    }
     {
         let mut p = progress.lock().await;
-        p[chunk.index] = chunk.size;
+        p[chunk.index] = downloaded;
     }
     tx.send(DownloadEvent::ChunkProgress {
-        task_id: task_id.to_string(), chunk_index: chunk.index, downloaded: chunk.size,
+        task_id: task_id.to_string(), chunk_index: chunk.index, downloaded,
     }).await.ok();
     Ok(())
 }
@@ -510,15 +588,55 @@ async fn download_one_chunk(
 // ═══════════════════════════════════════════
 
 async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
-    let mut output = File::create(output_path).await?;
+    // Verifikasi SEMUA part utuh sebelum menyentuh apa pun.
+    for chunk in chunks {
+        let part_path = part_file_path(output_path, chunk.index);
+        let size = file_size(&part_path).await;
+        if size != chunk.size {
+            anyhow::bail!(
+                "Part {} ukurannya {} byte, seharusnya {} — merge dibatalkan",
+                chunk.index,
+                size,
+                chunk.size
+            );
+        }
+    }
+
+    // Gabung ke file SEMENTARA, rename di akhir. Versi lama menulis
+    // langsung ke nama final dan menghapus tiap part begitu selesai
+    // disalin: kegagalan di tengah merge (disk penuh, I/O error)
+    // meninggalkan file final yang terpotong DAN part-part awal yang
+    // sudah terhapus, jadi retry harus mengunduh ulang dari nol.
+    // Sekarang part file hanya dihapus setelah file utuh ter-rename.
+    let tmp_path = {
+        let mut s = output_path.as_os_str().to_os_string();
+        s.push(".merge-tmp");
+        PathBuf::from(s)
+    };
+    let mut output = File::create(&tmp_path).await?;
     for chunk in chunks {
         let part_path = part_file_path(output_path, chunk.index);
         let mut part_file = File::open(&part_path).await?;
-        tokio::io::copy(&mut part_file, &mut output).await?;
-        drop(part_file);
-        tokio::fs::remove_file(&part_path).await.ok();
+        let copied = tokio::io::copy(&mut part_file, &mut output).await?;
+        if copied != chunk.size {
+            drop(part_file);
+            drop(output);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            anyhow::bail!(
+                "Part {} tersalin {} dari {} byte — merge dibatalkan",
+                chunk.index,
+                copied,
+                chunk.size
+            );
+        }
     }
     output.flush().await?;
+    drop(output);
+    tokio::fs::rename(&tmp_path, output_path).await?;
+    for chunk in chunks {
+        let part_path = part_file_path(output_path, chunk.index);
+        tokio::fs::remove_file(&part_path).await.ok();
+    }
     Ok(())
 }
 
@@ -550,6 +668,20 @@ fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
     header.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// Byte awal dari header `Content-Range: bytes 100-199/250`.
+fn content_range_start(resp: &reqwest::Response) -> Option<u64> {
+    let value = resp.headers().get("content-range")?.to_str().ok()?;
+    parse_content_range_start(value)
+}
+
+fn parse_content_range_start(header: &str) -> Option<u64> {
+    let mut parts = header.split_whitespace();
+    let _unit = parts.next()?; // "bytes"
+    let range = parts.next()?; // "100-199/250"
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse().ok()
 }
 
 fn check_accept_ranges(resp: &reqwest::Response) -> bool {
@@ -708,8 +840,30 @@ fn sanitize_filename(filename: &str) -> Option<String> {
     if safe.is_empty() || safe == "." || safe == ".." {
         None
     } else {
-        Some(safe.to_string())
+        Some(truncate_filename(safe))
     }
+}
+
+/// Batas kebanyakan filesystem adalah 255 byte per komponen nama. Nama
+/// dari Content-Disposition/URL bisa jauh lebih panjang dan membuat
+/// pembuatan file gagal ENAMETOOLONG — unduhan pasti error sebelum mulai.
+/// Potong ke 200 byte (sisanya memberi ruang untuk suffix `.part.N` /
+/// ` (1)`), mempertahankan ekstensi dan batas karakter UTF-8.
+fn truncate_filename(name: &str) -> String {
+    const MAX_FILENAME_BYTES: usize = 200;
+    if name.len() <= MAX_FILENAME_BYTES {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(pos) if pos > 0 && name.len() - pos <= 21 => (&name[..pos], &name[pos..]),
+        _ => (name, ""),
+    };
+    let budget = MAX_FILENAME_BYTES - ext.len();
+    let mut end = budget.min(stem.len());
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &stem[..end], ext)
 }
 
 fn extract_filename(url: &str) -> (String, bool) {
@@ -740,7 +894,10 @@ fn extract_filename(url: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_plan, content_disposition_filename, extract_filename, parse_content_range_total};
+    use super::{
+        chunk_plan, content_disposition_filename, extract_filename, parse_content_range_start,
+        parse_content_range_total, sanitize_filename,
+    };
 
     #[test]
     fn prefers_rfc5987_filename() {
@@ -777,6 +934,29 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
         assert_eq!(parse_content_range_total(""), None);
         assert_eq!(parse_content_range_total("bytes 0-0/"), None);
+    }
+
+    #[test]
+    fn reads_start_from_content_range() {
+        assert_eq!(parse_content_range_start("bytes 0-0/250"), Some(0));
+        assert_eq!(parse_content_range_start("bytes 100-199/250"), Some(100));
+        assert_eq!(parse_content_range_start("bytes */250"), None);
+        assert_eq!(parse_content_range_start(""), None);
+        assert_eq!(parse_content_range_start("garbage"), None);
+    }
+
+    #[test]
+    fn long_filenames_are_truncated_to_filesystem_limit() {
+        let long = format!("dir/{}.zip", "a".repeat(400));
+        let name = sanitize_filename(&long).unwrap();
+        assert_eq!(name.len(), 200);
+        assert!(name.ends_with(".zip"));
+
+        // Multi-byte: tidak boleh terpotong di tengah karakter.
+        let unicode = format!("{}.pdf", "\u{2713}".repeat(200));
+        let name = sanitize_filename(&unicode).unwrap();
+        assert!(name.len() <= 200);
+        assert!(name.ends_with(".pdf"));
     }
 
     #[test]

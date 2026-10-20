@@ -3,7 +3,8 @@
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
 - Multi-connection per file (HTTP `Range`), otomatis turun ke single-stream kalau server tidak mendukung.
-- Resume setelah pause/restart (part file `.part.N`).
+- Resume setelah pause/restart (part file `.part.N`). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
+- Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth.
 - Persisten di SQLite — riwayat unduhan tetap ada setelah aplikasi ditutup.
 - Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging.

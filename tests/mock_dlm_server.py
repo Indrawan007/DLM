@@ -1,5 +1,5 @@
 """Mock DLM TUI: meniru protokol Unix socket di src/server.rs (line-based JSON)."""
-import os, socket, sys, threading
+import json, os, socket, sys, threading
 
 path = sys.argv[1]
 try: os.unlink(path)
@@ -8,33 +8,42 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(path); srv.listen(5)
 print("MOCK_LISTENING", path, flush=True)
 
+def extract_url(s):
+    """Sama dengan extract_url_from_json di src/server.rs.
+
+    Versi lama mock ini mencari substring '"url"' secara manual — parser
+    naif yang justru sudah dibuang dari server.rs karena bisa diinjeksi
+    lewat value JSON lain. Mock harus meniru parser aslinya (json.loads),
+    kalau tidak test E2E bisa lulus padahal perilaku aslinya berbeda.
+    """
+    s = s.strip()
+    if not s:
+        return None
+    if s.startswith("{"):
+        try:
+            data = json.loads(s)
+        except ValueError:
+            return None
+        url = data.get("url") if isinstance(data, dict) else None
+        return url if isinstance(url, str) else None
+    if s.startswith(("http://", "https://")):
+        return s
+    return None
+
 def handle(c):
     f = c.makefile("rwb")
     line = f.readline()
     if line:
-        s = line.decode().strip()
-        # logika sama dengan extract_url_from_json di src/server.rs
-        url = None
-        if s.startswith("{"):
-            k = s.find('"url"')
-            if k >= 0:
-                after = s[k+5:]
-                col = after.find(":")
-                if col >= 0:
-                    rest = after[col+1:].strip()
-                    q = rest.find('"')
-                    if q >= 0:
-                        tail = rest[q+1:]
-                        e = tail.find('"')
-                        if e >= 0: url = tail[:e]
-        elif s.startswith("http"):
-            url = s
-        if url and url.startswith(("http://", "https://")):
-            f.write(b'{"status":"ok"}\n')
-        elif url:
-            f.write(b'{"status":"error","msg":"invalid url"}\n')
+        if len(line) > 8192:
+            f.write(b'{"status":"error","msg":"url too long"}\n')
         else:
-            f.write(b'{"status":"error","msg":"no url"}\n')
+            url = extract_url(line.decode())
+            if url and url.startswith(("http://", "https://")):
+                f.write(b'{"status":"ok"}\n')
+            elif url:
+                f.write(b'{"status":"error","msg":"invalid url"}\n')
+            else:
+                f.write(b'{"status":"error","msg":"no url"}\n')
         f.flush()
     c.close()
 

@@ -92,31 +92,34 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
                 let mut buf_reader = BufReader::new(reader);
                 let mut line = String::new();
 
-                if buf_reader.read_line(&mut line).await.is_ok() {
-                    let trimmed = line.trim();
-
-                    // Parse JSON sederhana
-                    let url = extract_url_from_json(trimmed);
-
-                    if let Some(url) = url {
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            let _ = tx.send(url).await;
-                            let _ = writer
-                                .write_all(b"{\"status\":\"ok\"}\n")
-                                .await;
-                            let _ = writer.flush().await;
-                        } else {
-                            let _ = writer
-                                .write_all(b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n")
-                                .await;
-                            let _ = writer.flush().await;
-                        }
+                // Timeout per koneksi: versi lama menggantung selamanya
+                // pada klien yang connect tapi tidak mengirim apa-apa,
+                // menumpuk task zombie. Batas 8192 mencegah URL raksasa
+                // diteruskan ke DB/downloader (native host sendiri sudah
+                // membatasi pesan browser 1 MB).
+                let read_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    buf_reader.read_line(&mut line),
+                )
+                .await;
+                if matches!(read_result, Ok(Ok(_))) {
+                    let response: &[u8] = if line.len() > 8192 {
+                        b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
                     } else {
-                        let _ = writer
-                            .write_all(b"{\"status\":\"error\",\"msg\":\"no url\"}\n")
-                            .await;
-                        let _ = writer.flush().await;
-                    }
+                        match extract_url_from_json(line.trim()) {
+                            Some(url)
+                                if url.starts_with("http://")
+                                    || url.starts_with("https://") =>
+                            {
+                                let _ = tx.send(url).await;
+                                b"{\"status\":\"ok\"}\n"
+                            }
+                            Some(_) => b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n",
+                            None => b"{\"status\":\"error\",\"msg\":\"no url\"}\n",
+                        }
+                    };
+                    let _ = writer.write_all(response).await;
+                    let _ = writer.flush().await;
                 }
             });
         }
@@ -247,6 +250,13 @@ mod tests {
 
         let no_url = ask(&path, r#"{"foo":"bar"}"#).await;
         assert!(no_url.contains("no url"), "respons: {no_url}");
+
+        // Baris melebihi batas 8192 byte ditolak dan TIDAK diteruskan
+        // (kalau diteruskan, recv() untuk URL polos di bawah akan
+        // menerima URL raksasa ini duluan dan testnya gagal).
+        let long_url = format!("https://example.com/{}", "a".repeat(9000));
+        let too_long = ask(&path, &long_url).await;
+        assert!(too_long.contains("url too long"), "respons: {too_long}");
 
         // URL polos tanpa JSON juga diterima (dipakai `echo url | socat ...`).
         let plain = ask(&path, "https://example.com/plain.bin").await;
