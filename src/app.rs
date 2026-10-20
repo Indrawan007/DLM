@@ -80,6 +80,8 @@ pub struct DownloadTask {
     pub chunk_sizes: Vec<u64>,
     pub speed_bps: f64,
     pub output_dir: PathBuf,
+    /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
+    probing_started: bool,
     cancel_token: Option<CancellationToken>,
     last_total: u64,
     last_time: Instant,
@@ -235,6 +237,7 @@ impl App {
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
+                probing_started: false,
                 last_total: dt.downloaded,
                 last_time: Instant::now(),
             });
@@ -244,6 +247,9 @@ impl App {
 
     fn active_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.status.is_active()).count()
+    }
+    fn slot_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.needs_slot()).count()
     }
 
     fn add_url(&mut self, url: String) {
@@ -277,13 +283,14 @@ impl App {
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
+                probing_started: false,
                 last_total: 0,
                 last_time: Instant::now(),
             },
         );
         self.selected = 0;
 
-        self.spawn_probe(id, url);
+        self.fill_probe_queue();
     }
 
     fn spawn_probe(&self, task_id: String, url: String) {
@@ -321,6 +328,24 @@ impl App {
         });
     }
 
+    /// Spawn probe untuk task Probing yang belum jalan, dengan batas slot max_concurrent.
+    /// Mencegah 100 HEAD paralel tanpa batas (K-02).
+    fn fill_probe_queue(&mut self) {
+        while self.slot_count() < self.config.max_concurrent {
+            let next = {
+                let task = self.tasks.iter_mut().find(|t| t.status == Status::Probing && !t.probing_started);
+                task.map(|t| {
+                    t.probing_started = true;
+                    (t.id.clone(), t.url.clone())
+                })
+            };
+            match next {
+                Some((id, url)) => self.spawn_probe(id, url),
+                None => break,
+            }
+        }
+    }
+
     fn retry_selected(&mut self) {
         let Some(task) = self.tasks.get_mut(self.selected) else {
             return;
@@ -337,16 +362,17 @@ impl App {
         task.last_total = task.downloaded;
         task.chunk_progress.clear();
         task.chunk_sizes.clear();
+        task.probing_started = false;
         let _ = self.db.update_status(&task_id, "probing");
 
         // Re-probe in case the URL metadata changed or the previous failure
         // happened before a usable filename/size was discovered. Existing part
         // files are retained so the downloader can resume a compatible partial.
-        self.spawn_probe(task_id, url);
+        self.fill_probe_queue();
     }
 
     fn try_start_download(&mut self, task_id: &str) {
-        if self.active_count() >= self.config.max_concurrent {
+        if self.slot_count() >= self.config.max_concurrent {
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                 if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
@@ -416,7 +442,9 @@ impl App {
     }
 
     fn fill_queue(&mut self) {
-        while self.active_count() < self.config.max_concurrent {
+        // Coba mulai probe dulu (probe juga pakai slot), baru download antrian
+        self.fill_probe_queue();
+        while self.slot_count() < self.config.max_concurrent {
             let next = self
                 .tasks
                 .iter()
@@ -439,16 +467,13 @@ impl App {
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        let probing_tasks: Vec<(String, String)> = self
-            .tasks
-            .iter()
-            .filter(|task| task.status == Status::Probing)
-            .map(|task| (task.id.clone(), task.url.clone()))
-            .collect();
-        for (id, url) in probing_tasks {
-            // Recover probes interrupted by an app restart, including retries.
-            self.spawn_probe(id, url);
+        // Recover probes interrupted by restart — pakai fill_probe_queue agar tidak burst 100 HEAD
+        for task in &mut self.tasks {
+            if task.status == Status::Probing {
+                task.probing_started = false;
+            }
         }
+        self.fill_probe_queue();
 
         let ids: Vec<String> = self
             .tasks
@@ -750,12 +775,14 @@ impl App {
                     );
                 }
                 self.try_start_download(&task_id);
+                self.fill_queue();
             }
             DownloadEvent::ProbeFailed { task_id, error } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error);
                     let _ = self.db.update_status(&task_id, "error");
                 }
+                self.fill_queue();
             }
             DownloadEvent::Started {
                 task_id,
