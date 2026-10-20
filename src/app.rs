@@ -122,6 +122,7 @@ pub struct App {
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
     socket_rx: mpsc::Receiver<String>, // ★ NEW
+    socket_path: Option<PathBuf>,
     should_quit: bool,
 }
 
@@ -141,10 +142,14 @@ impl App {
             clipboard::spawn_clipboard_monitor(clip_tx);
         }
 
-        // ★ Socket server untuk browser extension
-        if config.socket_server {
+        // ★ Socket server untuk browser extension — simpan path untuk cleanup aman (K-05)
+        let socket_path = if config.socket_server {
+            let p = server::socket_path();
             server::spawn_socket_server(sock_tx);
-        }
+            Some(p)
+        } else {
+            None
+        };
 
         let mut app = Self {
             tasks: Vec::new(),
@@ -164,6 +169,7 @@ impl App {
             event_rx,
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
+            socket_path,
             should_quit: false,
         };
 
@@ -501,10 +507,24 @@ impl App {
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
 
-        // ★ Cleanup socket
-        let _ = std::fs::remove_file(server::socket_path());
-        if let Some(cfg) = dirs::config_dir() {
-            let _ = std::fs::remove_file(cfg.join("dlm").join("socket.path"));
+        // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
+        if let Some(our_path) = &self.socket_path {
+            let disc_path = dirs::config_dir().map(|c| c.join("dlm").join("socket.path"));
+            let should_remove = disc_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim() == our_path.to_string_lossy().as_ref())
+                .unwrap_or(false);
+            // Jika tidak ada discovery file (mis. bind gagal), tetap coba hapus socket kita
+            let no_disc = disc_path.as_ref().map(|p| !p.exists()).unwrap_or(true);
+            if should_remove || no_disc {
+                let _ = std::fs::remove_file(our_path);
+                if let Some(dp) = disc_path {
+                    let _ = std::fs::remove_file(dp);
+                }
+            } else {
+                eprintln!("  ℹ Socket discovery milik instance lain, tidak dihapus");
+            }
         }
 
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
