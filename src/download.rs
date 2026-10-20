@@ -269,14 +269,17 @@ impl Downloader {
         let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
         let mut handles = Vec::new();
 
-        // ★ Bandwidth limit per-chunk = total / num_chunks
-        let per_chunk_limit = if self.speed_limit_bps > 0 {
-            self.speed_limit_bps / num_chunks as u64
+        // ★ Bandwidth limit per-chunk = total / num_chunks, sisa dibagi rata ke chunk awal
+        // Sebelumnya `total/num_chunks` integer division → remainder hilang (mis. 10_000_001/4=2_500_000*4=10_000_000 sisa 1 hilang)
+        let per_chunk_limits: Vec<u64> = if self.speed_limit_bps > 0 {
+            let base = self.speed_limit_bps / num_chunks as u64;
+            let rem = self.speed_limit_bps % num_chunks as u64;
+            (0..num_chunks).map(|i| if (i as u64) < rem { base + 1 } else { base }).collect()
         } else {
-            0
+            vec![0; num_chunks]
         };
 
-        for chunk in &chunks {
+        for (idx, chunk) in chunks.iter().enumerate() {
             let client = self.client.clone();
             let url = info.url.clone();
             let chunk = chunk.clone();
@@ -286,7 +289,7 @@ impl Downloader {
                 tx: tx.clone(),
                 cancel: cancel.clone(),
                 task_id: task_id.to_string(),
-                speed_limit_bps: per_chunk_limit,
+                speed_limit_bps: per_chunk_limits[idx],
             };
 
             handles.push(tokio::spawn(async move {
@@ -375,6 +378,7 @@ fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
 
 /// Simple window-based rate limiter.
 /// Jika bytes dalam window melebihi limit, sleep sisa waktu window.
+/// Versi lama reset `window_bytes=0` → kelebihan burst hilang; sekarang sisa di-carry.
 async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps: u64) {
     if limit_bps == 0 {
         return;
@@ -382,6 +386,9 @@ async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps:
 
     let window_secs = 0.5; // 500ms window
     let max_bytes_per_window = (limit_bps as f64 * window_secs) as u64;
+    if max_bytes_per_window == 0 {
+        return;
+    }
 
     if *window_bytes >= max_bytes_per_window {
         let elapsed = window_start.elapsed().as_secs_f64();
@@ -390,8 +397,9 @@ async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps:
             let sleep_dur = std::time::Duration::from_secs_f64(expected - elapsed);
             tokio::time::sleep(sleep_dur).await;
         }
+        // Carry sisa, bukan buang — cegah burst tiap window
         *window_start = Instant::now();
-        *window_bytes = 0;
+        *window_bytes %= max_bytes_per_window;
     } else if window_start.elapsed().as_secs_f64() >= window_secs {
         *window_start = Instant::now();
         *window_bytes = 0;
