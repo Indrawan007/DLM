@@ -673,8 +673,11 @@ impl App {
             KeyCode::Backspace => {
                 self.url_input.pop();
             }
-            KeyCode::Char(c) => {
-                self.url_input.push(c);
+            KeyCode::Char(c) if !c.is_control() => {
+                // Batasi panjang agar paste raksasa tidak OOM (S-03)
+                if self.url_input.len() < 2048 {
+                    self.url_input.push(c);
+                }
             }
             _ => {}
         }
