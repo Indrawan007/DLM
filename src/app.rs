@@ -358,8 +358,9 @@ impl App {
         let url = task.url.clone();
         task.status = Status::Probing;
         task.speed_bps = 0.0;
+        task.downloaded = 0;
         task.last_time = Instant::now();
-        task.last_total = task.downloaded;
+        task.last_total = 0;
         task.chunk_progress.clear();
         task.chunk_sizes.clear();
         task.probing_started = false;
