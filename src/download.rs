@@ -94,7 +94,9 @@ impl Downloader {
                         if get_info.filename_from_content_disposition {
                             return Ok(get_info);
                         }
-                        if head_info.total_size == 0 {
+                        // GET Range (206 + Content-Range) lebih akurat daripada HEAD Content-Length
+                        // yang bisa ter-compress atau chunked. Prioritaskan GET jika ada.
+                        if get_info.total_size != 0 {
                             head_info.total_size = get_info.total_size;
                         }
                         head_info.accept_ranges |= get_info.accept_ranges;
