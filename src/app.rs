@@ -245,9 +245,6 @@ impl App {
         Ok(())
     }
 
-    fn active_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.status.is_active()).count()
-    }
     fn slot_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.status.needs_slot()).count()
     }
@@ -355,7 +352,6 @@ impl App {
         }
 
         let task_id = task.id.clone();
-        let url = task.url.clone();
         task.status = Status::Probing;
         task.speed_bps = 0.0;
         task.downloaded = 0;
@@ -569,6 +565,7 @@ impl App {
 
     // ── Keys ──
 
+    #[allow(clippy::collapsible_match)]
     fn handle_key(&mut self, key: KeyEvent) {
         if self.show_add_dialog {
             self.handle_add_dialog_key(key);
