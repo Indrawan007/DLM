@@ -125,7 +125,10 @@ fn parse_color(s: &str) -> Color {
         "lightcyan" => Color::LightCyan,
         "white" => Color::White,
         "reset" => Color::Reset,
-        _ => Color::White, // fallback
+        _ => {
+            eprintln!("  ⚠ Warna tidak dikenal '{}', fallback ke White", s);
+            Color::White
+        }
     }
 }
 

@@ -110,7 +110,13 @@ impl Config {
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
             let mut config: Config = toml::from_str(&content)?;
+            let before = toml::to_string(&config).unwrap_or_default();
             config.sanitize();
+            let after = toml::to_string(&config).unwrap_or_default();
+            // Persist koreksi agar file tidak terus salah tiap restart (S-01)
+            if before != after {
+                let _ = config.save();
+            }
             Ok(config)
         } else {
             let config = Config::default();
@@ -168,9 +174,14 @@ impl Config {
         }
     }
 
+    /// Mbps → Bps: 1 Mbps = 1_000_000 bit/s = 125_000 byte/s
+    /// Versi lama pakai 1_048_576 (MiB) → 8× lebih cepat dari yang user maksud.
     pub fn bandwidth_limit_bps(&self) -> u64 {
-        if self.bandwidth_limit_mbps <= 0.0 { 0 }
-        else { (self.bandwidth_limit_mbps * 1_048_576.0) as u64 }
+        if self.bandwidth_limit_mbps <= 0.0 {
+            0
+        } else {
+            (self.bandwidth_limit_mbps * 1_000_000.0 / 8.0) as u64
+        }
     }
 }
 
@@ -238,5 +249,16 @@ mod tests {
         assert_eq!(parsed.max_concurrent, 3);
         assert!(!parsed.clipboard_auto_add);
         assert_eq!(parsed.num_chunks, 4);
+    }
+
+    #[test]
+    fn mbps_to_bps_conversion_is_correct() {
+        let mut c = cfg();
+        c.bandwidth_limit_mbps = 8.0;
+        assert_eq!(c.bandwidth_limit_bps(), 1_000_000); // 8 Mbps = 1 MB/s
+        c.bandwidth_limit_mbps = 1.0;
+        assert_eq!(c.bandwidth_limit_bps(), 125_000);
+        c.bandwidth_limit_mbps = 0.0;
+        assert_eq!(c.bandwidth_limit_bps(), 0);
     }
 }

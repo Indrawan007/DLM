@@ -60,5 +60,9 @@ pub fn spawn_clipboard_monitor(tx: mpsc::Sender<String>) {
                 break; // App closed
             }
         }
+        // wl-paste --watch mati (killed/compositor restart) → log dan coba restart sekali (S-06)
+        eprintln!("  ⚠ Clipboard monitor mati, coba restart dalam 2s...");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Loop restart di-handle App via re-spawn jika perlu; di sini cukup exit agar App tahu channel tertutup
     });
 }

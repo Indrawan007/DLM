@@ -3,15 +3,25 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use std::path::PathBuf;
 
-/// Path default socket
+/// Path default socket — hanya di direktori milik user (XDG_RUNTIME_DIR / XDG_CACHE_HOME).
+///
+/// Versi lama fallback ke `/tmp/dlm.sock` yang world-writable → rentan symlink attack:
+/// user lain bisa bikin symlink `/tmp/dlm.sock → /victim/file` atau spoof socket.
+/// Sekarang fallback ke `~/.cache/dlm.sock` (0700) yang aman.
 pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("DLM_SOCKET_PATH") {
         return PathBuf::from(path);
     }
-    let dir = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("dlm.sock")
+    if let Some(dir) = dirs::runtime_dir() {
+        return dir.join("dlm.sock");
+    }
+    if let Some(dir) = dirs::cache_dir() {
+        return dir.join("dlm.sock");
+    }
+    // dirs::cache_dir sudah cover XDG_CACHE_HOME dan ~/.cache, tapi jaga-jaga
+    // untuk env HOME="/" yang bikin dirs::cache_dir = None.
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("dlm.sock")
 }
 
 /// Spawn Unix socket server.
@@ -33,9 +43,23 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
                 eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
                 return;
             }
+            // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
 
-        // Hapus socket lama jika ada
+        // Hapus socket lama jika ada — cek symlink agar tidak follow ke file victim
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    eprintln!("  ⚠ Socket path adalah symlink, hapus symlink: {}", path.display());
+                }
+            }
+        }
         let _ = std::fs::remove_file(&path);
 
         let listener = match UnixListener::bind(&path) {
@@ -99,27 +123,25 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
     });
 }
 
-/// Extract URL dari JSON sederhana tanpa dependency tambahan
+/// Extract URL dari JSON — pakai serde_json agar escaped quote dan duplicate key aman.
+///
+/// Versi lama pakai `find("\"url\"")` → bisa diinjeksi lewat value yang mengandung
+/// substring `"url"` (mis. `{"foo":"\"url\":\"https://evil.com\"","url":"https://baik.com"}`).
+/// Sekarang parsing proper, dan plain URL tetap didukung (`echo https://... | socat`).
 fn extract_url_from_json(json: &str) -> Option<String> {
-    // Cari "url" : "..."
-    let json = json.trim();
-    if !json.starts_with('{') {
-        // Mungkin plain URL
-        if json.starts_with("http") {
-            return Some(json.to_string());
-        }
+    let trimmed = json.trim();
+    if trimmed.is_empty() {
         return None;
     }
-
-    // Simple parsing: cari "url":"..." atau "url": "..."
-    let url_key = json.find("\"url\"")?;
-    let after_key = &json[url_key + 5..];
-    let colon = after_key.find(':')?;
-    let after_colon = after_key[colon + 1..].trim();
-    let quote_start = after_colon.find('"')?;
-    let rest = &after_colon[quote_start + 1..];
-    let quote_end = rest.find('"')?;
-    Some(rest[..quote_end].to_string())
+    if trimmed.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        let url = v.get("url")?.as_str()?;
+        Some(url.to_string())
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +177,31 @@ mod tests {
         assert_eq!(extract_url_from_json(r#"{"foo":"bar"}"#), None);
         assert_eq!(extract_url_from_json("bukan url"), None);
         assert_eq!(extract_url_from_json(""), None);
+    }
+
+    #[test]
+    fn rejects_injection_via_fake_url_substring() {
+        // Value mengandung substring `"url"` — parser lama akan salah ambil evil.com
+        let evil = r#"{"foo":"\"url\":\"https://evil.com\"", "url":"https://baik.com"}"#;
+        assert_eq!(
+            extract_url_from_json(evil).as_deref(),
+            Some("https://baik.com"),
+            "harus ambil key url yang benar, bukan substring di value"
+        );
+        // Escaped quote di URL harus di-unescape oleh serde_json
+        let esc = r#"{"url":"https://example.com/file%20a\"b"}"#;
+        assert_eq!(
+            extract_url_from_json(esc).as_deref(),
+            Some("https://example.com/file%20a\"b")
+        );
+        // Tipe url bukan string → None
+        assert_eq!(extract_url_from_json(r#"{"url":123}"#), None);
+        // Plain http tanpa https juga ok, tapi selain itu tolak
+        assert_eq!(
+            extract_url_from_json("http://example.com/plain").as_deref(),
+            Some("http://example.com/plain")
+        );
+        assert_eq!(extract_url_from_json("ftp://example.com/file"), None);
     }
 
     #[test]

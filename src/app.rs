@@ -37,11 +37,16 @@ pub enum Status {
 }
 
 impl Status {
+    /// Mapping string DB → Status. `downloading`/`merging` crash di tengah jalan
+    /// tidak bisa lanjut sebagai Downloading (koneksi sudah mati) → jadi Queued
+    /// supaya `fill_queue` bisa resume secara teratur, bukan nyangkut Paused.
     pub fn from_db(s: &str) -> Self {
         match s {
             "probing" => Status::Probing,
             "queued" => Status::Queued,
-            "downloading" => Status::Paused,
+            // Crash saat aktif → Queued agar auto-resume lewat antrian, bukan stuck Paused
+            "downloading" => Status::Queued,
+            "merging" => Status::Queued,
             "paused" => Status::Paused,
             "completed" => Status::Completed,
             "error" => Status::Error("Previous error".into()),
@@ -50,6 +55,11 @@ impl Status {
     }
     pub fn is_active(&self) -> bool {
         matches!(self, Status::Downloading | Status::Merging)
+    }
+    /// Apakah status ini masih butuh slot konkurensi? Termasuk Probing (HEAD) agar
+    /// tidak spawn 100 HEAD paralel tanpa batas (K-02).
+    pub fn needs_slot(&self) -> bool {
+        matches!(self, Status::Downloading | Status::Merging | Status::Probing)
     }
 }
 
@@ -70,6 +80,8 @@ pub struct DownloadTask {
     pub chunk_sizes: Vec<u64>,
     pub speed_bps: f64,
     pub output_dir: PathBuf,
+    /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
+    probing_started: bool,
     cancel_token: Option<CancellationToken>,
     last_total: u64,
     last_time: Instant,
@@ -122,6 +134,7 @@ pub struct App {
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
     socket_rx: mpsc::Receiver<String>, // ★ NEW
+    socket_path: Option<PathBuf>,
     should_quit: bool,
 }
 
@@ -141,10 +154,14 @@ impl App {
             clipboard::spawn_clipboard_monitor(clip_tx);
         }
 
-        // ★ Socket server untuk browser extension
-        if config.socket_server {
+        // ★ Socket server untuk browser extension — simpan path untuk cleanup aman (K-05)
+        let socket_path = if config.socket_server {
+            let p = server::socket_path();
             server::spawn_socket_server(sock_tx);
-        }
+            Some(p)
+        } else {
+            None
+        };
 
         let mut app = Self {
             tasks: Vec::new(),
@@ -164,6 +181,7 @@ impl App {
             event_rx,
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
+            socket_path,
             should_quit: false,
         };
 
@@ -219,15 +237,15 @@ impl App {
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
+                probing_started: false,
                 last_total: dt.downloaded,
                 last_time: Instant::now(),
             });
         }
         Ok(())
     }
-
-    fn active_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.status.is_active()).count()
+    fn slot_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.needs_slot()).count()
     }
 
     fn add_url(&mut self, url: String) {
@@ -261,13 +279,14 @@ impl App {
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
+                probing_started: false,
                 last_total: 0,
                 last_time: Instant::now(),
             },
         );
         self.selected = 0;
 
-        self.spawn_probe(id, url);
+        self.fill_probe_queue();
     }
 
     fn spawn_probe(&self, task_id: String, url: String) {
@@ -305,6 +324,24 @@ impl App {
         });
     }
 
+    /// Spawn probe untuk task Probing yang belum jalan, dengan batas slot max_concurrent.
+    /// Mencegah 100 HEAD paralel tanpa batas (K-02).
+    fn fill_probe_queue(&mut self) {
+        while self.slot_count() < self.config.max_concurrent {
+            let next = {
+                let task = self.tasks.iter_mut().find(|t| t.status == Status::Probing && !t.probing_started);
+                task.map(|t| {
+                    t.probing_started = true;
+                    (t.id.clone(), t.url.clone())
+                })
+            };
+            match next {
+                Some((id, url)) => self.spawn_probe(id, url),
+                None => break,
+            }
+        }
+    }
+
     fn retry_selected(&mut self) {
         let Some(task) = self.tasks.get_mut(self.selected) else {
             return;
@@ -314,23 +351,24 @@ impl App {
         }
 
         let task_id = task.id.clone();
-        let url = task.url.clone();
         task.status = Status::Probing;
         task.speed_bps = 0.0;
+        task.downloaded = 0;
         task.last_time = Instant::now();
-        task.last_total = task.downloaded;
+        task.last_total = 0;
         task.chunk_progress.clear();
         task.chunk_sizes.clear();
+        task.probing_started = false;
         let _ = self.db.update_status(&task_id, "probing");
 
         // Re-probe in case the URL metadata changed or the previous failure
         // happened before a usable filename/size was discovered. Existing part
         // files are retained so the downloader can resume a compatible partial.
-        self.spawn_probe(task_id, url);
+        self.fill_probe_queue();
     }
 
     fn try_start_download(&mut self, task_id: &str) {
-        if self.active_count() >= self.config.max_concurrent {
+        if self.slot_count() >= self.config.max_concurrent {
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                 if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
@@ -400,7 +438,9 @@ impl App {
     }
 
     fn fill_queue(&mut self) {
-        while self.active_count() < self.config.max_concurrent {
+        // Coba mulai probe dulu (probe juga pakai slot), baru download antrian
+        self.fill_probe_queue();
+        while self.slot_count() < self.config.max_concurrent {
             let next = self
                 .tasks
                 .iter()
@@ -423,16 +463,13 @@ impl App {
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        let probing_tasks: Vec<(String, String)> = self
-            .tasks
-            .iter()
-            .filter(|task| task.status == Status::Probing)
-            .map(|task| (task.id.clone(), task.url.clone()))
-            .collect();
-        for (id, url) in probing_tasks {
-            // Recover probes interrupted by an app restart, including retries.
-            self.spawn_probe(id, url);
+        // Recover probes interrupted by restart — pakai fill_probe_queue agar tidak burst 100 HEAD
+        for task in &mut self.tasks {
+            if task.status == Status::Probing {
+                task.probing_started = false;
+            }
         }
+        self.fill_probe_queue();
 
         let ids: Vec<String> = self
             .tasks
@@ -501,10 +538,24 @@ impl App {
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
 
-        // ★ Cleanup socket
-        let _ = std::fs::remove_file(server::socket_path());
-        if let Some(cfg) = dirs::config_dir() {
-            let _ = std::fs::remove_file(cfg.join("dlm").join("socket.path"));
+        // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
+        if let Some(our_path) = &self.socket_path {
+            let disc_path = dirs::config_dir().map(|c| c.join("dlm").join("socket.path"));
+            let should_remove = disc_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim() == our_path.to_string_lossy().as_ref())
+                .unwrap_or(false);
+            // Jika tidak ada discovery file (mis. bind gagal), tetap coba hapus socket kita
+            let no_disc = disc_path.as_ref().map(|p| !p.exists()).unwrap_or(true);
+            if should_remove || no_disc {
+                let _ = std::fs::remove_file(our_path);
+                if let Some(dp) = disc_path {
+                    let _ = std::fs::remove_file(dp);
+                }
+            } else {
+                eprintln!("  ℹ Socket discovery milik instance lain, tidak dihapus");
+            }
         }
 
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
@@ -617,9 +668,11 @@ impl App {
             KeyCode::Backspace => {
                 self.url_input.pop();
             }
-            KeyCode::Char(c) => {
-                self.url_input.push(c);
-            }
+            KeyCode::Char(c) if !c.is_control()
+                // Batasi panjang agar paste raksasa tidak OOM (S-03)
+                && self.url_input.len() < 2048 => {
+                    self.url_input.push(c);
+                }
             _ => {}
         }
     }
@@ -720,12 +773,14 @@ impl App {
                     );
                 }
                 self.try_start_download(&task_id);
+                self.fill_queue();
             }
             DownloadEvent::ProbeFailed { task_id, error } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error);
                     let _ = self.db.update_status(&task_id, "error");
                 }
+                self.fill_queue();
             }
             DownloadEvent::Started {
                 task_id,
@@ -836,7 +891,8 @@ fn remove_part_files(output_path: &Path) {
     };
     let prefix = format!("{file_name}.part.");
 
-    let mut indexes: Vec<usize> = (0..Config::MAX_CHUNKS).collect();
+    // Fallback 0..128 untuk file lama dengan MAX_CHUNKS lebih besar, jaga-jaga read_dir gagal
+    let mut indexes: Vec<usize> = (0..128).collect();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();

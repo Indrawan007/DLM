@@ -55,7 +55,8 @@ def candidate_socket_paths():
     if cache:
         paths.append(os.path.join(cache, "dlm.sock"))
 
-    paths.append("/tmp/dlm.sock")
+    # Tidak lagi fallback ke /tmp/dlm.sock — world-writable rentan symlink attack.
+    # Runtime/cache di atas sudah cover semua kasus normal.
 
     # Hilangkan duplikat sambil mempertahankan urutan.
     seen = set()
