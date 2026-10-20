@@ -346,10 +346,14 @@ impl Downloader {
 /// Chunk terakhir menyerap sisa pembagian supaya tidak ada byte yang hilang
 /// (off-by-one di sini = file hasil merge korup).
 fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
+    // File kosong: 1 chunk kosong (size 0), bukan size 1 (versi lama salah).
+    if total_size == 0 {
+        return vec![ChunkInfo { index: 0, start: 0, end: 0, size: 0 }];
+    }
     // Satu chunk minimal 1 byte, jadi jumlah chunk tidak boleh melebihi jumlah
     // byte. Tanpa batas ini `start + chunk_size - 1` bisa underflow saat
     // chunk_size = 0 (mis. file 3 byte diminta dipecah jadi 8 chunk).
-    let num_chunks = num_chunks.clamp(1, total_size.max(1) as usize);
+    let num_chunks = num_chunks.clamp(1, total_size as usize);
     let chunk_size = (total_size / num_chunks as u64).max(1);
 
     (0..num_chunks)
@@ -786,8 +790,11 @@ mod tests {
 
     #[test]
     fn chunk_plan_never_panics_on_degenerate_input() {
-        // File kosong: tetap ada satu rencana chunk, tidak panic.
-        assert_eq!(chunk_plan(0, 4).len(), 1);
+        // File kosong: 1 chunk kosong (size 0), bukan 1 byte palsu.
+        let empty = chunk_plan(0, 4);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].size, 0);
+        assert_eq!(empty[0].start, 0);
         // num_chunks 0 tidak masuk akal -> dipaksa 1.
         assert_eq!(chunk_plan(100, 0).len(), 1);
         assert_eq!(chunk_plan(100, 0)[0].end, 99);
