@@ -893,7 +893,8 @@ fn remove_part_files(output_path: &Path) {
     };
     let prefix = format!("{file_name}.part.");
 
-    let mut indexes: Vec<usize> = (0..Config::MAX_CHUNKS).collect();
+    // Fallback 0..128 untuk file lama dengan MAX_CHUNKS lebih besar, jaga-jaga read_dir gagal
+    let mut indexes: Vec<usize> = (0..128).collect();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
