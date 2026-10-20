@@ -36,38 +36,18 @@ impl Database {
     pub fn get_stats(&self) -> Result<Stats> {
         let conn = self.conn();
 
-        let total: u64 = conn
-            .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))?;
-
-        let completed: u64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM downloads WHERE status = 'completed'",
-                [],
-                |r| r.get(0),
-            )?;
-
-        let failed: u64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM downloads WHERE status = 'error'",
-                [],
-                |r| r.get(0),
-            )?;
-
-        // 'paused' dan 'queued' dipisah: keduanya bukan kondisi yang sama,
-        // dan menghitungnya sebagai satu angka bikin statistik menyesatkan.
-        let paused: u64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM downloads WHERE status = 'paused'",
-                [],
-                |r| r.get(0),
-            )?;
-
-        let queued: u64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM downloads WHERE status = 'queued'",
-                [],
-                |r| r.get(0),
-            )?;
+        // Satu query GROUP BY gantikan 5 COUNT(*) terpisah (S-07)
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM downloads GROUP BY status")?;
+        let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))? {
+            let (k, v) = row?;
+            counts.insert(k, v);
+        }
+        let total: u64 = counts.values().sum();
+        let completed = *counts.get("completed").unwrap_or(&0);
+        let failed = *counts.get("error").unwrap_or(&0);
+        let paused = *counts.get("paused").unwrap_or(&0);
+        let queued = *counts.get("queued").unwrap_or(&0);
 
         let total_bytes: u64 = conn
             .query_row(
