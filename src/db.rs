@@ -125,14 +125,21 @@ impl Database {
             "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at
              FROM downloads ORDER BY created_at DESC",
         )?;
-        let tasks = stmt.query_map([], |row| {
+        let rows = stmt.query_map([], |row| {
             Ok(DbTask {
                 id: row.get(0)?, url: row.get(1)?, filename: row.get(2)?,
                 total_size: row.get(3)?, downloaded: row.get(4)?,
                 status: row.get(5)?, num_chunks: row.get(6)?,
                 accept_ranges: row.get::<_, i32>(7)? != 0, created_at: row.get(8)?,
             })
-        })?.filter_map(|r| r.ok()).collect();
+        })?;
+        let mut tasks = Vec::new();
+        for r in rows {
+            match r {
+                Ok(dt) => tasks.push(dt),
+                Err(e) => eprintln!("  ⚠ Row DL corrupt, skip: {}", e),
+            }
+        }
         Ok(tasks)
     }
 

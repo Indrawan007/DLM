@@ -4,19 +4,20 @@
 const NATIVE_HOST = "com.dlm.downloader";
 const MENU_ID = "dlm-download";
 
-// Buat context menu saat ekstensi di-install / di-update.
-// PENTING: jangan panggil contextMenus.create() di top level — menu bersifat
-// persist, sehingga setiap service worker Chrome dibangunkan ulang akan
-// memunculkan error "Cannot create item with duplicate id".
-chrome.runtime.onInstalled.addListener(() => {
+// Buat context menu saat install/update. Tetap buat di startup juga (best-effort)
+// karena MV3 service worker bisa restart tanpa onInstalled → menu hilang.
+function ensureMenu() {
     chrome.contextMenus.removeAll(() => {
         chrome.contextMenus.create({
             id: MENU_ID,
             title: "Download with DLM",
             contexts: ["link"]
-        });
+        }, () => { if (chrome.runtime.lastError) {} }); // ignore duplicate id
     });
-});
+}
+chrome.runtime.onInstalled.addListener(ensureMenu);
+// Startup best-effort: jika sudah ada, removeAll+create aman karena ignore error
+try { ensureMenu(); } catch (_) {}
 
 chrome.contextMenus.onClicked.addListener((info) => {
     if (info.menuItemId === MENU_ID && info.linkUrl) {
