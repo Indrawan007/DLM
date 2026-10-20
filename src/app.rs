@@ -37,11 +37,16 @@ pub enum Status {
 }
 
 impl Status {
+    /// Mapping string DB → Status. `downloading`/`merging` crash di tengah jalan
+    /// tidak bisa lanjut sebagai Downloading (koneksi sudah mati) → jadi Queued
+    /// supaya `fill_queue` bisa resume secara teratur, bukan nyangkut Paused.
     pub fn from_db(s: &str) -> Self {
         match s {
             "probing" => Status::Probing,
             "queued" => Status::Queued,
-            "downloading" => Status::Paused,
+            // Crash saat aktif → Queued agar auto-resume lewat antrian, bukan stuck Paused
+            "downloading" => Status::Queued,
+            "merging" => Status::Queued,
             "paused" => Status::Paused,
             "completed" => Status::Completed,
             "error" => Status::Error("Previous error".into()),
@@ -50,6 +55,11 @@ impl Status {
     }
     pub fn is_active(&self) -> bool {
         matches!(self, Status::Downloading | Status::Merging)
+    }
+    /// Apakah status ini masih butuh slot konkurensi? Termasuk Probing (HEAD) agar
+    /// tidak spawn 100 HEAD paralel tanpa batas (K-02).
+    pub fn needs_slot(&self) -> bool {
+        matches!(self, Status::Downloading | Status::Merging | Status::Probing)
     }
 }
 
