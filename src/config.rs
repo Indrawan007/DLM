@@ -110,7 +110,13 @@ impl Config {
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
             let mut config: Config = toml::from_str(&content)?;
+            let before = toml::to_string(&config).unwrap_or_default();
             config.sanitize();
+            let after = toml::to_string(&config).unwrap_or_default();
+            // Persist koreksi agar file tidak terus salah tiap restart (S-01)
+            if before != after {
+                let _ = config.save();
+            }
             Ok(config)
         } else {
             let config = Config::default();
