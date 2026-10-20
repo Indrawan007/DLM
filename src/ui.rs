@@ -22,7 +22,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let active = app.tasks.iter().filter(|t| t.status.is_active()).count();
     let bw = if app.config.bandwidth_limit_mbps > 0.0 {
-        format!(" | {:.1}MB/s", app.config.bandwidth_limit_mbps)
+        format!(" | {:.1}Mbps", app.config.bandwidth_limit_mbps)
     } else { String::new() };
 
     frame.render_widget(
@@ -133,7 +133,10 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         for i in 0..task.num_chunks {
             let d = task.chunk_progress.get(i).copied().unwrap_or(0);
             let s = task.chunk_sizes.get(i).copied().unwrap_or(1);
-            let pct = if s > 0 { d as f64 / s as f64 } else { 0.0 };
+            // Clamp wajib: downloaded yang sesaat melampaui ukuran chunk
+            // (event progress dari worker yang hampir error) membuat
+            // `10 - filled` underflow dan meledakkan TUI.
+            let pct = if s > 0 { (d as f64 / s as f64).clamp(0.0, 1.0) } else { 0.0 };
             let filled = (pct * 10.0) as usize;
             line.push_str(&format!(" C{}[{}{}] {:>3.0}%", i, "█".repeat(filled), "░".repeat(10-filled), pct*100.0));
         }
@@ -211,7 +214,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
     frame.render_widget(block, area);
 
     let cfg = &app.config;
-    let bw = if cfg.bandwidth_limit_mbps > 0.0 { format!("{:.1} MB/s", cfg.bandwidth_limit_mbps) } else { "∞".into() };
+    let bw = if cfg.bandwidth_limit_mbps > 0.0 { format!("{:.1} Mbps", cfg.bandwidth_limit_mbps) } else { "∞".into() };
     let lines = vec![
         format!("  📁 Dir       : {}", cfg.download_dir),
         format!("  🔀 Concurrent: {}", cfg.max_concurrent),

@@ -56,11 +56,6 @@ impl Status {
     pub fn is_active(&self) -> bool {
         matches!(self, Status::Downloading | Status::Merging)
     }
-    /// Apakah status ini masih butuh slot konkurensi? Termasuk Probing (HEAD) agar
-    /// tidak spawn 100 HEAD paralel tanpa batas (K-02).
-    pub fn needs_slot(&self) -> bool {
-        matches!(self, Status::Downloading | Status::Merging | Status::Probing)
-    }
 }
 
 // ═══════════════════════════════════════════
@@ -82,12 +77,27 @@ pub struct DownloadTask {
     pub output_dir: PathBuf,
     /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
     probing_started: bool,
+    /// Kapan progress terakhir ditulis ke DB (throttle penulisan disk)
+    last_db_persist: Instant,
     cancel_token: Option<CancellationToken>,
     last_total: u64,
     last_time: Instant,
 }
 
 impl DownloadTask {
+    /// Apakah task ini sedang benar-benar memakai satu slot konkurensi?
+    ///
+    /// Probing hanya dihitung kalau probe-nya sudah di-spawn
+    /// (`probing_started`). Versi lama menghitung SEMUA task berstatus
+    /// Probing — termasuk yang masih mengantre probe — jadi kalau jumlah
+    /// task Probing melebihi `max_concurrent` (mis. setelah restart dengan
+    /// banyak unduhan belum ter-probe di DB), `fill_probe_queue` tidak
+    /// pernah bisa memulai probe mana pun: slot terasa penuh padahal tidak
+    /// ada probe yang jalan, dan antrian macet selamanya.
+    pub fn occupies_slot(&self) -> bool {
+        matches!(self.status, Status::Downloading | Status::Merging)
+            || (self.status == Status::Probing && self.probing_started)
+    }
     pub fn progress(&self) -> f64 {
         if self.total_size == 0 {
             return 0.0;
@@ -238,6 +248,7 @@ impl App {
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
                 probing_started: false,
+                last_db_persist: Instant::now(),
                 last_total: dt.downloaded,
                 last_time: Instant::now(),
             });
@@ -245,10 +256,29 @@ impl App {
         Ok(())
     }
     fn slot_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.status.needs_slot()).count()
+        self.tasks.iter().filter(|t| t.occupies_slot()).count()
+    }
+
+    /// Jumlah slot terpakai oleh task LAIN. Dipakai `try_start_download`:
+    /// task yang baru selesai probe masih tercatat memakai slot probe-nya,
+    /// jadi menghitung dirinya sendiri akan memblokir transisinya sendiri
+    /// ke Downloading setiap kali slot sedang penuh.
+    fn slot_count_excluding(&self, task_id: &str) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| t.id != task_id && t.occupies_slot())
+            .count()
     }
 
     fn add_url(&mut self, url: String) {
+        // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
+        // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
+        // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
+        // cek skema di titik ini.
+        let url = url.trim().to_string();
+        if url.len() > 8192 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
@@ -280,6 +310,7 @@ impl App {
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
                 probing_started: false,
+                last_db_persist: Instant::now(),
                 last_total: 0,
                 last_time: Instant::now(),
             },
@@ -368,10 +399,14 @@ impl App {
     }
 
     fn try_start_download(&mut self, task_id: &str) {
-        if self.slot_count() >= self.config.max_concurrent {
+        // Jangan hitung task ini sendiri: task yang baru selesai probe
+        // masih memegang slot probe-nya, dan slot itulah yang akan berubah
+        // jadi slot download.
+        if self.slot_count_excluding(task_id) >= self.config.max_concurrent {
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                 if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
+                    task.probing_started = false;
                     let _ = self.db.update_status(task_id, "queued");
                 }
             }
@@ -399,8 +434,10 @@ impl App {
         let cancel = CancellationToken::new();
         task.cancel_token = Some(cancel.clone());
         task.status = Status::Downloading;
+        task.probing_started = false;
         task.last_time = Instant::now();
         task.last_total = task.downloaded;
+        task.last_db_persist = Instant::now();
         let _ = self.db.update_status(task_id, "downloading");
 
         let tx = self.event_tx.clone();
@@ -471,10 +508,16 @@ impl App {
         }
         self.fill_probe_queue();
 
+        // Hanya Queued yang otomatis dilanjutkan saat startup (ini termasuk
+        // unduhan yang crash di tengah jalan — `from_db` memetakannya ke
+        // Queued). Task Paused TIDAK ikut dimulai: user mem-pause secara
+        // sengaja, dan restart aplikasi tidak boleh diam-diam
+        // melanjutkannya (versi lama memulai Paused juga, bahkan
+        // mengubahnya jadi Queued kalau slot penuh).
         let ids: Vec<String> = self
             .tasks
             .iter()
-            .filter(|t| t.status == Status::Paused || t.status == Status::Queued)
+            .filter(|t| t.status == Status::Queued)
             .map(|t| t.id.clone())
             .collect();
         for id in ids {
@@ -510,16 +553,16 @@ impl App {
             }
 
             // Download events
-            let mut got = false;
             while let Ok(ev) = self.event_rx.try_recv() {
                 self.handle_event(ev);
-                got = true;
             }
-            if got {
-                for task in &mut self.tasks {
-                    if task.status.is_active() {
-                        task.recalculate_speed();
-                    }
+            // Hitung ulang speed SETIAP putaran, bukan hanya saat ada event:
+            // kalau koneksi macet total (tidak ada ChunkProgress masuk),
+            // speed versi lama membeku di nilai terakhir selamanya dan ETA
+            // terlihat sehat padahal unduhan sudah mati.
+            for task in &mut self.tasks {
+                if task.status.is_active() {
+                    task.recalculate_speed();
                 }
             }
 
@@ -529,6 +572,12 @@ impl App {
         }
 
         for task in &self.tasks {
+            // Simpan progress terakhir sebelum keluar, supaya angka
+            // `downloaded` di DB tidak tertinggal dari yang sebenarnya
+            // sudah tertulis di part file.
+            let _ = self
+                .db
+                .update_progress(&task.id, task.downloaded, task.total_size);
             if let Some(token) = &task.cancel_token {
                 token.cancel();
             }
@@ -606,6 +655,8 @@ impl App {
                 self.url_input.clear();
             }
             KeyCode::Char('p') => {
+                let mut paused_now = false;
+                let mut resume_id = None;
                 if let Some(task) = self.tasks.get_mut(self.selected) {
                     match &task.status {
                         Status::Downloading => {
@@ -615,13 +666,29 @@ impl App {
                             task.status = Status::Paused;
                             task.speed_bps = 0.0;
                             let _ = self.db.update_status(&task.id, "paused");
+                            let _ = self.db.update_progress(
+                                &task.id,
+                                task.downloaded,
+                                task.total_size,
+                            );
+                            paused_now = true;
                         }
                         Status::Paused | Status::Queued => {
-                            let id = task.id.clone();
-                            self.try_start_download(&id);
+                            resume_id = Some(task.id.clone());
                         }
                         _ => {}
                     }
+                }
+                if let Some(id) = resume_id {
+                    self.try_start_download(&id);
+                }
+                if paused_now {
+                    // Slot baru saja bebas: langsung mulai antrian
+                    // berikutnya. Versi lama menunggu event Paused dari
+                    // worker — yang baru sadar ada cancel saat chunk
+                    // berikutnya tiba, jadi slot bisa menganggur lama
+                    // kalau koneksi sedang macet.
+                    self.fill_queue();
                 }
             }
             KeyCode::Char('r') | KeyCode::Char('R') => self.retry_selected(),
@@ -707,6 +774,10 @@ impl App {
         if self.selected >= self.tasks.len() && self.selected > 0 {
             self.selected -= 1;
         }
+        // Task yang dihapus bisa saja sedang memegang slot: isi slotnya
+        // dengan antrian berikutnya sekarang juga, jangan tunggu event
+        // lain yang mungkin tidak pernah datang.
+        self.fill_queue();
     }
 
     fn handle_clear_completed_confirm_key(&mut self, key: KeyEvent) {
@@ -752,22 +823,53 @@ impl App {
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Probed { task_id, info } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
                     // Nama dari server atau query URL didahulukan.
                     // Jika tidak tersedia, pertahankan nama yang sudah ada saat retry.
-                    if info.filename_from_content_disposition
+                    let own_name = self.tasks[idx].filename.clone();
+                    let candidate = if info.filename_from_content_disposition
                         || info.filename_from_url_query
-                        || task.filename.trim().is_empty()
-                        || task.filename == "probing..."
+                        || own_name.trim().is_empty()
+                        || own_name == "probing..."
                     {
-                        task.filename = info.filename.clone();
-                    }
+                        info.filename.clone()
+                    } else {
+                        own_name.clone()
+                    };
 
+                    // Cegah tabrakan nama: dua unduhan dengan nama file sama
+                    // akan berbagi part file `.part.N` dan saling menimpa
+                    // hasil akhir. Nama yang sudah dimiliki task ini sendiri
+                    // (kasus retry/resume, part file-nya sudah di disk)
+                    // tidak diganti selama tidak ada task lain yang
+                    // memakainya juga.
+                    let used_by_other = self
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| i != idx && t.filename == candidate);
+                    let owns_name =
+                        candidate == own_name && own_name != "probing..." && !used_by_other;
+                    let filename = if owns_name {
+                        candidate
+                    } else {
+                        unique_filename(&candidate, |name| {
+                            self.tasks
+                                .iter()
+                                .enumerate()
+                                .any(|(i, t)| i != idx && t.filename == name)
+                                || self.output_dir.join(name).exists()
+                        })
+                    };
+
+                    let task = &mut self.tasks[idx];
+                    task.filename = filename.clone();
                     task.total_size = info.total_size;
                     task.accept_ranges = info.accept_ranges;
+                    task.probing_started = false;
                     let _ = self.db.update_info(
                         &task_id,
-                        &task.filename,
+                        &filename,
                         info.total_size,
                         info.accept_ranges,
                     );
@@ -778,6 +880,7 @@ impl App {
             DownloadEvent::ProbeFailed { task_id, error } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error);
+                    task.probing_started = false;
                     let _ = self.db.update_status(&task_id, "error");
                 }
                 self.fill_queue();
@@ -787,6 +890,8 @@ impl App {
                 num_chunks,
             } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    // Jaga-jaga dari event rusak: 0 akan jadi div-by-zero di bawah.
+                    let num_chunks = num_chunks.max(1);
                     task.num_chunks = num_chunks;
                     task.chunk_progress = vec![0; num_chunks];
                     let cs = task.total_size / num_chunks as u64;
@@ -814,7 +919,13 @@ impl App {
                         task.chunk_progress[chunk_index] = downloaded;
                     }
                     task.downloaded = task.chunk_progress.iter().sum();
-                    if task.downloaded % 1_048_576 < 65_536 {
+                    // Throttle berbasis WAKTU. Heuristik modulo lama
+                    // (`downloaded % 1MB < 64KB`) tidak bisa diprediksi:
+                    // dengan ukuran chunk jaringan tertentu ia menulis ke
+                    // SQLite hampir di setiap event, dengan ukuran lain bisa
+                    // tidak menulis sama sekali selama bermegabyte-megabyte.
+                    if task.last_db_persist.elapsed() >= Duration::from_secs(1) {
+                        task.last_db_persist = Instant::now();
                         let _ = self
                             .db
                             .update_progress(&task_id, task.downloaded, task.total_size);
@@ -833,7 +944,14 @@ impl App {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Completed;
                     task.speed_bps = 0.0;
-                    task.downloaded = task.total_size;
+                    if task.total_size > 0 {
+                        task.downloaded = task.total_size;
+                    } else {
+                        // Ukuran file memang tidak pernah diketahui (server
+                        // tanpa Content-Length): jangan paksa `downloaded`
+                        // jadi 0 — catat ukuran aktualnya sebagai total.
+                        task.total_size = task.downloaded;
+                    }
                     fn_ = task.filename.clone();
                     sz = format_bytes(task.downloaded);
                     let _ = self.db.update_status(&task_id, "completed");
@@ -853,6 +971,12 @@ impl App {
                         task.speed_bps = 0.0;
                         let _ = self.db.update_status(&task_id, "paused");
                     }
+                    // Selalu simpan progress terakhir: ChunkProgress yang
+                    // terantre sebelum event Paused bisa sudah menambah
+                    // `downloaded` setelah handler tombol [p] menyimpan.
+                    let _ = self
+                        .db
+                        .update_progress(&task_id, task.downloaded, task.total_size);
                 }
                 self.fill_queue();
             }
@@ -862,7 +986,13 @@ impl App {
                     if task.status != Status::Paused {
                         fn_ = task.filename.clone();
                         task.status = Status::Error(msg.clone());
+                        task.speed_bps = 0.0;
                         let _ = self.db.update_status(&task_id, "error");
+                        let _ = self.db.update_progress(
+                            &task_id,
+                            task.downloaded,
+                            task.total_size,
+                        );
                     }
                 }
                 if self.config.notifications && !fn_.is_empty() {
@@ -872,6 +1002,31 @@ impl App {
             }
         }
     }
+}
+
+/// Cari nama file yang belum dipakai, menyisipkan ` (N)` sebelum ekstensi:
+/// `video.mp4` -> `video (1).mp4` -> `video (2).mp4`.
+///
+/// Tanpa ini, dua unduhan bernama sama berbagi file `.part.N` yang sama
+/// (saling mengkorupsi isi) dan hasil akhirnya saling menimpa.
+fn unique_filename(candidate: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(candidate) {
+        return candidate.to_string();
+    }
+    let (stem, ext) = match candidate.rfind('.') {
+        Some(pos) if pos > 0 && pos + 1 < candidate.len() => {
+            (&candidate[..pos], &candidate[pos..])
+        }
+        _ => (candidate, ""),
+    };
+    for n in 1..10_000 {
+        let name = format!("{stem} ({n}){ext}");
+        if !is_taken(&name) {
+            return name;
+        }
+    }
+    // Praktis tidak akan tercapai; tetap kembalikan sesuatu yang unik.
+    format!("{stem} ({}){ext}", uuid::Uuid::new_v4())
 }
 
 /// Hapus semua part file `<nama>.part.N` milik sebuah unduhan.
@@ -941,7 +1096,7 @@ pub fn format_speed(bps: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, format_speed, remove_part_files};
+    use super::{format_bytes, format_speed, remove_part_files, unique_filename};
     use std::fs;
     use std::path::Path;
 
@@ -997,6 +1152,20 @@ mod tests {
         // Path tanpa parent: tidak boleh panic.
         remove_part_files(Path::new("file.bin"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_filename_avoids_collisions() {
+        let taken = ["video.mp4", "video (1).mp4", "arsip", ".gitignore"];
+        let is_taken = |n: &str| taken.contains(&n);
+        // Bebas -> apa adanya.
+        assert_eq!(unique_filename("lain.zip", is_taken), "lain.zip");
+        // Tabrakan -> (N) sebelum ekstensi, melompati yang sudah dipakai.
+        assert_eq!(unique_filename("video.mp4", is_taken), "video (2).mp4");
+        // Tanpa ekstensi -> suffix di ujung.
+        assert_eq!(unique_filename("arsip", is_taken), "arsip (1)");
+        // Dotfile: titik di posisi 0 bukan pemisah ekstensi.
+        assert_eq!(unique_filename(".gitignore", is_taken), ".gitignore (1)");
     }
 
     #[test]

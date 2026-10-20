@@ -96,13 +96,36 @@ fn parse_color(s: &str) -> Color {
     let s = s.trim();
 
     // Hex format: #RRGGBB
-    if s.starts_with('#') && s.len() == 7 {
+    // `is_ascii` wajib: string 7 byte berawalan '#' yang berisi karakter
+    // multibyte (mis. "#✓✓") akan membuat slicing byte [1..3] jatuh di
+    // tengah karakter dan PANIC saat startup hanya karena config tema.
+    if s.starts_with('#') && s.len() == 7 && s.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&s[1..3], 16),
             u8::from_str_radix(&s[3..5], 16),
             u8::from_str_radix(&s[5..7], 16),
         ) {
             return Color::Rgb(r, g, b);
+        }
+    }
+
+    // Rgb format: Rgb(255,87,51) — didokumentasikan sejak lama tapi
+    // versi lama tidak pernah benar-benar mem-parsingnya (selalu jatuh
+    // ke fallback White).
+    let lower = s.to_lowercase();
+    if lower.starts_with("rgb(") && lower.ends_with(')') {
+        // Slice dari `lower` (prefixnya pasti ASCII "rgb("), bukan dari
+        // string asli yang batas bytenya bisa berbeda setelah lowercase.
+        let inner = &lower[4..lower.len() - 1];
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].trim().parse(),
+                parts[1].trim().parse(),
+                parts[2].trim().parse(),
+            ) {
+                return Color::Rgb(r, g, b);
+            }
         }
     }
 
@@ -151,10 +174,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_rgb_function_notation() {
+        assert_eq!(parse_color("Rgb(255,87,51)"), Color::Rgb(255, 87, 51));
+        assert_eq!(parse_color("rgb(0, 128, 255)"), Color::Rgb(0, 128, 255));
+        assert_eq!(parse_color("rgb(999,0,0)"), Color::White);
+        assert_eq!(parse_color("rgb(1,2)"), Color::White);
+    }
+
+    #[test]
     fn falls_back_to_white_on_garbage() {
         assert_eq!(parse_color("not-a-color"), Color::White);
         assert_eq!(parse_color("#GGHHII"), Color::White);
         assert_eq!(parse_color("#FFF"), Color::White);
+        // 7 byte berawalan '#' tapi multibyte: harus fallback, bukan panic.
+        assert_eq!(parse_color("#✓✓"), Color::White);
     }
 
     #[test]

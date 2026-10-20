@@ -179,7 +179,9 @@ def main():
             break  # browser menutup koneksi
 
         url = message.get("url", "") if isinstance(message, dict) else ""
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        # Batas panjang selaras server (8192 byte per baris di
+        # src/server.rs); tolak di sini dengan pesan yang jelas.
+        if not isinstance(url, str) or len(url) > 8192 or not url.startswith(("http://", "https://")):
             send_message({"status": "error", "msg": "url tidak valid"})
             continue
 

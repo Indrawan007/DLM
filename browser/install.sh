@@ -66,7 +66,7 @@ for cfg in "$@"; do
     install_manifest "$cfg/NativeMessagingHosts" "native-host.chrome.json"
 done
 
-EXT_ID="$(grep -oE 'chrome-extension://[a-p]+' | grep -oE '[a-p]{32}' "$SCRIPT_DIR/native-host.chrome.json" | head -1)"
+EXT_ID="$(grep -oE '[a-p]{32}' "$SCRIPT_DIR/native-host.chrome.json" | head -1)"
 
 echo ""
 echo "✅ DLM browser integration terpasang!"
