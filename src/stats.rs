@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::db::Database;
+use anyhow::Result;
 
 #[derive(Debug, Clone)]
 pub struct Stats {
@@ -49,12 +49,11 @@ impl Database {
         let paused = *counts.get("paused").unwrap_or(&0);
         let queued = *counts.get("queued").unwrap_or(&0);
 
-        let total_bytes: u64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(downloaded), 0) FROM downloads WHERE status = 'completed'",
-                [],
-                |r| r.get(0),
-            )?;
+        let total_bytes: u64 = conn.query_row(
+            "SELECT COALESCE(SUM(downloaded), 0) FROM downloads WHERE status = 'completed'",
+            [],
+            |r| r.get(0),
+        )?;
 
         // Largest file
         let (largest_file, largest_size): (String, u64) = conn
@@ -129,10 +128,14 @@ mod tests {
     #[test]
     fn counts_each_status_separately() {
         let db = db();
-        db.insert(&row("a", "completed", 1_000, "2020-01-01T00:00:00+08:00")).unwrap();
-        db.insert(&row("b", "error", 0, "2020-01-01T00:00:00+08:00")).unwrap();
-        db.insert(&row("c", "paused", 500, "2020-01-01T00:00:00+08:00")).unwrap();
-        db.insert(&row("d", "queued", 0, "2020-01-01T00:00:00+08:00")).unwrap();
+        db.insert(&row("a", "completed", 1_000, "2020-01-01T00:00:00+08:00"))
+            .unwrap();
+        db.insert(&row("b", "error", 0, "2020-01-01T00:00:00+08:00"))
+            .unwrap();
+        db.insert(&row("c", "paused", 500, "2020-01-01T00:00:00+08:00"))
+            .unwrap();
+        db.insert(&row("d", "queued", 0, "2020-01-01T00:00:00+08:00"))
+            .unwrap();
 
         let s = db.get_stats().unwrap();
         assert_eq!(s.total_downloads, 4);
@@ -158,10 +161,13 @@ mod tests {
 
     #[test]
     fn today_counters_only_match_todays_rows() {
-        let today = chrono::Local::now().format("%Y-%m-%dT00:00:00+08:00").to_string();
+        let today = chrono::Local::now()
+            .format("%Y-%m-%dT00:00:00+08:00")
+            .to_string();
         let db = db();
         db.insert(&row("new", "completed", 4096, &today)).unwrap();
-        db.insert(&row("old", "completed", 8192, "1999-01-01T00:00:00+08:00")).unwrap();
+        db.insert(&row("old", "completed", 8192, "1999-01-01T00:00:00+08:00"))
+            .unwrap();
 
         let s = db.get_stats().unwrap();
         assert_eq!(s.today_downloads, 1);
@@ -174,7 +180,8 @@ mod tests {
         // `update_error` menulis status 'error' + pesannya; statistik harus
         // tetap menghitungnya sebagai gagal (bukan hilang dari semua counter).
         let db = db();
-        db.insert(&row("a", "probing", 0, "2020-01-01T00:00:00+08:00")).unwrap();
+        db.insert(&row("a", "probing", 0, "2020-01-01T00:00:00+08:00"))
+            .unwrap();
         db.update_error("a", "HTTP 403").unwrap();
 
         let s = db.get_stats().unwrap();

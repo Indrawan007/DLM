@@ -70,11 +70,17 @@ mod tests {
 
     #[test]
     fn sanitize_line_flattens_newlines_and_caps_length() {
-        assert_eq!(sanitize_line("baris satu\nbaris dua"), "baris satu baris dua");
+        assert_eq!(
+            sanitize_line("baris satu\nbaris dua"),
+            "baris satu baris dua"
+        );
         assert_eq!(sanitize_line("  sudah rapi  "), "sudah rapi");
         assert_eq!(sanitize_line(""), "");
         // 4x batas: tetap terpotong tepat di MAX_LINE_LEN, tidak lebih.
-        assert_eq!(sanitize_line(&"y".repeat(MAX_LINE_LEN * 4)).chars().count(), MAX_LINE_LEN);
+        assert_eq!(
+            sanitize_line(&"y".repeat(MAX_LINE_LEN * 4)).chars().count(),
+            MAX_LINE_LEN
+        );
     }
 
     #[test]
@@ -85,7 +91,11 @@ mod tests {
             log(format!("diag-fill {i}"));
         }
         let all = lines();
-        assert!(all.len() <= MAX_LINES, "buffer melampaui batas: {}", all.len());
+        assert!(
+            all.len() <= MAX_LINES,
+            "buffer melampaui batas: {}",
+            all.len()
+        );
         assert!(all.iter().all(|l| !l.is_empty()));
         assert!(all.iter().all(|l| !l.contains('\n')));
     }

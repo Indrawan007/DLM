@@ -58,8 +58,12 @@ pub struct HyprlandConfig {
     pub window_size: String,
 }
 
-fn default_workspace() -> String { "special:dlm".into() }
-fn default_window_size() -> String { "900 550".into() }
+fn default_workspace() -> String {
+    "special:dlm".into()
+}
+fn default_window_size() -> String {
+    "900 550".into()
+}
 
 impl Default for HyprlandConfig {
     fn default() -> Self {
@@ -77,10 +81,18 @@ fn default_download_dir() -> String {
         .map(|p| p.join("dlm").to_string_lossy().to_string())
         .unwrap_or_else(|| "~/Downloads/dlm".to_string())
 }
-fn default_max_concurrent() -> usize { 2 }
-fn default_num_chunks() -> usize { 4 }
-fn default_true() -> bool { true }
-fn default_user_agent() -> String { format!("dlm/{}", crate::VERSION) }
+fn default_max_concurrent() -> usize {
+    2
+}
+fn default_num_chunks() -> usize {
+    4
+}
+fn default_true() -> bool {
+    true
+}
+fn default_user_agent() -> String {
+    format!("dlm/{}", crate::VERSION)
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -182,7 +194,9 @@ impl Config {
             return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         }
         match dir.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
+            Some(rest) => dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(rest),
             None => PathBuf::from(dir),
         }
     }

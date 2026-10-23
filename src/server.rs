@@ -337,7 +337,12 @@ mod tests {
         );
 
         // Referer aneh dibuang, URL-nya tetap diterima.
-        for referer in ["about:blank", "chrome-extension://abc", "file:///etc/passwd", ""] {
+        for referer in [
+            "about:blank",
+            "chrome-extension://abc",
+            "file:///etc/passwd",
+            "",
+        ] {
             let line = format!(r#"{{"url":"https://cdn.test/f","referer":"{referer}"}}"#);
             assert_eq!(
                 parse_request(&line),
@@ -429,7 +434,10 @@ mod tests {
         stream.write_all(no_newline.as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
         let mut response = String::new();
-        BufReader::new(stream).read_line(&mut response).await.unwrap();
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .await
+            .unwrap();
         assert!(response.contains("url too long"), "respons: {response}");
 
         // URL polos tanpa JSON juga diterima (dipakai `echo url | socat ...`).

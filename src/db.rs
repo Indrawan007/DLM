@@ -134,7 +134,13 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_info(&self, id: &str, filename: &str, total_size: u64, accept_ranges: bool) -> Result<()> {
+    pub fn update_info(
+        &self,
+        id: &str,
+        filename: &str,
+        total_size: u64,
+        accept_ranges: bool,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE downloads SET filename=?1, total_size=?2, accept_ranges=?3 WHERE id=?4",
             params![filename, total_size, accept_ranges as i32, id],
@@ -163,11 +169,17 @@ impl Database {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(DbTask {
-                id: row.get(0)?, url: row.get(1)?, filename: row.get(2)?,
-                total_size: row.get(3)?, downloaded: row.get(4)?,
-                status: row.get(5)?, num_chunks: row.get(6)?,
-                accept_ranges: row.get::<_, i32>(7)? != 0, created_at: row.get(8)?,
-                error_msg: row.get(9)?, referer: row.get(10)?,
+                id: row.get(0)?,
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                total_size: row.get(3)?,
+                downloaded: row.get(4)?,
+                status: row.get(5)?,
+                num_chunks: row.get(6)?,
+                accept_ranges: row.get::<_, i32>(7)? != 0,
+                created_at: row.get(8)?,
+                error_msg: row.get(9)?,
+                referer: row.get(10)?,
             })
         })?;
         let mut tasks = Vec::new();
@@ -181,7 +193,8 @@ impl Database {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM downloads WHERE id=?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM downloads WHERE id=?1", params![id])?;
         Ok(())
     }
 }
@@ -309,7 +322,8 @@ mod tests {
         let db = db();
         db.insert(&task("a", 4, "probing")).unwrap();
 
-        db.update_error("a", "Chunk 0 expected HTTP 206, got 403").unwrap();
+        db.update_error("a", "Chunk 0 expected HTTP 206, got 403")
+            .unwrap();
 
         let t = db.get_all().unwrap().pop().unwrap();
         assert_eq!(t.status, "error");

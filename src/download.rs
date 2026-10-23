@@ -38,14 +38,36 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
-    Probed { task_id: String, info: FileInfo },
-    ProbeFailed { task_id: String, error: String },
-    Started { task_id: String, num_chunks: usize },
-    ChunkProgress { task_id: String, chunk_index: usize, downloaded: u64 },
-    Merging { task_id: String },
-    Completed { task_id: String },
-    Paused { task_id: String },
-    Error { task_id: String, msg: String },
+    Probed {
+        task_id: String,
+        info: FileInfo,
+    },
+    ProbeFailed {
+        task_id: String,
+        error: String,
+    },
+    Started {
+        task_id: String,
+        num_chunks: usize,
+    },
+    ChunkProgress {
+        task_id: String,
+        chunk_index: usize,
+        downloaded: u64,
+    },
+    Merging {
+        task_id: String,
+    },
+    Completed {
+        task_id: String,
+    },
+    Paused {
+        task_id: String,
+    },
+    Error {
+        task_id: String,
+        msg: String,
+    },
 }
 
 // ═══════════════════════════════════════════
@@ -112,9 +134,9 @@ impl Downloader {
                     // probe kedua, unduhan seperti itu selamanya jatuh ke
                     // single-stream. Read response headers only; the response
                     // body is dropped.
-                    if let Ok(get_info) =
-                        self.probe_via_get(url, &fallback_filename, fallback_from_query, referer)
-                            .await
+                    if let Ok(get_info) = self
+                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .await
                     {
                         if get_info.filename_from_content_disposition {
                             return Ok(get_info);
@@ -179,7 +201,8 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let mut info = file_info_from_response(&resp, fallback_filename, fallback_from_query, referer);
+        let mut info =
+            file_info_from_response(&resp, fallback_filename, fallback_from_query, referer);
         if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
             // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
@@ -203,29 +226,48 @@ impl Downloader {
         let tid = task_id.to_string();
 
         if !info.accept_ranges || info.total_size == 0 || info.total_size < 1_048_576 {
-            tx.send(DownloadEvent::Started { task_id: tid.clone(), num_chunks: 1 })
-                .await.ok();
-            return self.download_single(info, &output_path, &tid, tx, cancel).await;
+            tx.send(DownloadEvent::Started {
+                task_id: tid.clone(),
+                num_chunks: 1,
+            })
+            .await
+            .ok();
+            return self
+                .download_single(info, &output_path, &tid, tx, cancel)
+                .await;
         }
 
         let num_chunks = self.num_chunks.min(info.total_size as usize).max(1);
-        tx.send(DownloadEvent::Started { task_id: tid.clone(), num_chunks })
-            .await.ok();
-        self.download_chunked(info, &output_path, num_chunks, &tid, tx, cancel).await
+        tx.send(DownloadEvent::Started {
+            task_id: tid.clone(),
+            num_chunks,
+        })
+        .await
+        .ok();
+        self.download_chunked(info, &output_path, num_chunks, &tid, tx, cancel)
+            .await
     }
 
     // ── Single ──
 
     async fn download_single(
-        &self, info: &FileInfo, output_path: &Path, task_id: &str,
-        tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
+        &self,
+        info: &FileInfo,
+        output_path: &Path,
+        task_id: &str,
+        tx: mpsc::Sender<DownloadEvent>,
+        cancel: CancellationToken,
     ) -> Result<()> {
         let part_path = part_file_path(output_path, 0);
         let mut existing = file_size(&part_path).await;
 
         if info.total_size > 0 && existing == info.total_size {
             tokio::fs::rename(&part_path, output_path).await?;
-            tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
+            tx.send(DownloadEvent::Completed {
+                task_id: task_id.to_string(),
+            })
+            .await
+            .ok();
             return Ok(());
         }
         if info.total_size > 0 && existing > info.total_size {
@@ -236,7 +278,10 @@ impl Downloader {
         let requested_range = existing > 0 && info.accept_ranges;
         let request = with_referer(self.client.get(&info.url), info.referer.as_deref());
         let resp = if requested_range {
-            request.header("Range", format!("bytes={}-", existing)).send().await?
+            request
+                .header("Range", format!("bytes={}-", existing))
+                .send()
+                .await?
         } else {
             request.send().await?
         };
@@ -254,22 +299,24 @@ impl Downloader {
         if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             if let Some(start) = content_range_start(&resp) {
                 if start != existing {
-                    anyhow::bail!(
-                        "Server mengirim range mulai byte {start}, diminta {existing}"
-                    );
+                    anyhow::bail!("Server mengirim range mulai byte {start}, diminta {existing}");
                 }
             }
         }
 
         // If the server ignored a Range request (HTTP 200), restart this part
         // instead of appending a full response to the existing partial file.
-        let resume_from = if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            existing
-        } else {
-            0
-        };
+        let resume_from =
+            if requested_range && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                existing
+            } else {
+                0
+            };
         let mut file = if resume_from > 0 {
-            tokio::fs::OpenOptions::new().append(true).open(&part_path).await?
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&part_path)
+                .await?
         } else {
             File::create(&part_path).await?
         };
@@ -280,7 +327,11 @@ impl Downloader {
         while let Some(chunk) = stream.next().await {
             if cancel.is_cancelled() {
                 file.flush().await?;
-                tx.send(DownloadEvent::Paused { task_id: task_id.to_string() }).await.ok();
+                tx.send(DownloadEvent::Paused {
+                    task_id: task_id.to_string(),
+                })
+                .await
+                .ok();
                 return Ok(());
             }
 
@@ -300,8 +351,12 @@ impl Downloader {
             self.limiter.acquire(len).await;
 
             tx.send(DownloadEvent::ChunkProgress {
-                task_id: task_id.to_string(), chunk_index: 0, downloaded,
-            }).await.ok();
+                task_id: task_id.to_string(),
+                chunk_index: 0,
+                downloaded,
+            })
+            .await
+            .ok();
         }
 
         file.flush().await?;
@@ -313,8 +368,7 @@ impl Downloader {
         if info.total_size > 0 && downloaded != info.total_size {
             return Err(transient(format!(
                 "Unduhan terputus: baru {} dari {} byte",
-                downloaded,
-                info.total_size
+                downloaded, info.total_size
             )));
         }
 
@@ -325,15 +379,24 @@ impl Downloader {
         drop(file);
         tokio::fs::rename(&part_path, output_path).await?;
         sync_dir(output_path).await;
-        tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
+        tx.send(DownloadEvent::Completed {
+            task_id: task_id.to_string(),
+        })
+        .await
+        .ok();
         Ok(())
     }
 
     // ── Chunked ──
 
     async fn download_chunked(
-        &self, info: &FileInfo, output_path: &Path, num_chunks: usize,
-        task_id: &str, tx: mpsc::Sender<DownloadEvent>, cancel: CancellationToken,
+        &self,
+        info: &FileInfo,
+        output_path: &Path,
+        num_chunks: usize,
+        task_id: &str,
+        tx: mpsc::Sender<DownloadEvent>,
+        cancel: CancellationToken,
     ) -> Result<()> {
         let total_size = info.total_size;
         let chunks = chunk_plan(total_size, num_chunks);
@@ -359,7 +422,8 @@ impl Downloader {
             };
 
             handles.push(tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100))
+                    .await;
                 download_one_chunk(&client, &url, &chunk, &part_path, shared).await
             }));
         }
@@ -395,13 +459,25 @@ impl Downloader {
         }
 
         if was_cancelled || cancel.is_cancelled() {
-            tx.send(DownloadEvent::Paused { task_id: task_id.to_string() }).await.ok();
+            tx.send(DownloadEvent::Paused {
+                task_id: task_id.to_string(),
+            })
+            .await
+            .ok();
             return Ok(());
         }
 
-        tx.send(DownloadEvent::Merging { task_id: task_id.to_string() }).await.ok();
+        tx.send(DownloadEvent::Merging {
+            task_id: task_id.to_string(),
+        })
+        .await
+        .ok();
         merge_chunks(output_path, &chunks).await?;
-        tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
+        tx.send(DownloadEvent::Completed {
+            task_id: task_id.to_string(),
+        })
+        .await
+        .ok();
         Ok(())
     }
 }
@@ -417,7 +493,12 @@ impl Downloader {
 fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
     // File kosong: 1 chunk kosong (size 0), bukan size 1 (versi lama salah).
     if total_size == 0 {
-        return vec![ChunkInfo { index: 0, start: 0, end: 0, size: 0 }];
+        return vec![ChunkInfo {
+            index: 0,
+            start: 0,
+            end: 0,
+            size: 0,
+        }];
     }
     // Satu chunk minimal 1 byte, jadi jumlah chunk tidak boleh melebihi jumlah
     // byte. Tanpa batas ini `start + chunk_size - 1` bisa underflow saat
@@ -433,7 +514,12 @@ fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
             } else {
                 start + chunk_size - 1
             };
-            ChunkInfo { index: i, start, end, size: end - start + 1 }
+            ChunkInfo {
+                index: i,
+                start,
+                end,
+                size: end - start + 1,
+            }
         })
         .collect()
 }
@@ -577,9 +663,20 @@ struct ChunkShared {
 }
 
 async fn download_one_chunk(
-    client: &Client, url: &str, chunk: &ChunkInfo, part_path: &Path, shared: ChunkShared,
+    client: &Client,
+    url: &str,
+    chunk: &ChunkInfo,
+    part_path: &Path,
+    shared: ChunkShared,
 ) -> Result<()> {
-    let ChunkShared { progress, tx, cancel, task_id, limiter, referer } = &shared;
+    let ChunkShared {
+        progress,
+        tx,
+        cancel,
+        task_id,
+        limiter,
+        referer,
+    } = &shared;
     let mut existing = file_size(part_path).await;
     if existing > chunk.size {
         // Discard incompatible/corrupt partial data before retrying this range.
@@ -592,13 +689,19 @@ async fn download_one_chunk(
         let mut p = progress.lock().await;
         p[chunk.index] = chunk.size;
         tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(), chunk_index: chunk.index, downloaded: chunk.size,
-        }).await.ok();
+            task_id: task_id.to_string(),
+            chunk_index: chunk.index,
+            downloaded: chunk.size,
+        })
+        .await
+        .ok();
         return Ok(());
     }
 
     let resp = with_referer(
-        client.get(url).header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
+        client
+            .get(url)
+            .header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
         referer.as_deref(),
     )
     .send()
@@ -629,7 +732,10 @@ async fn download_one_chunk(
     }
 
     let mut file = if existing > 0 {
-        tokio::fs::OpenOptions::new().append(true).open(part_path).await?
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(part_path)
+            .await?
     } else {
         File::create(part_path).await?
     };
@@ -667,8 +773,12 @@ async fn download_one_chunk(
         }
 
         tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(), chunk_index: chunk.index, downloaded,
-        }).await.ok();
+            task_id: task_id.to_string(),
+            chunk_index: chunk.index,
+            downloaded,
+        })
+        .await
+        .ok();
     }
 
     file.flush().await?;
@@ -680,9 +790,7 @@ async fn download_one_chunk(
     if downloaded != chunk.size {
         return Err(transient(format!(
             "Chunk {} tidak lengkap: {} dari {} byte",
-            chunk.index,
-            downloaded,
-            chunk.size
+            chunk.index, downloaded, chunk.size
         )));
     }
     {
@@ -690,8 +798,12 @@ async fn download_one_chunk(
         p[chunk.index] = downloaded;
     }
     tx.send(DownloadEvent::ChunkProgress {
-        task_id: task_id.to_string(), chunk_index: chunk.index, downloaded,
-    }).await.ok();
+        task_id: task_id.to_string(),
+        chunk_index: chunk.index,
+        downloaded,
+    })
+    .await
+    .ok();
     Ok(())
 }
 
@@ -828,14 +940,14 @@ fn is_transient_reqwest(err: &reqwest::Error) -> bool {
 /// Status HTTP yang layak dicoba lagi. 4xx selain ini (401/403/404/410)
 /// bersifat permanen: retry hanya memperlambat munculnya pesan error.
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        408 | 425 | 429 | 500 | 502 | 503 | 504
-    )
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
 pub async fn file_size(path: &Path) -> u64 {
-    tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0)
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// Ukuran part file `.part.<index>`, 0 kalau belum ada.
@@ -850,7 +962,8 @@ pub fn part_file_size_sync(output_path: &Path, index: usize) -> u64 {
 }
 
 fn get_content_length(resp: &reqwest::Response) -> u64 {
-    resp.headers().get("content-length")
+    resp.headers()
+        .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
@@ -884,7 +997,8 @@ fn parse_content_range_start(header: &str) -> Option<u64> {
 }
 
 fn check_accept_ranges(resp: &reqwest::Response) -> bool {
-    resp.headers().get("accept-ranges")
+    resp.headers()
+        .get("accept-ranges")
         .and_then(|v| v.to_str().ok())
         .map(|v| v == "bytes")
         .unwrap_or(false)
@@ -939,8 +1053,13 @@ fn content_disposition_filename(header: &str) -> Option<String> {
     let mut regular_filename = None;
     let mut extended_filename = None;
 
-    for parameter in split_content_disposition_parameters(header).into_iter().skip(1) {
-        let Some((key, value)) = parameter.split_once('=') else { continue };
+    for parameter in split_content_disposition_parameters(header)
+        .into_iter()
+        .skip(1)
+    {
+        let Some((key, value)) = parameter.split_once('=') else {
+            continue;
+        };
         match key.trim().to_ascii_lowercase().as_str() {
             "filename*" => {
                 extended_filename = unquote_header_value(value).and_then(decode_extended_filename);
@@ -1003,7 +1122,11 @@ fn unquote_header_value(value: &str) -> Option<String> {
             result.push(character);
         }
     }
-    if escaped { None } else { Some(result) }
+    if escaped {
+        None
+    } else {
+        Some(result)
+    }
 }
 
 fn decode_extended_filename(value: String) -> Option<String> {
@@ -1050,12 +1173,11 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
 }
 
 fn sanitize_filename(filename: &str) -> Option<String> {
-    let leaf = filename
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()?
-        .trim();
-    let safe: String = leaf.chars().filter(|character| !character.is_control()).collect();
+    let leaf = filename.trim().rsplit(['/', '\\']).next()?.trim();
+    let safe: String = leaf
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
     let safe = safe.trim();
     if safe.is_empty() || safe == "." || safe == ".." {
         None
@@ -1109,7 +1231,10 @@ fn extract_filename(url: &str) -> (String, bool) {
         sanitize_filename(&decoded)
     });
 
-    (path_filename.unwrap_or_else(|| "download".to_string()), false)
+    (
+        path_filename.unwrap_or_else(|| "download".to_string()),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -1122,14 +1247,21 @@ mod tests {
 
     #[test]
     fn prefers_rfc5987_filename() {
-        let header = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''My%20File%20%E2%9C%93.zip";
-        assert_eq!(content_disposition_filename(header).as_deref(), Some("My File ✓.zip"));
+        let header =
+            "attachment; filename=\"fallback.zip\"; filename*=UTF-8''My%20File%20%E2%9C%93.zip";
+        assert_eq!(
+            content_disposition_filename(header).as_deref(),
+            Some("My File ✓.zip")
+        );
     }
 
     #[test]
     fn handles_quoted_filename_and_strips_directories() {
         let header = "attachment; filename=\"folder\\\\report.pdf\"";
-        assert_eq!(content_disposition_filename(header).as_deref(), Some("report.pdf"));
+        assert_eq!(
+            content_disposition_filename(header).as_deref(),
+            Some("report.pdf")
+        );
     }
 
     #[test]
@@ -1149,7 +1281,10 @@ mod tests {
 
     #[test]
     fn reads_total_size_from_content_range() {
-        assert_eq!(parse_content_range_total("bytes 0-0/10485760"), Some(10_485_760));
+        assert_eq!(
+            parse_content_range_total("bytes 0-0/10485760"),
+            Some(10_485_760)
+        );
         assert_eq!(parse_content_range_total("bytes 0-99/250"), Some(250));
         // Ukuran tidak diketahui -> None, bukan 0 diam-diam.
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
@@ -1273,7 +1408,10 @@ mod tests {
         // bucket: semuanya diperlakukan sebagai "belum ada waktu berlalu".
         assert_eq!(refill_and_spend(0.0, f64::NAN, 1_000_000, 0), (0.0, 0.0));
         assert_eq!(refill_and_spend(0.0, -5.0, 1_000_000, 0), (0.0, 0.0));
-        assert_eq!(refill_and_spend(0.0, f64::INFINITY, 1_000_000, 0), (0.0, 0.0));
+        assert_eq!(
+            refill_and_spend(0.0, f64::INFINITY, 1_000_000, 0),
+            (0.0, 0.0)
+        );
     }
 
     #[tokio::test]
@@ -1335,18 +1473,25 @@ mod tests {
             StatusCode::NOT_FOUND,
             StatusCode::GONE,
         ] {
-            assert!(!is_retryable_status(status), "{status} tidak boleh retryable");
+            assert!(
+                !is_retryable_status(status),
+                "{status} tidak boleh retryable"
+            );
         }
     }
 
     #[test]
     fn marked_transient_errors_are_retryable_and_others_are_not() {
-        assert!(is_transient_error(&transient("Chunk 2 tidak lengkap: 10 dari 100 byte")));
+        assert!(is_transient_error(&transient(
+            "Chunk 2 tidak lengkap: 10 dari 100 byte"
+        )));
         // Error yang dibungkus context tetap terdeteksi lewat root cause.
         let wrapped = transient("koneksi putus").context("saat mengunduh chunk 0");
         assert!(is_transient_error(&wrapped));
         // Kegagalan permanen tidak boleh di-retry.
-        assert!(!is_transient_error(&anyhow::anyhow!("Chunk 0 expected HTTP 206, got 403")));
+        assert!(!is_transient_error(&anyhow::anyhow!(
+            "Chunk 0 expected HTTP 206, got 403"
+        )));
         assert!(!is_transient_error(&anyhow::anyhow!(
             "Part 0 ukurannya 5 byte, seharusnya 100 — merge dibatalkan"
         )));

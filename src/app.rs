@@ -293,7 +293,11 @@ impl App {
         }
 
         for cmd in commands {
-            match std::process::Command::new("sh").arg("-c").arg(&cmd).output() {
+            match std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+            {
                 Ok(output) => {
                     // hyprctl menulis pesan error ke STDOUT dan tetap exit 0,
                     // jadi kegagalannya dikenali dari isi output (heuristik yang
@@ -479,7 +483,10 @@ impl App {
     fn fill_probe_queue(&mut self) {
         while self.slot_count() < self.config.max_concurrent {
             let next = {
-                let task = self.tasks.iter_mut().find(|t| t.status == Status::Probing && !t.probing_started);
+                let task = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.status == Status::Probing && !t.probing_started);
                 task.map(|t| {
                     t.probing_started = true;
                     (t.id.clone(), t.url.clone(), t.referer.clone())
@@ -841,11 +848,9 @@ impl App {
                             task.status = Status::Paused;
                             task.speed_bps = 0.0;
                             let _ = self.db.update_status(&task.id, "paused");
-                            let _ = self.db.update_progress(
-                                &task.id,
-                                task.downloaded,
-                                task.total_size,
-                            );
+                            let _ =
+                                self.db
+                                    .update_progress(&task.id, task.downloaded, task.total_size);
                             paused_now = true;
                         }
                         Status::Paused | Status::Queued => {
@@ -932,7 +937,8 @@ impl App {
                 self.url_input.clear();
                 self.url_cursor = 0;
             }
-            KeyCode::Char(c) if !c.is_control()
+            KeyCode::Char(c)
+                if !c.is_control()
                 // Batasi panjang agar paste raksasa tidak OOM (S-03)
                 && self.url_input.len() < MAX_URL_INPUT =>
             {
@@ -1172,7 +1178,9 @@ impl App {
 
                     // Simpan rencana chunk yang benar-benar dipakai, supaya
                     // setelah restart part file lama masih bisa di-resume.
-                    let _ = self.db.update_chunks(&task_id, num_chunks, task.accept_ranges);
+                    let _ = self
+                        .db
+                        .update_chunks(&task_id, num_chunks, task.accept_ranges);
                 }
             }
             DownloadEvent::ChunkProgress {
@@ -1257,11 +1265,9 @@ impl App {
                         // 'error', jadi setelah restart semua kegagalan tampil
                         // sebagai "Previous error" tanpa penjelasan).
                         let _ = self.db.update_error(&task_id, &msg);
-                        let _ = self.db.update_progress(
-                            &task_id,
-                            task.downloaded,
-                            task.total_size,
-                        );
+                        let _ = self
+                            .db
+                            .update_progress(&task_id, task.downloaded, task.total_size);
                     }
                 }
                 if self.config.notifications && !fn_.is_empty() {
@@ -1283,9 +1289,7 @@ fn unique_filename(candidate: &str, is_taken: impl Fn(&str) -> bool) -> String {
         return candidate.to_string();
     }
     let (stem, ext) = match candidate.rfind('.') {
-        Some(pos) if pos > 0 && pos + 1 < candidate.len() => {
-            (&candidate[..pos], &candidate[pos..])
-        }
+        Some(pos) if pos > 0 && pos + 1 < candidate.len() => (&candidate[..pos], &candidate[pos..]),
         _ => (candidate, ""),
     };
     for n in 1..10_000 {
@@ -1387,8 +1391,8 @@ pub fn format_speed(bps: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files, Status,
-        unique_filename,
+        cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
+        unique_filename, Status,
     };
     use std::fs;
     use std::path::Path;
@@ -1426,7 +1430,11 @@ mod tests {
         let target = dir.join("big.iso");
         fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
         // Nama lain yang punya prefix sama: harus TIDAK ikut terhapus.
-        fs::write(format!("{}.part.0", dir.join("big.iso.bak").display()), b"x").unwrap();
+        fs::write(
+            format!("{}.part.0", dir.join("big.iso.bak").display()),
+            b"x",
+        )
+        .unwrap();
         fs::write(dir.join("other.zip"), b"x").unwrap();
 
         remove_part_files(&target);
@@ -1490,7 +1498,10 @@ mod tests {
         let text = "a✓🎬z";
         for char_index in 0..=text.chars().count() {
             let byte_index = cursor_byte_index(text, char_index);
-            assert!(text.is_char_boundary(byte_index), "bukan batas char: {byte_index}");
+            assert!(
+                text.is_char_boundary(byte_index),
+                "bukan batas char: {byte_index}"
+            );
         }
     }
 
@@ -1498,7 +1509,10 @@ mod tests {
     fn empty_db_text_columns_become_none() {
         assert_eq!(non_empty(String::new()), None);
         assert_eq!(non_empty("   ".to_string()), None);
-        assert_eq!(non_empty("https://a.test".to_string()).as_deref(), Some("https://a.test"));
+        assert_eq!(
+            non_empty("https://a.test".to_string()).as_deref(),
+            Some("https://a.test")
+        );
     }
 
     // ── Pesan error yang dipersisten (temuan #5) ──
