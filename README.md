@@ -43,8 +43,8 @@ Opsi lain: `--prefix DIR`, `--no-browser`, `--no-launcher`, `--uninstall`
 
 ```sh
 cd packaging
-makepkg -si                                     # branch default PKGBUILD
-DLM_BRANCH=arena/63207614-dlm makepkg -si       # branch lain, untuk mencoba
+makepkg -si                                     # default branch repo
+DLM_BRANCH=<nama-branch> makepkg -si            # branch lain, untuk mencoba
 ```
 
 Nama paketnya `dlm-git`: `pkgver()` menurunkan versi dari `Cargo.toml` + git,
@@ -62,6 +62,51 @@ langkah yang tidak bisa dilakukannya sendiri karena menulis ke `$HOME` Anda:
 Dependensi runtime (`python`, `wl-clipboard`, `hyprland`, `kitty`, daemon
 notifikasi) masuk `optdepends`, jadi `makepkg -si` tidak memaksa Anda memasang
 semuanya.
+
+#### Mengajukan ke AUR (yay / paru)
+
+Paket ini **belum terdaftar di AUR**, jadi `yay -S dlm-git` dan
+`paru -S dlm-git` belum akan menemukannya — jalur di atas (`makepkg -si` dari
+clone) yang tersedia sekarang. Mengajukannya butuh akun AUR dan SSH key Anda,
+jadi langkah itu tidak bisa diotomatiskan dari repo; yang bisa diotomatiskan
+adalah merakit berkasnya:
+
+```sh
+bash packaging/make-aur.sh          # rakit packaging/aur/ siap push
+```
+
+Repo AUR hanya memuat tiga berkas — `PKGBUILD`, `dlm.install`, `.SRCINFO` —
+dan **bukan** sumber kode (AUR mengambilnya dari GitHub saat build). Skrip itu
+menyalin PKGBUILD + `.install`, membangkitkan `.SRCINFO` dengan
+`makepkg --printsrcinfo` (fallback `mksrcinfo`), dan menulis ulang `pkgver=`
+dari `Cargo.toml`: `pkgver()` baru berjalan saat build, sedangkan `.SRCINFO`
+dibangkitkan dari nilai yang *dideklarasikan*, jadi tanpa penulisan ulang itu
+halaman AUR menampilkan placeholder. `.SRCINFO` tidak pernah ditulis tangan —
+kalau tool pembangkitnya tidak ada, skrip berhenti dan memberi tahu cara
+memasangnya.
+
+Hasilnya **tidak di-commit** (`packaging/aur/.gitignore`): repo AUR adalah git
+repo terpisah, dan menyimpan salinan PKGBUILD di sini hanya menciptakan dua
+berkas yang bisa saling berbeda tanpa ketahuan.
+
+```sh
+ssh aur@aur.archlinux.org                              # uji SSH key dulu
+git clone ssh://aur@aur.archlinux.org/dlm-git.git /tmp/dlm-aur
+cp packaging/aur/{PKGBUILD,dlm.install,.SRCINFO} /tmp/dlm-aur/
+cd /tmp/dlm-aur && git add PKGBUILD dlm.install .SRCINFO
+git commit -m "dlm-git: paket awal" && git push
+```
+
+Isi dulu baris `# Maintainer:` di `packaging/PKGBUILD` dengan nama dan email
+Anda — skrip menolak berjalan kalau baris itu masih placeholder, dan AUR
+mencatat maintainer sebagai orang yang dihubungi kalau paketnya bermasalah.
+Pastikan juga nama `dlm-git` belum dipakai orang lain di
+<https://aur.archlinux.org/packages/dlm-git>. Sesudah itu perbarui dengan
+menjalankan skrip yang sama lalu commit + push; setiap kali PKGBUILD berubah,
+`.SRCINFO` wajib dibangkitkan ulang.
+
+Ada `--stage-only` untuk merakit tanpa `.SRCINFO` (dipakai CI dan mesin
+non-Arch); bundle semacam itu tidak boleh di-push.
 
 ### 3. Manual
 

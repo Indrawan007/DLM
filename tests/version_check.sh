@@ -88,7 +88,8 @@ fi
 # install.sh dan packaging/ menurunkan versi dari Cargo.toml: install.sh lewat
 # `dlm --version`, PKGBUILD lewat pkgver(). Literal x.y.z di situ akan basi
 # setiap kali versi naik — persis masalah yang dijaga pada src/*.rs di atas.
-pkg_files="install.sh packaging/PKGBUILD packaging/dlm.desktop packaging/dlm.install"
+pkg_files="install.sh packaging/PKGBUILD packaging/dlm.desktop packaging/dlm.install
+           packaging/make-aur.sh"
 pkg_missing=""
 for f in $pkg_files; do
     [ -f "$f" ] || pkg_missing="$pkg_missing $f"

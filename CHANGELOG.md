@@ -9,6 +9,55 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.11.0] - 2026-10-23
+
+### Added
+
+- **Perakit bundle AUR: `packaging/make-aur.sh`.** Menyiapkan `packaging/aur/`
+  berisi `PKGBUILD` + `dlm.install` + `.SRCINFO` yang siap di-push ke
+  `ssh://aur@aur.archlinux.org/dlm-git.git`, supaya paketnya bisa dipasang
+  lewat `yay -S dlm-git` / `paru -S dlm-git`. Perlu dicatat: sampai versi ini
+  jalur AUR **belum** tersedia — paketnya belum pernah diajukan, dan
+  pengajuannya butuh akun AUR + SSH key maintainer, jadi langkah `git push`-nya
+  memang tidak bisa diotomatiskan dari repo. Yang diotomatiskan adalah
+  merakit berkasnya dengan benar.
+  - `.SRCINFO` selalu dibangkitkan (`makepkg --printsrcinfo`, fallback
+    `mksrcinfo`), tidak pernah ditulis tangan. Isinya turunan mekanis dari
+    PKGBUILD, dan `.SRCINFO` yang tidak cocok membuat halaman AUR serta
+    yay/paru menampilkan metadata yang salah. Kalau tool pembangkitnya tidak
+    ada, skrip berhenti dan memberi tahu cara memasangnya.
+  - `pkgver=` di bundle ditulis ulang dari `Cargo.toml` menjadi
+    `<versi>.r0.g0`. `pkgver()` baru berjalan saat build, sedangkan `.SRCINFO`
+    dibangkitkan dari nilai yang *dideklarasikan*, jadi tanpa penulisan ulang
+    ini halaman AUR menampilkan placeholder `0.r0.g0`. Repo ini sendiri tetap
+    bebas literal versi — dijaga `tests/version_check.sh`, yang daftarnya kini
+    mencakup `packaging/make-aur.sh`.
+  - `--stage-only` merakit tanpa `.SRCINFO` untuk CI dan mesin non-Arch;
+    bundle semacam itu ditandai tidak boleh di-push.
+  - Baris `# Maintainer:` yang masih placeholder menghentikan pengajuan,
+    karena AUR mencatat maintainer sebagai orang yang dihubungi Trusted User
+    kalau paketnya bermasalah.
+- **README: bagian "Mengajukan ke AUR (yay / paru)"** berisi perintah persis
+  dari perakit sampai `git push`, plus catatan memeriksa ketersediaan nama.
+
+### Changed
+
+- **`source=` PKGBUILD mengikuti default branch repo.** Sebelumnya hardcoded
+  `#branch=${DLM_BRANCH:-Update-Fitur}`. Paket AUR tidak boleh bergantung pada
+  satu branch pengembangan yang bisa berpindah atau dihapus, dan baris itu akan
+  basi begitu garis 0.10.0 masuk ke `main`. Sekarang fragmen `#branch=` hanya
+  muncul kalau `DLM_BRANCH` benar-benar diset.
+
+### Fixed
+
+- **Contoh `DLM_BRANCH` menunjuk branch yang tidak ada.** README dan komentar
+  PKGBUILD menyuruh `DLM_BRANCH=arena/63207614-dlm` — nama branch sebuah sesi
+  kerja lama. Copy-paste perintah itu gagal saat makepkg mengambil sumber.
+- **Bundle AUR tidak lagi berisiko ikut ter-commit.** `packaging/aur/`
+  sekarang punya `.gitignore` sendiri: repo AUR adalah git repo terpisah, jadi
+  menyimpan salinan PKGBUILD di sini hanya menciptakan dua berkas yang bisa
+  saling berbeda tanpa ketahuan.
+
 ## [0.10.0] - 2026-10-23
 
 Dua perilaku di versi ini di-port dari branch `main`, yang berkembang paralel

@@ -153,6 +153,7 @@ jobs:
           bash -n install.sh
           bash -n packaging/PKGBUILD
           bash -n packaging/dlm.install
+          bash -n packaging/make-aur.sh
 
       # Berkas pengemasan tidak punya "compiler" yang menolaknya, jadi
       # konsistensinya dijaga di sini: field PKGBUILD yang membuat makepkg
@@ -198,7 +199,8 @@ jobs:
           # Skrip ber-shebang harus executable DI GIT. Kalau bit-nya hilang
           # (mode 100644), perintah yang didokumentasikan README —
           # ./browser/install.sh — gagal "Permission denied" di clone baru.
-          for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh; do
+          for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
+                   packaging/make-aur.sh; do
             head -1 "$f" | grep -q '^#!' || { echo "$f: tidak punya shebang"; exit 1; }
             [ -x "$f" ] || { echo "$f: tidak executable — git harus menyimpan mode 100755"; exit 1; }
           done
@@ -206,7 +208,18 @@ jobs:
           for f in packaging/PKGBUILD packaging/dlm.install packaging/dlm.desktop; do
             [ ! -x "$f" ] || { echo "$f: seharusnya tidak executable (mode 644)"; exit 1; }
           done
-          echo "PKGBUILD + dlm.desktop + dlm.install konsisten"
+          # Bundle AUR dirakit, bukan ditulis tangan. Jalankan perakitnya
+          # (tanpa .SRCINFO — runner ini bukan Arch) dan periksa hasilnya,
+          # supaya PKGBUILD yang rusak tata letaknya ketahuan di sini.
+          bash packaging/make-aur.sh --stage-only
+          staged_base="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -1)"
+          grep -qF "pkgver=${staged_base}.r0.g0" packaging/aur/PKGBUILD \
+            || { echo "make-aur.sh tidak menulis ulang pkgver dari Cargo.toml"; exit 1; }
+          grep -qE '^source=.*\$\{DLM_BRANCH:\+#branch=' packaging/aur/PKGBUILD \
+            || { echo "source= harus memakai DLM_BRANCH opsional, bukan #branch= tetap"; exit 1; }
+          cmp packaging/dlm.install packaging/aur/dlm.install \
+            || { echo "dlm.install hasil staging berbeda dari sumbernya"; exit 1; }
+          echo "PKGBUILD + dlm.desktop + dlm.install + bundle AUR konsisten"
 
   version:
     name: Konsistensi versi (SemVer)

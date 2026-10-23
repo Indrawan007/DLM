@@ -1,15 +1,18 @@
 # Maintainer: <nama Anda> <email Anda>
 # Kontributor : DLM contributors — https://github.com/Indrawan007/DLM
 #
-# Paket berbasis git: sumber diambil langsung dari sebuah branch, jadi
+# Paket berbasis git: sumber diambil dari default branch repo, jadi
 # pkgver() menurunkan nomor versi dari Cargo.toml + jumlah commit
 # (format <versi>.r<commit>.g<hash>). Tidak ada nomor versi yang ditulis
 # manual di sini — tests/version_check.sh menjaga itu.
 #
 # Bangun dari branch lain (mis. untuk mencoba perubahan yang belum di-merge):
-#     DLM_BRANCH=arena/63207614-dlm makepkg -si
+#     DLM_BRANCH=<nama-branch> makepkg -si
 # Bangun dari fork sendiri:
-#     DLM_REPO=https://github.com/anda/DLM DLM_BRANCH=main makepkg -si
+#     DLM_REPO=https://github.com/anda/DLM makepkg -si
+#
+# Mengajukan/memperbarui paket ini di AUR (yay, paru)? Jangan menyalin berkas
+# ini dengan tangan — jalankan:  bash packaging/make-aur.sh
 
 pkgname=dlm-git
 pkgver=0.r0.g0
@@ -34,7 +37,11 @@ optdepends=(
     'swaync: alternatif daemon notifikasi'
 )
 install=dlm.install
-source=("${pkgname}::git+${DLM_REPO:-https://github.com/Indrawan007/DLM}.git#branch=${DLM_BRANCH:-Update-Fitur}")
+# Sengaja TANPA fragmen #branch=: paket mengikuti default branch repo.
+# Paket AUR tidak boleh bergantung pada branch tertentu yang bisa berpindah
+# atau dihapus — dulu baris ini menunjuk branch pengembangan dan akan basi
+# begitu branch itu di-merge. DLM_BRANCH tetap tersedia sebagai override.
+source=("${pkgname}::git+${DLM_REPO:-https://github.com/Indrawan007/DLM}.git${DLM_BRANCH:+#branch=${DLM_BRANCH}}")
 sha256sums=('SKIP')
 
 pkgver() {
