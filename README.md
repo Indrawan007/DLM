@@ -128,17 +128,21 @@ python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
 `--test-threads=1` dipakai karena beberapa test menyentuh proses global
 (environment `DLM_SOCKET_PATH` dan buffer log diagnostik).
 
-CI (`.github/workflows/ci.yml`) menjalankan `cargo test`, `cargo clippy
--D warnings`, build release, pemeriksaan integrasi browser (Python
-compile + E2E native host, `node --check`, validasi JSON manifest, dan
-`bash -n` untuk skrip shell), serta `tests/version_check.sh` untuk
-konsistensi versi. `cargo fmt --check` ikut dijalankan tapi **tidak
-memblokir** — hasilnya dilaporkan sebagai jumlah blok diff dan potongan
-diff-nya dilampirkan di laporan CI, jadi perapian format bisa dilakukan
-bertahap tanpa membuat build merah.
+Seluruh `src/*.rs` sudah **rustfmt-clean**, dan `cargo fmt --check` adalah
+gate yang **memblokir**: jalankan `cargo fmt --all` sebelum commit. Kalau
+lingkungan Anda tidak punya toolchain Rust, workflow CI menyediakan job
+manual `fmt-fix` (Repository → Actions → *CI* → *Run workflow*) yang
+merapikan format lalu meng-commit hasilnya balik ke branch.
+
+CI (`.github/workflows/ci.yml`) menjalankan `cargo fmt --check`,
+`cargo test`, `cargo clippy -D warnings`, build release, pemeriksaan
+integrasi browser (Python compile + E2E native host, `node --check`,
+validasi JSON manifest, dan `bash -n` untuk skrip shell), serta
+`tests/version_check.sh` untuk konsistensi versi.
 
 Laporan lengkap tiap run diposting sebagai komentar commit dan diunggah
-sebagai artifact `rust-check-report`.
+sebagai artifact `rust-check-report`; kalau fmt gagal, potongan diff-nya
+ikut dilampirkan di laporan itu.
 
 ## Versi
 

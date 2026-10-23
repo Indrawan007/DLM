@@ -68,9 +68,14 @@ TUI, keamanan, dokumentasi) diperbaiki, dan jumlah test naik dari 43 menjadi 76.
 - **Socket hanya di path milik user**: `$XDG_RUNTIME_DIR/dlm.sock`, fallback
   `~/.cache/dlm.sock` (folder 0700), override lewat `DLM_SOCKET_PATH`, dan file
   penemuan `~/.config/dlm/socket.path`.
-- **`cargo fmt --check` dilaporkan apa adanya** (non-blocking, potongan diff-nya
-  ditempel ke laporan CI) dan README kini menyebut gate CI yang sebenarnya:
-  clippy, test, build release, browser integration, dan konsistensi versi.
+- **Seluruh `src/*.rs` dirapikan dengan `cargo fmt --all`**, dan
+  `cargo fmt --check` naik status dari sekadar laporan menjadi **gate yang
+  memblokir**. Gate CI sekarang: fmt, clippy `-D warnings`, test, build release,
+  integrasi browser, dan konsistensi versi. Perapian ini murni format — trailing
+  comma, kurung kurawal berlebih di match arm, `continue` → `continue;`, dan
+  urutan `use` (default `reorder_imports`); tidak ada perubahan perilaku. Untuk
+  lingkungan tanpa toolchain Rust tersedia job manual `fmt-fix` yang merapikan
+  format lalu meng-commit hasilnya balik ke branch.
 - Semua string versi (header TUI, komentar file config, User-Agent HTTP default
   `dlm/<versi>`) diturunkan dari `crate::VERSION` (`env!("CARGO_PKG_VERSION")`),
   jadi menaikkan versi cukup mengubah satu baris di `Cargo.toml`.

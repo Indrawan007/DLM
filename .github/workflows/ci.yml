@@ -54,14 +54,18 @@ jobs:
             echo ""
             echo "| langkah | exit |"
             echo "| --- | --- |"
-            echo "| fmt (non-blocking) | $fmt_rc |"
+            echo "| fmt | $fmt_rc |"
             echo "| test | $test_rc |"
             echo "| clippy | $clippy_rc |"
             echo "| build release | $build_rc |"
             echo ""
-            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff (non-blocking)."
+            if [ "$fmt_rc" -eq 0 ]; then
+            echo "fmt bersih - seluruh src/*.rs sudah rustfmt-clean."
+          else
+            echo "fmt MENOLAK: $(grep -c '^Diff in' fmt.txt) blok diff. Jalankan cargo fmt --all lalu commit."
+          fi
             echo ""
-            echo "### cargo fmt — potongan diff"
+            echo "### cargo fmt — potongan diff (harus kosong)"
             echo '```diff'
             head -60 fmt.txt
             echo '(kosong = sudah rapi)'
@@ -92,7 +96,7 @@ jobs:
 
           cat report.md
 
-          if [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
+          if [ "$fmt_rc" -ne 0 ] || [ "$test_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$build_rc" -ne 0 ]; then
             echo "failed=1" >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -165,7 +169,8 @@ jobs:
   # punya toolchain Rust — jalankan lewat `gh workflow run CI`, unduh artifact
   # `formatted-src`, lalu timpa file lokal. Tidak jalan pada push/PR.
   fmt-fix:
-    name: Hasilkan src terformat (artifact, manual)
+    name: Rapikan format & commit balik (manual)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
