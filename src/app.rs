@@ -491,8 +491,10 @@ impl App {
         let nc = self.config.num_chunks;
         let limiter = Arc::clone(&self.limiter);
         let ua = self.config.user_agent.clone();
+        let exit_tx = tx.clone();
+        let exit_id = task_id.clone();
 
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             let dl = match Downloader::new(nc, limiter, &ua) {
                 Ok(d) => d,
                 Err(e) => {
@@ -519,6 +521,7 @@ impl App {
                 }
             }
         });
+        spawn_exit_guard(worker, exit_tx, exit_id);
     }
 
     /// Spawn probe untuk task Probing yang belum jalan, dengan batas slot max_concurrent.
@@ -625,8 +628,10 @@ impl App {
         let nc = task.num_chunks;
         let limiter = Arc::clone(&self.limiter);
         let ua = self.config.user_agent.clone();
+        let exit_tx = tx.clone();
+        let exit_id = tid.clone();
 
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             let dl = match Downloader::new(nc, limiter, &ua) {
                 Ok(d) => d,
                 Err(e) => {
@@ -686,6 +691,7 @@ impl App {
                 }
             }
         });
+        spawn_exit_guard(worker, exit_tx, exit_id);
     }
 
     fn fill_queue(&mut self) {
@@ -1324,8 +1330,66 @@ impl App {
                 }
                 self.fill_queue();
             }
+            DownloadEvent::WorkerExited { task_id } => {
+                // Worker sudah selesai. Kalau task-nya MASIH memegang slot,
+                // berarti worker berhenti tanpa mengirim hasil. `occupies_slot`
+                // sengaja dipakai sebagai syaratnya: ia mencakup Probing yang
+                // probe-nya sudah di-spawn, kasus yang membuat antrian macet
+                // permanen karena fill_probe_queue hanya memilih task dengan
+                // probing_started == false.
+                let stale = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task_id && t.occupies_slot())
+                    .map(|task| {
+                        task.status = Status::Error(WORKER_EXITED_MSG.to_string());
+                        task.speed_bps = 0.0;
+                        task.cancel_token = None;
+                        task.probing_started = false;
+                        task.filename.clone()
+                    });
+                if let Some(filename) = stale {
+                    // update_error juga menyetel status='error' di DB, sama
+                    // seperti arm ProbeFailed — jadi setelah restart penyebabnya
+                    // masih terbaca, bukan "Previous error" kosong.
+                    let _ = self.db.update_error(&task_id, WORKER_EXITED_MSG);
+                    diag::log(format!(
+                        "{}: {WORKER_EXITED_MSG}",
+                        ui::truncate(&filename, 24)
+                    ));
+                    if self.config.notifications {
+                        notify::notify_download_error(&filename, WORKER_EXITED_MSG);
+                    }
+                }
+                self.fill_queue();
+            }
         }
     }
+}
+
+/// Pesan untuk task yang worker-nya berhenti tanpa mengirim hasil apa pun.
+const WORKER_EXITED_MSG: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
+
+/// Awasi sebuah worker dan kirim `WorkerExited` begitu ia selesai — normal
+/// maupun panic.
+///
+/// `JoinHandle::await` menghasilkan `Err` kalau worker panic, dan dalam kasus
+/// itu semua `tx.send(...)` di dalam worker tidak pernah dijalankan. Tanpa
+/// supervisor ini task-nya menggantung selamanya di status aktif (0 B/s, tanpa
+/// pesan error) dan slot konkurensinya tidak pernah bebas — kelas bug "antrian
+/// macet" yang tidak terlihat dari TUI dan tidak bisa di-retry karena statusnya
+/// bukan Error.
+fn spawn_exit_guard(
+    worker: tokio::task::JoinHandle<()>,
+    tx: mpsc::Sender<DownloadEvent>,
+    task_id: String,
+) {
+    tokio::spawn(async move {
+        if let Err(join_error) = worker.await {
+            diag::log(format!("Worker berhenti tak normal: {join_error}"));
+        }
+        tx.send(DownloadEvent::WorkerExited { task_id }).await.ok();
+    });
 }
 
 /// Cari nama file yang belum dipakai, menyisipkan ` (N)` sebelum ekstensi:
@@ -1441,7 +1505,7 @@ pub fn format_speed(bps: f64) -> String {
 mod tests {
     use super::{
         cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
-        unique_filename, Status,
+        unique_filename, DownloadTask, Status,
     };
     use std::fs;
     use std::path::Path;
@@ -1587,5 +1651,49 @@ mod tests {
         assert_eq!(Status::from_db("paused", ""), Status::Paused);
         assert_eq!(Status::from_db("status-tidak-dikenal", ""), Status::Queued);
         assert_eq!(Status::from_db("completed", ""), Status::Completed);
+    }
+
+    #[test]
+    fn penjaga_worker_mati_hanya_menyentuh_task_yang_dipegang_worker() {
+        // `WorkerExited` selalu dikirim supervisor, termasuk sesudah unduhan
+        // selesai dengan normal. Jadi syaratnya harus tepat: task yang sudah
+        // punya hasil tidak boleh ditandai gagal, sementara task yang masih
+        // dipegang worker — termasuk Probing yang probe-nya sudah di-spawn —
+        // harus tertangkap, karena tanpa itu antrian macet permanen.
+        fn task(status: Status, probing_started: bool) -> DownloadTask {
+            DownloadTask {
+                id: "t".into(),
+                url: "https://cdn.test/f".into(),
+                resolved_url: None,
+                referer: None,
+                filename: "f".into(),
+                total_size: 0,
+                downloaded: 0,
+                status,
+                num_chunks: 4,
+                accept_ranges: false,
+                chunk_progress: vec![],
+                chunk_sizes: vec![],
+                speed_bps: 0.0,
+                output_dir: std::path::PathBuf::from("/tmp"),
+                cancel_token: None,
+                probing_started,
+                last_db_persist: std::time::Instant::now(),
+                last_total: 0,
+                last_time: std::time::Instant::now(),
+            }
+        }
+
+        // Harus tertangkap: ada worker yang memegang task ini.
+        assert!(task(Status::Probing, true).occupies_slot());
+        assert!(task(Status::Downloading, false).occupies_slot());
+        assert!(task(Status::Merging, false).occupies_slot());
+
+        // Tidak boleh disentuh: tidak ada worker, atau hasilnya sudah ada.
+        assert!(!task(Status::Probing, false).occupies_slot());
+        assert!(!task(Status::Queued, false).occupies_slot());
+        assert!(!task(Status::Paused, false).occupies_slot());
+        assert!(!task(Status::Completed, false).occupies_slot());
+        assert!(!task(Status::Error("sudah gagal".into())).occupies_slot());
     }
 }

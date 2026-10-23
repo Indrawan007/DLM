@@ -171,6 +171,16 @@ pub enum DownloadEvent {
         task_id: String,
         msg: String,
     },
+    /// Worker sudah selesai — normal maupun panic.
+    ///
+    /// Selalu dikirim oleh supervisor di `app.rs`, bahkan kalau worker mati
+    /// tanpa sempat mengirim hasil apa pun. App memakainya untuk mendeteksi
+    /// task yang menggantung: tanpa event ini, worker yang panic meninggalkan
+    /// task berstatus aktif selamanya (0 B/s, tanpa pesan error) dan slot
+    /// konkurensinya tidak pernah bebas.
+    WorkerExited {
+        task_id: String,
+    },
 }
 
 // ═══════════════════════════════════════════
@@ -328,6 +338,29 @@ impl Downloader {
             }
         })?;
 
+        // 416 = range `bytes=0-0` tidak bisa dipuaskan. Satu-satunya sebab yang
+        // wajar adalah berkasnya KOSONG (0 byte) — itu bukan kegagalan, dan
+        // header `Content-Range: bytes */0` memastikannya. Tanpa cabang ini
+        // unduhan berkas 0 byte mati dengan pesan "HTTP 416" yang membingungkan.
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(remote_total) = unsatisfied_content_range_total(&resp) {
+                if remote_total == 0 {
+                    let mut info = file_info_from_response(
+                        &resp,
+                        fallback_filename,
+                        fallback_from_query,
+                        referer,
+                        cookie,
+                    );
+                    info.total_size = 0;
+                    info.accept_ranges = false;
+                    drop(resp);
+                    return Ok(info);
+                }
+                anyhow::bail!("HTTP 416: server menolak range probe, ukuran {remote_total} byte");
+            }
+        }
+
         // 200 = server mengabaikan Range (body penuh, di-drop di sini),
         // 206 = server mengirim 1 byte sesuai permintaan.
         if !resp.status().is_success() {
@@ -413,20 +446,58 @@ impl Downloader {
             existing = 0;
         }
 
-        let requested_range = existing > 0 && info.accept_ranges;
-        let request = with_context_headers(
-            self.client.get(&info.url),
-            &info.url,
-            info.referer.as_deref(),
-            info.cookie.as_ref(),
-        );
-        let resp = if requested_range {
-            request
-                .header("Range", format!("bytes={}-", existing))
-                .send()
-                .await?
-        } else {
-            request.send().await?
+        let mut requested_range = existing > 0 && info.accept_ranges;
+        let resp = loop {
+            let request = with_context_headers(
+                self.client.get(&info.url),
+                &info.url,
+                info.referer.as_deref(),
+                info.cookie.as_ref(),
+            );
+            let resp = if requested_range {
+                request
+                    .header("Range", format!("bytes={}-", existing))
+                    .send()
+                    .await?
+            } else {
+                request.send().await?
+            };
+
+            // 416 Range Not Satisfiable: server menolak Range kita, dan header
+            // `Content-Range: bytes */N` memberi tahu ukuran berkas sebenarnya.
+            //   N == existing -> part file sudah LENGKAP. Tanpa penanganan ini
+            //                    unduhan gagal "HTTP 416" padahal berkasnya utuh
+            //                    (416 adalah 4xx, jadi tidak di-retry otomatis).
+            //   N != existing -> part file basi: berkas di server berubah atau
+            //                    menyusut. Buang dan ulangi tanpa Range.
+            // Maksimal dua putaran: sesudah requested_range = false, request
+            // berikutnya tidak mengirim Range jadi tidak mungkin 416 lagi.
+            if requested_range && resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                if let Some(remote_total) = unsatisfied_content_range_total(&resp) {
+                    drop(resp);
+                    if remote_total == existing {
+                        tokio::fs::rename(&part_path, output_path).await?;
+                        tx.send(DownloadEvent::Completed {
+                            task_id: task_id.to_string(),
+                        })
+                        .await
+                        .ok();
+                        return Ok(());
+                    }
+                    let detail = format!(
+                        "part file {existing} byte != ukuran server {remote_total} byte"
+                    );
+                    crate::diag::log(format!(
+                        "{}: {detail} — diulang dari awal",
+                        crate::ui::truncate(&info.filename, 24)
+                    ));
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    existing = 0;
+                    requested_range = false;
+                    continue;
+                }
+            }
+            break resp;
         };
 
         if !resp.status().is_success() {
@@ -1141,6 +1212,29 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     header.rsplit('/').next()?.trim().parse().ok()
 }
 
+/// Ukuran file dari header `Content-Range: bytes */12345` yang dikirim server
+/// bersama jawaban **416 Range Not Satisfiable**.
+///
+/// 416 bukan selalu kegagalan: server memakainya untuk bilang "range yang kamu
+/// minta tidak ada". Header-nya justru membocorkan ukuran file sebenarnya, dan
+/// dari situ bisa dibedakan dua kasus yang perlakuannya bertolak belakang —
+/// part file sudah lengkap (selesaikan unduhannya!) atau part file basi karena
+/// berkas di server berubah (buang, ulangi dari nol).
+fn unsatisfied_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let value = resp.headers().get("content-range")?.to_str().ok()?;
+    parse_unsatisfied_content_range(value)
+}
+
+fn parse_unsatisfied_content_range(header: &str) -> Option<u64> {
+    let (units, rest) = header.trim().split_once('/')?;
+    // Hanya bentuk "bytes */N". Header 206 biasa ("bytes 0-0/N") harus ditolak:
+    // kalau tidak, "ukuran total" akan dibaca dari range yang salah arti.
+    if !units.trim_end().eq_ignore_ascii_case("bytes *") {
+        return None;
+    }
+    rest.trim().parse::<u64>().ok()
+}
+
 /// Byte awal dari header `Content-Range: bytes 100-199/250`.
 fn content_range_start(resp: &reqwest::Response) -> Option<u64> {
     let value = resp.headers().get("content-range")?.to_str().ok()?;
@@ -1476,6 +1570,27 @@ mod tests {
         assert!(!cookie.applies_to("http://situs.test/f.zip"));
         assert!(!cookie.applies_to("https://situs.test:8443/f.zip"));
         assert!(!cookie.applies_to("bukan url"));
+    }
+
+    #[test]
+    fn unsatisfied_content_range_hanya_menerima_bentuk_416() {
+        // Bentuk yang sah: server melaporkan ukuran file saat menolak range.
+        assert_eq!(parse_unsatisfied_content_range("bytes */12345"), Some(12345));
+        assert_eq!(parse_unsatisfied_content_range("bytes */0"), Some(0));
+        assert_eq!(parse_unsatisfied_content_range("  bytes */77  "), Some(77));
+        assert_eq!(parse_unsatisfied_content_range("BYTES */7"), Some(7));
+
+        // Header 206 biasa BUKAN 416: harus ditolak, kalau tidak "ukuran total"
+        // dibaca dari range yang artinya berbeda.
+        assert_eq!(parse_unsatisfied_content_range("bytes 0-0/12345"), None);
+        assert_eq!(parse_unsatisfied_content_range("bytes 100-199/250"), None);
+
+        // Rusak / tidak bermakna.
+        assert_eq!(parse_unsatisfied_content_range("bytes */*"), None);
+        assert_eq!(parse_unsatisfied_content_range("bytes */"), None);
+        assert_eq!(parse_unsatisfied_content_range("bytes */-5"), None);
+        assert_eq!(parse_unsatisfied_content_range("items */3"), None);
+        assert_eq!(parse_unsatisfied_content_range(""), None);
     }
 
     #[test]

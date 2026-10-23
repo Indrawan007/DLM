@@ -9,6 +9,55 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.10.0] - 2026-10-23
+
+Dua perilaku di versi ini di-port dari branch `main`, yang berkembang paralel
+sejak v0.6 dan isinya selebihnya sudah terlampaui oleh garis 0.9.0.
+
+### Added
+
+- **Penanganan `416 Range Not Satisfiable`.** Server memakai 416 untuk bilang
+  "range yang kamu minta tidak ada", dan header `Content-Range: bytes */N` yang
+  menyertainya justru membocorkan ukuran berkas sebenarnya. Dua kasus yang
+  perlakuannya bertolak belakang kini dibedakan:
+  - **`N` sama dengan ukuran part file** → part file sudah **lengkap**: berkas
+    dipromosikan menjadi hasil akhir dan unduhan ditandai selesai. Sebelumnya
+    kasus ini gagal dengan pesan `HTTP 416`, dan karena 416 termasuk 4xx (bukan
+    kegagalan sementara) retry otomatis tidak menolong — unduhan yang
+    sebenarnya sudah utuh tampak gagal permanen dan harus di-retry manual.
+  - **`N` berbeda dari ukuran part file** → part file **basi** (berkas di
+    server berubah atau menyusut): part dibuang, sebabnya dicatat ke log `[l]`,
+    dan unduhan diulang dari nol tanpa Range. Dijamin maksimal dua putaran,
+    karena request kedua tidak mengirim Range sehingga tidak mungkin 416 lagi.
+  - Di jalur probe, `Range: bytes=0-0` yang dibalas 416 dengan `bytes */0`
+    dikenali sebagai **berkas 0 byte** — bukan kegagalan. Sebelumnya unduhan
+    berkas kosong mati dengan `HTTP 416` yang membingungkan.
+- **Watchdog untuk worker yang mati tanpa hasil.** Setiap worker (probe maupun
+  unduhan) kini diawasi supervisor yang selalu mengirim
+  `DownloadEvent::WorkerExited` begitu worker selesai, **termasuk kalau worker
+  panic** — `JoinHandle::await` menghasilkan `Err`, dan dalam kasus itu semua
+  `tx.send(...)` di dalam worker tidak pernah dijalankan. Kalau task masih
+  memegang slot saat event itu tiba, task ditandai
+  `Error("Worker berhenti tanpa hasil (kemungkinan crash internal)")`,
+  dipersisten ke DB, dinotifikasi, lalu slotnya dibebaskan supaya antrian jalan
+  lagi. Sebelumnya task semacam itu menggantung **selamanya** di status aktif
+  dengan 0 B/s: tidak ada pesan error, `[r]` tidak bisa memakainya (retry hanya
+  bekerja pada status Error), dan slot konkurensinya tidak pernah bebas.
+  Syaratnya memakai `occupies_slot()`, yang juga mencakup `Probing` dengan
+  probe yang sudah di-spawn — persis kasus yang membuat antrian macet permanen
+  karena `fill_probe_queue` hanya memilih task ber-`probing_started == false`.
+
+### Changed
+
+- Branch `main` (3 commit "Fix Bugs" sejak v0.6, +2607/−761 di 23 file)
+  di-merge sebagai parent dengan strategi `ours`: isinya dinyatakan terlampaui
+  oleh garis 0.9.0, sementara dua perilaku uniknya di-port sebagai commit
+  tersendiri di atas. Tree hasil merge **identik** dengan 0.9.0 (diverifikasi
+  lewat tree hash), jadi tidak ada kode era v0.6 yang menyelinap lewat
+  auto-merge — merge biasa menghasilkan 19 berkas konflik, termasuk add/add
+  pada `install.sh` dan `browser/dlm-host.py` yang merupakan dua implementasi
+  terpisah untuk masalah yang sama.
+
 ## [0.9.0] - 2026-10-23
 
 ### Added
