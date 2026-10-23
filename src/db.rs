@@ -13,7 +13,36 @@ pub struct DbTask {
     pub num_chunks: usize,
     pub accept_ranges: bool,
     pub created_at: String,
+    /// Alasan kegagalan, kosong kalau tidak sedang error.
+    pub error_msg: String,
+    /// Halaman asal link (dari ekstensi browser), kosong kalau bukan dari browser.
+    pub referer: String,
 }
+
+/// Skema untuk database baru.
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS downloads (
+    id TEXT PRIMARY KEY, url TEXT NOT NULL,
+    filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    num_chunks INTEGER NOT NULL DEFAULT 4,
+    accept_ranges INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    error_msg TEXT NOT NULL DEFAULT '',
+    referer TEXT NOT NULL DEFAULT ''
+);";
+
+/// Kolom yang ditambahkan setelah v0.6.0, beserta DDL-nya.
+const MIGRATIONS: [(&str, &str); 2] = [
+    (
+        "error_msg",
+        "ALTER TABLE downloads ADD COLUMN error_msg TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "referer",
+        "ALTER TABLE downloads ADD COLUMN referer TEXT NOT NULL DEFAULT ''",
+    ),
+];
 
 pub struct Database {
     /// Tidak diekspos sebagai field publik; modul lain (mis. stats.rs)
@@ -36,17 +65,7 @@ impl Database {
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Gagal buka DB: {}", db_path.display()))?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS downloads (
-                id TEXT PRIMARY KEY, url TEXT NOT NULL,
-                filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
-                downloaded INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'queued',
-                num_chunks INTEGER NOT NULL DEFAULT 4,
-                accept_ranges INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );",
-        )?;
+        init_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -60,33 +79,50 @@ impl Database {
     /// Konstruktor untuk test: pakai koneksi in-memory, bukan file DB user.
     #[cfg(test)]
     pub(crate) fn with_connection(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS downloads (
-                id TEXT PRIMARY KEY, url TEXT NOT NULL,
-                filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
-                downloaded INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'queued',
-                num_chunks INTEGER NOT NULL DEFAULT 4,
-                accept_ranges INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );",
-        )?;
+        init_schema(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn insert(&self, task: &DbTask) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![task.id, task.url, task.filename, task.total_size,
                     task.downloaded, task.status, task.num_chunks,
-                    task.accept_ranges as i32, task.created_at],
+                    task.accept_ranges as i32, task.created_at,
+                    task.error_msg, task.referer],
         )?;
         Ok(())
     }
 
     pub fn update_status(&self, id: &str, status: &str) -> Result<()> {
-        self.conn.execute("UPDATE downloads SET status=?1 WHERE id=?2", params![status, id])?;
+        // Begitu task tidak lagi berstatus error, pesan kegagalan lama
+        // dibersihkan: retry yang berhasil tidak boleh mewarisi error
+        // sebelumnya, dan error berikutnya disimpan lewat `update_error`.
+        if status == "error" {
+            self.conn.execute(
+                "UPDATE downloads SET status=?1 WHERE id=?2",
+                params![status, id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE downloads SET status=?1, error_msg='' WHERE id=?2",
+                params![status, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Tandai gagal SEKALIGUS simpan alasannya.
+    ///
+    /// Dulu hanya status 'error' yang disimpan, jadi setelah restart semua
+    /// unduhan gagal tampil sebagai "Previous error" dan user tidak bisa
+    /// membedakan 403, DNS mati, atau disk penuh.
+    pub fn update_error(&self, id: &str, message: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET status='error', error_msg=?1 WHERE id=?2",
+            params![message, id],
+        )?;
         Ok(())
     }
 
@@ -98,7 +134,13 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_info(&self, id: &str, filename: &str, total_size: u64, accept_ranges: bool) -> Result<()> {
+    pub fn update_info(
+        &self,
+        id: &str,
+        filename: &str,
+        total_size: u64,
+        accept_ranges: bool,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE downloads SET filename=?1, total_size=?2, accept_ranges=?3 WHERE id=?4",
             params![filename, total_size, accept_ranges as i32, id],
@@ -122,37 +164,94 @@ impl Database {
 
     pub fn get_all(&self) -> Result<Vec<DbTask>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at
+            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer
              FROM downloads ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(DbTask {
-                id: row.get(0)?, url: row.get(1)?, filename: row.get(2)?,
-                total_size: row.get(3)?, downloaded: row.get(4)?,
-                status: row.get(5)?, num_chunks: row.get(6)?,
-                accept_ranges: row.get::<_, i32>(7)? != 0, created_at: row.get(8)?,
+                id: row.get(0)?,
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                total_size: row.get(3)?,
+                downloaded: row.get(4)?,
+                status: row.get(5)?,
+                num_chunks: row.get(6)?,
+                accept_ranges: row.get::<_, i32>(7)? != 0,
+                created_at: row.get(8)?,
+                error_msg: row.get(9)?,
+                referer: row.get(10)?,
             })
         })?;
         let mut tasks = Vec::new();
         for r in rows {
             match r {
                 Ok(dt) => tasks.push(dt),
-                Err(e) => eprintln!("  ⚠ Row DL corrupt, skip: {}", e),
+                Err(e) => crate::diag::log(format!("Baris riwayat rusak, dilewati: {e}")),
             }
         }
         Ok(tasks)
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM downloads WHERE id=?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM downloads WHERE id=?1", params![id])?;
         Ok(())
     }
 }
 
+/// Buat tabel kalau belum ada, lalu tambahkan kolom yang belum ada.
+///
+/// `CREATE TABLE IF NOT EXISTS` TIDAK mengubah tabel yang sudah ada, jadi
+/// tanpa migrasi ini database dari versi lama akan membuat setiap query yang
+/// menyebut `error_msg`/`referer` gagal dengan "no such column" — riwayat
+/// unduhan user hilang seluruhnya setelah upgrade.
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            existing.insert(row.get::<_, String>(1)?);
+        }
+    }
+
+    for (column, ddl) in MIGRATIONS {
+        if !existing.contains(column) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Database, DbTask};
+    use super::{Database, DbTask, MIGRATIONS, SCHEMA};
     use rusqlite::Connection;
+
+    #[test]
+    fn schema_never_stores_cookies() {
+        // Jaminan "cookie hanya hidup di memori" dijaga di sini: tidak boleh
+        // ada kolom cookie di skema maupun di migrasi. Cookie sesi user yang
+        // tertulis ke downloads.db berarti plaintext di disk — persis yang
+        // sengaja dihindari. Kalau suatu hari kolom itu memang dibutuhkan,
+        // test ini akan gagal dan keputusannya harus diambil secara sadar.
+        assert!(
+            !SCHEMA.to_lowercase().contains("cookie"),
+            "skema downloads tidak boleh punya kolom cookie"
+        );
+        for (column, ddl) in MIGRATIONS {
+            assert!(
+                !column.to_lowercase().contains("cookie"),
+                "migrasi menambah kolom cookie"
+            );
+            assert!(
+                !ddl.to_lowercase().contains("cookie"),
+                "DDL migrasi menyebut cookie: {ddl}"
+            );
+        }
+    }
 
     fn db() -> Database {
         Database::with_connection(Connection::open_in_memory().unwrap()).unwrap()
@@ -169,8 +268,21 @@ mod tests {
             num_chunks: chunks,
             accept_ranges: true,
             created_at: "2026-01-01T00:00:00+08:00".into(),
+            error_msg: String::new(),
+            referer: String::new(),
         }
     }
+
+    /// Skema v0.6.0 lama, untuk menguji jalur migrasi.
+    const LEGACY_SCHEMA: &str = "CREATE TABLE downloads (
+        id TEXT PRIMARY KEY, url TEXT NOT NULL,
+        filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
+        downloaded INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'queued',
+        num_chunks INTEGER NOT NULL DEFAULT 4,
+        accept_ranges INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );";
 
     #[test]
     fn insert_then_get_all_round_trips() {
@@ -224,5 +336,81 @@ mod tests {
         let all = db.get_all().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, "b");
+    }
+
+    // ── Pesan error & referer dipersisten (temuan #5 dan #8) ──
+
+    #[test]
+    fn error_message_survives_the_round_trip() {
+        let db = db();
+        db.insert(&task("a", 4, "probing")).unwrap();
+
+        db.update_error("a", "Chunk 0 expected HTTP 206, got 403")
+            .unwrap();
+
+        let t = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(t.status, "error");
+        assert_eq!(t.error_msg, "Chunk 0 expected HTTP 206, got 403");
+    }
+
+    #[test]
+    fn leaving_error_state_clears_the_stale_message() {
+        let db = db();
+        db.insert(&task("a", 4, "probing")).unwrap();
+        db.update_error("a", "server sibuk").unwrap();
+
+        // Retry: status berubah, pesan lama tidak boleh ikut terbawa.
+        db.update_status("a", "queued").unwrap();
+        let t = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(t.status, "queued");
+        assert_eq!(t.error_msg, "");
+    }
+
+    #[test]
+    fn referer_is_stored_and_read_back() {
+        let db = db();
+        let mut t = task("a", 4, "probing");
+        t.referer = "https://situs.test/halaman".into();
+        db.insert(&t).unwrap();
+
+        let read = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(read.referer, "https://situs.test/halaman");
+    }
+
+    #[test]
+    fn legacy_database_is_migrated_instead_of_breaking() {
+        // DB dari versi lama: tabel sudah ada TANPA kolom baru.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEGACY_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at)
+             VALUES ('lama','https://example.com/lama','lama.bin',10,5,'error',4,1,'2026-01-01T00:00:00+08:00')",
+            [],
+        )
+        .unwrap();
+
+        // Tanpa migrasi, get_all() di sini gagal dengan "no such column".
+        let db = Database::with_connection(conn).unwrap();
+        let all = db.get_all().unwrap();
+        assert_eq!(all.len(), 1, "baris lama harus tetap terbaca");
+        assert_eq!(all[0].id, "lama");
+        assert_eq!(all[0].downloaded, 5);
+        assert_eq!(all[0].error_msg, "");
+        assert_eq!(all[0].referer, "");
+
+        // Kolom baru benar-benar bisa dipakai setelah migrasi.
+        db.update_error("lama", "DNS gagal").unwrap();
+        assert_eq!(db.get_all().unwrap()[0].error_msg, "DNS gagal");
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        // init_schema dijalankan setiap start; membuka DB yang sudah
+        // termigrasi tidak boleh error karena "duplicate column name".
+        let conn = Connection::open_in_memory().unwrap();
+        super::init_schema(&conn).unwrap();
+        super::init_schema(&conn).unwrap();
+        let db = Database::with_connection(conn).unwrap();
+        assert_eq!(db.get_all().unwrap().len(), 0);
     }
 }

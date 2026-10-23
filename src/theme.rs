@@ -25,16 +25,36 @@ pub struct ThemeConfig {
     pub selected_bg: String,
 }
 
-fn default_header() -> String { "Cyan".into() }
-fn default_accent() -> String { "Magenta".into() }
-fn default_progress() -> String { "Blue".into() }
-fn default_progress_bg() -> String { "DarkGray".into() }
-fn default_success() -> String { "Green".into() }
-fn default_error() -> String { "Red".into() }
-fn default_warning() -> String { "Yellow".into() }
-fn default_info() -> String { "Cyan".into() }
-fn default_muted() -> String { "DarkGray".into() }
-fn default_selected_bg() -> String { "Blue".into() }
+fn default_header() -> String {
+    "Cyan".into()
+}
+fn default_accent() -> String {
+    "Magenta".into()
+}
+fn default_progress() -> String {
+    "Blue".into()
+}
+fn default_progress_bg() -> String {
+    "DarkGray".into()
+}
+fn default_success() -> String {
+    "Green".into()
+}
+fn default_error() -> String {
+    "Red".into()
+}
+fn default_warning() -> String {
+    "Yellow".into()
+}
+fn default_info() -> String {
+    "Cyan".into()
+}
+fn default_muted() -> String {
+    "DarkGray".into()
+}
+fn default_selected_bg() -> String {
+    "Blue".into()
+}
 
 impl Default for ThemeConfig {
     fn default() -> Self {
@@ -149,7 +169,7 @@ fn parse_color(s: &str) -> Color {
         "white" => Color::White,
         "reset" => Color::Reset,
         _ => {
-            eprintln!("  ⚠ Warna tidak dikenal '{}', fallback ke White", s);
+            crate::diag::log(format!("⚠ Warna tidak dikenal '{s}', fallback ke White"));
             Color::White
         }
     }

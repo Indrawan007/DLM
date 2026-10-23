@@ -50,6 +50,46 @@ live = {"DLM_SOCKET_PATH": SOCK}
 rc, res = run(frame({"url": "https://example.com/file.iso"}), live)
 check("URL https diteruskan", (rc, res), (0, [{"status": "ok"}]))
 
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://situs.test/halaman"}), live)
+check("referer dari browser diteruskan", (rc, res),
+      (0, [{"status": "ok", "referer": "https://situs.test/halaman"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "about:blank"}), live)
+check("referer non-http dibuang, URL tetap jalan", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": 42}), live)
+check("referer bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://x.test/" + "a" * 9000}), live)
+check("referer raksasa dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+COOKIE = "sess=abc123; tema=gelap; uid=42"
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": COOKIE}), live)
+check("cookie dari browser diteruskan utuh", (rc, res),
+      (0, [{"status": "ok", "cookie_len": len(COOKIE)}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://s.test/h", "cookie": "a=1"}), live)
+check("referer + cookie diteruskan bersama", (rc, res),
+      (0, [{"status": "ok", "referer": "https://s.test/h", "cookie_len": 3}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": 42}), live)
+check("cookie bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "   "}), live)
+check("cookie kosong dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "s" * 40000}), live)
+check("cookie raksasa (>32KB) dibuang, URL tetap jalan", (rc, res), (0, [{"status": "ok"}]))
+
+# Socket DLM memakai protokol satu baris: kalau cookie berisi newline lolos,
+# satu request bisa pecah jadi dua dan URL lain ikut masuk antrian unduh.
+INJECT = 'sess=abc\n{"url":"https://evil.test/diam-diam.iso"}'
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": INJECT}), live)
+check("cookie berisi newline dibuang (anti injeksi request)", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "sess=abc\r"}), live)
+check("cookie ber-CR di ekor ditolak, bukan dirapikan", (rc, res), (0, [{"status": "ok"}]))
+
 rc, res = run(frame({"url": "ftp://example.com/a"}), live)
 check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
 
@@ -67,7 +107,6 @@ check("DLM mati -> pesan jelas", (rc, res),
 rc, res = run(b"", live)
 check("EOF browser -> exit bersih", (rc, res), (0, []))
 
-import ast
 tree = ast.parse(open(HOST).read())
 defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
 called = {n.func.id for n in ast.walk(tree)

@@ -1,7 +1,54 @@
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
-use std::path::PathBuf;
+
+use crate::diag;
+use crate::download::Cookie;
+
+/// Batas panjang satu baris request, dalam byte.
+///
+/// Ini batas ALOKASI (dipakai `BufReader::take`), bukan batas URL: satu baris
+/// sekarang bisa memuat URL + `referer` + `cookie`, dan cookie sesi bisa
+/// berukuran puluhan kilobyte. Tiap field punya batasnya sendiri di bawah.
+const MAX_LINE: usize = 65_536;
+
+/// Batas panjang URL, dalam byte. Selaras dengan `browser/dlm-host.py`.
+const MAX_URL: usize = 8_192;
+
+/// Batas panjang `Referer`, dalam byte.
+const MAX_REFERER: usize = 8_192;
+
+/// Timeout per koneksi. Klien yang connect lalu diam tidak boleh menumpuk
+/// task zombie.
+const CONNECTION_TIMEOUT_SECS: u64 = 10;
+
+/// Satu permintaan yang diterima dari native messaging host browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub url: String,
+    /// Halaman asal link (`info.pageUrl` di ekstensi). Diteruskan sebagai
+    /// header `Referer` karena banyak situs menolak request tanpa itu.
+    /// `None` kalau browser tidak mengirimnya atau isinya bukan http(s).
+    pub referer: Option<String>,
+    /// Header `Cookie` (sesi login user) untuk situs yang menolak request
+    /// tanpa autentikasi. `None` kalau browser tidak mengirimnya atau isinya
+    /// ditolak `Cookie::for_url`. Tidak pernah dipersisten ke SQLite.
+    pub cookie: Option<Cookie>,
+}
+
+/// Hasil parsing satu baris request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParsedLine {
+    /// URL valid, siap diteruskan ke antrian unduh.
+    Valid(Request),
+    /// Ada field `url` tapi skemanya bukan http/https.
+    InvalidScheme,
+    /// Tidak ada URL sama sekali (JSON rusak, key hilang, atau teks bebas).
+    NoUrl,
+    /// URL-nya ada tapi lebih panjang dari `MAX_URL`.
+    TooLarge,
+}
 
 /// Path default socket — hanya di direktori milik user (XDG_RUNTIME_DIR / XDG_CACHE_HOME).
 ///
@@ -24,62 +71,105 @@ pub fn socket_path() -> PathBuf {
     home.join(".cache").join("dlm.sock")
 }
 
-/// Spawn Unix socket server.
-/// Menerima JSON: {"url": "https://...", "filename": "optional"}
-/// Mengirim URL yang diterima ke channel.
-pub fn spawn_socket_server(tx: mpsc::Sender<String>) {
+/// Bind + jalankan server di path default.
+///
+/// Mengembalikan path HANYA kalau instance ini yang berhasil bind. `app.rs`
+/// memakainya untuk memutuskan apakah socket boleh dihapus saat keluar —
+/// tanpa itu instance kedua akan menghapus socket milik instance pertama.
+pub fn spawn_socket_server(tx: mpsc::Sender<Request>) -> Option<PathBuf> {
     let path = socket_path();
-    serve_on(path, tx);
+    match bind_socket(&path) {
+        Ok(listener) => {
+            write_discovery_file(&path);
+            diag::log(format!("🌐 Socket server: {}", path.display()));
+            serve_with(listener, tx);
+            Some(path)
+        }
+        Err(reason) => {
+            diag::log(reason);
+            None
+        }
+    }
 }
 
-/// Jalankan server di path tertentu.
+/// Bind + jalankan server di path tertentu.
 ///
 /// Path-nya dioper eksplisit (bukan dibaca dari env di dalam task) supaya
-/// perilakunya bisa diuji tanpa menyentuh environment proses.
-pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
-    tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                eprintln!("  ⚠ Gagal membuat folder socket {}: {}", parent.display(), e);
-                return;
-            }
-            // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+/// perilakunya bisa diuji tanpa menyentuh environment proses. Sengaja TIDAK
+/// menulis file discovery: test tidak boleh menimpa `socket.path` milik DLM
+/// yang sedang benar-benar dipakai user.
+#[cfg(test)]
+pub fn serve_on(path: PathBuf, tx: mpsc::Sender<Request>) {
+    match bind_socket(&path) {
+        Ok(listener) => serve_with(listener, tx),
+        Err(reason) => diag::log(reason),
+    }
+}
 
-        // Hapus socket lama jika ada — cek symlink agar tidak follow ke file victim
+fn bind_socket(path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return Err(format!(
+                "⚠ Gagal membuat folder socket {}: {}",
+                parent.display(),
+                e
+            ));
+        }
+        // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
         #[cfg(unix)]
         {
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if meta.file_type().is_symlink() {
-                    eprintln!("  ⚠ Socket path adalah symlink, hapus symlink: {}", path.display());
-                }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Socket yang masih bisa dihubungi berarti instance DLM lain sedang
+    // berjalan. Versi lama langsung menghapus file socket itu dan merebut
+    // path-nya: instance pertama tetap hidup tapi tidak lagi terjangkau
+    // browser, dan saat instance kedua keluar file discovery-nya ikut
+    // terhapus. Sekarang instance kedua mengalah.
+    if socket_is_alive(path) {
+        return Err(format!(
+            "⚠ DLM lain sudah mendengarkan di {} — socket tidak diambil alih",
+            path.display()
+        ));
+    }
+
+    // Socket mati/basi (sisa crash): aman dibersihkan. Cek symlink dulu agar
+    // tidak mengikuti tautan ke file milik proses lain.
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                diag::log(format!(
+                    "⚠ Socket path adalah symlink, dihapus: {}",
+                    path.display()
+                ));
             }
         }
-        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::remove_file(path);
 
-        let listener = match UnixListener::bind(&path) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("  ⚠ Gagal bind socket {}: {}", path.display(), e);
-                return;
-            }
-        };
+    UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))
+}
 
-        eprintln!("  🌐 Socket server: {}", path.display());
+/// Masih adakah proses yang mendengarkan di path ini?
+fn socket_is_alive(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
 
-        // Tulis path socket ke file penemuan agar native host (browser)
-        // bisa menemukan socket meskipun env XDG berbeda.
-        if let Some(cfg) = dirs::config_dir() {
-            let disc_dir = cfg.join("dlm");
-            let _ = std::fs::create_dir_all(&disc_dir);
-            let _ = std::fs::write(disc_dir.join("socket.path"), path.display().to_string());
-        }
+/// Tulis path socket ke file penemuan agar native host (browser) bisa
+/// menemukan socket meskipun env XDG di lingkungan browser berbeda.
+fn write_discovery_file(path: &Path) {
+    if let Some(cfg) = dirs::config_dir() {
+        let disc_dir = cfg.join("dlm");
+        let _ = std::fs::create_dir_all(&disc_dir);
+        let _ = std::fs::write(disc_dir.join("socket.path"), path.display().to_string());
+    }
+}
 
+fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
+    tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(s) => s,
@@ -89,33 +179,35 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
             let tx = tx.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
-                let mut buf_reader = BufReader::new(reader);
+                let buf_reader = BufReader::new(reader);
                 let mut line = String::new();
 
-                // Timeout per koneksi: versi lama menggantung selamanya
-                // pada klien yang connect tapi tidak mengirim apa-apa,
-                // menumpuk task zombie. Batas 8192 mencegah URL raksasa
-                // diteruskan ke DB/downloader (native host sendiri sudah
-                // membatasi pesan browser 1 MB).
+                // `take()` membatasi ALOKASI, bukan hanya memeriksa setelah
+                // seluruh baris terbaca: versi lama membaca baris sepanjang
+                // apa pun ke memori dulu, baru menolaknya, jadi satu klien
+                // nakal bisa memaksa alokasi tak terbatas.
                 let read_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    buf_reader.read_line(&mut line),
+                    std::time::Duration::from_secs(CONNECTION_TIMEOUT_SECS),
+                    buf_reader.take((MAX_LINE + 1) as u64).read_line(&mut line),
                 )
                 .await;
+
                 if matches!(read_result, Ok(Ok(_))) {
-                    let response: &[u8] = if line.len() > 8192 {
+                    let response: &[u8] = if line.len() > MAX_LINE {
                         b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
                     } else {
-                        match extract_url_from_json(line.trim()) {
-                            Some(url)
-                                if url.starts_with("http://")
-                                    || url.starts_with("https://") =>
-                            {
-                                let _ = tx.send(url).await;
+                        match parse_request(line.trim()) {
+                            ParsedLine::Valid(request) => {
+                                let _ = tx.send(request).await;
                                 b"{\"status\":\"ok\"}\n"
                             }
-                            Some(_) => b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n",
-                            None => b"{\"status\":\"error\",\"msg\":\"no url\"}\n",
+                            ParsedLine::InvalidScheme => {
+                                b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n"
+                            }
+                            ParsedLine::NoUrl => b"{\"status\":\"error\",\"msg\":\"no url\"}\n",
+                            ParsedLine::TooLarge => {
+                                b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
+                            }
                         }
                     };
                     let _ = writer.write_all(response).await;
@@ -126,30 +218,86 @@ pub fn serve_on(path: PathBuf, tx: mpsc::Sender<String>) {
     });
 }
 
-/// Extract URL dari JSON — pakai serde_json agar escaped quote dan duplicate key aman.
+/// Parse satu baris request: JSON `{"url":…, "referer":…, "cookie":…}` atau URL polos.
 ///
-/// Versi lama pakai `find("\"url\"")` → bisa diinjeksi lewat value yang mengandung
-/// substring `"url"` (mis. `{"foo":"\"url\":\"https://evil.com\"","url":"https://baik.com"}`).
-/// Sekarang parsing proper, dan plain URL tetap didukung (`echo https://... | socat`).
-fn extract_url_from_json(json: &str) -> Option<String> {
-    let trimmed = json.trim();
+/// Pakai serde_json, bukan mencari substring `"url"` — parser naif bisa
+/// diinjeksi lewat value yang mengandung substring itu (mis.
+/// `{"foo":"\"url\":\"https://evil.com\"","url":"https://baik.com"}`).
+/// URL polos tetap didukung supaya `echo https://... | socat ...` jalan.
+fn parse_request(line: &str) -> ParsedLine {
+    let trimmed = line.trim();
     if trimmed.is_empty() {
-        return None;
+        return ParsedLine::NoUrl;
     }
+
     if trimmed.starts_with('{') {
-        let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-        let url = v.get("url")?.as_str()?;
-        Some(url.to_string())
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
-    } else {
-        None
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return ParsedLine::NoUrl;
+        };
+        let Some(url) = value.get("url").and_then(|field| field.as_str()) else {
+            return ParsedLine::NoUrl;
+        };
+        if !is_http_url(url) {
+            return ParsedLine::InvalidScheme;
+        }
+        if url.len() > MAX_URL {
+            return ParsedLine::TooLarge;
+        }
+        // Referer yang bukan http(s) dibuang, bukan membuat seluruh request
+        // ditolak: unduhannya sendiri tetap sah.
+        let referer = value
+            .get("referer")
+            .and_then(|field| field.as_str())
+            .filter(|value| is_http_url(value))
+            .map(|value| value.trim())
+            .filter(|value| value.len() <= MAX_REFERER)
+            .map(str::to_string);
+        // Cookie diperlakukan sama: kalau cacat, dibuang — unduhannya tetap
+        // jalan, hanya saja tanpa sesi login. `Cookie::for_url` menolak
+        // karakter kontrol supaya protokol satu-baris ini tidak bisa dipecah
+        // menjadi dua request (injeksi), sekaligus mengikat cookie ke origin
+        // URL pada request ini. Pengikat itu yang membuatnya tidak ikut
+        // terkirim ke host lain setelah redirect.
+        let cookie = value
+            .get("cookie")
+            .and_then(|field| field.as_str())
+            .and_then(|raw| Cookie::for_url(raw, url));
+        return ParsedLine::Valid(Request {
+            url: url.to_string(),
+            referer,
+            cookie,
+        });
     }
+
+    if is_http_url(trimmed) {
+        if trimmed.len() > MAX_URL {
+            return ParsedLine::TooLarge;
+        }
+        return ParsedLine::Valid(Request {
+            url: trimmed.to_string(),
+            referer: None,
+            cookie: None,
+        });
+    }
+
+    ParsedLine::NoUrl
+}
+
+fn is_http_url(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with("http://") || value.starts_with("https://")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_url_from_json, serve_on, socket_path};
+    use super::{
+        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request, MAX_LINE,
+        MAX_URL,
+    };
+    // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
+    // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
+    // meneruskannya.
+    use crate::download::{Cookie, MAX_COOKIE_LEN};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -163,23 +311,32 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    fn request(url: &str) -> ParsedLine {
+        ParsedLine::Valid(Request {
+            url: url.to_string(),
+            referer: None,
+            cookie: None,
+        })
+    }
+
     #[test]
     fn parses_url_from_json_and_plain_text() {
         assert_eq!(
-            extract_url_from_json(r#"{"url":"https://example.com/a.zip"}"#).as_deref(),
-            Some("https://example.com/a.zip")
+            parse_request(r#"{"url":"https://example.com/a.zip"}"#),
+            request("https://example.com/a.zip")
         );
         assert_eq!(
-            extract_url_from_json(r#"{ "url" : "https://example.com/b" }"#).as_deref(),
-            Some("https://example.com/b")
+            parse_request(r#"{ "url" : "https://example.com/b" }"#),
+            request("https://example.com/b")
         );
         assert_eq!(
-            extract_url_from_json("https://example.com/plain").as_deref(),
-            Some("https://example.com/plain")
+            parse_request("https://example.com/plain"),
+            request("https://example.com/plain")
         );
-        assert_eq!(extract_url_from_json(r#"{"foo":"bar"}"#), None);
-        assert_eq!(extract_url_from_json("bukan url"), None);
-        assert_eq!(extract_url_from_json(""), None);
+        assert_eq!(parse_request(r#"{"foo":"bar"}"#), ParsedLine::NoUrl);
+        assert_eq!(parse_request("bukan url"), ParsedLine::NoUrl);
+        assert_eq!(parse_request(""), ParsedLine::NoUrl);
+        assert_eq!(parse_request("{json rusak"), ParsedLine::NoUrl);
     }
 
     #[test]
@@ -187,24 +344,180 @@ mod tests {
         // Value mengandung substring `"url"` — parser lama akan salah ambil evil.com
         let evil = r#"{"foo":"\"url\":\"https://evil.com\"", "url":"https://baik.com"}"#;
         assert_eq!(
-            extract_url_from_json(evil).as_deref(),
-            Some("https://baik.com"),
+            parse_request(evil),
+            request("https://baik.com"),
             "harus ambil key url yang benar, bukan substring di value"
         );
         // Escaped quote di URL harus di-unescape oleh serde_json
         let esc = r#"{"url":"https://example.com/file%20a\"b"}"#;
         assert_eq!(
-            extract_url_from_json(esc).as_deref(),
-            Some("https://example.com/file%20a\"b")
+            parse_request(esc),
+            request("https://example.com/file%20a\"b")
         );
-        // Tipe url bukan string → None
-        assert_eq!(extract_url_from_json(r#"{"url":123}"#), None);
+        // Tipe url bukan string → NoUrl
+        assert_eq!(parse_request(r#"{"url":123}"#), ParsedLine::NoUrl);
         // Plain http tanpa https juga ok, tapi selain itu tolak
         assert_eq!(
-            extract_url_from_json("http://example.com/plain").as_deref(),
-            Some("http://example.com/plain")
+            parse_request("http://example.com/plain"),
+            request("http://example.com/plain")
         );
-        assert_eq!(extract_url_from_json("ftp://example.com/file"), None);
+        assert_eq!(parse_request("ftp://example.com/file"), ParsedLine::NoUrl);
+        // Skema salah DI DALAM json dilaporkan sebagai invalid url, bukan no url
+        assert_eq!(
+            parse_request(r#"{"url":"ftp://example.com/file"}"#),
+            ParsedLine::InvalidScheme
+        );
+    }
+
+    #[test]
+    fn referer_is_forwarded_only_when_it_is_an_http_url() {
+        let parsed = parse_request(
+            r#"{"url":"https://cdn.test/f.iso","referer":"https://situs.test/halaman"}"#,
+        );
+        assert_eq!(
+            parsed,
+            ParsedLine::Valid(Request {
+                url: "https://cdn.test/f.iso".into(),
+                referer: Some("https://situs.test/halaman".into()),
+                cookie: None,
+            })
+        );
+
+        // Referer aneh dibuang, URL-nya tetap diterima.
+        for referer in [
+            "about:blank",
+            "chrome-extension://abc",
+            "file:///etc/passwd",
+            "",
+        ] {
+            let line = format!(r#"{{"url":"https://cdn.test/f","referer":"{referer}"}}"#);
+            assert_eq!(
+                parse_request(&line),
+                request("https://cdn.test/f"),
+                "referer {referer:?} harus diabaikan"
+            );
+        }
+
+        // Referer bukan string diabaikan.
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f","referer":42}"#),
+            request("https://cdn.test/f")
+        );
+    }
+
+    #[test]
+    fn cookie_is_forwarded_when_valid() {
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f.iso","cookie":"sess=abc; tema=gelap"}"#),
+            ParsedLine::Valid(Request {
+                url: "https://cdn.test/f.iso".into(),
+                referer: None,
+                cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_cookie_is_dropped_but_the_url_survives() {
+        for line in [
+            r#"{"url":"https://cdn.test/f","cookie":42}"#,
+            r#"{"url":"https://cdn.test/f","cookie":null}"#,
+            r#"{"url":"https://cdn.test/f","cookie":""}"#,
+            r#"{"url":"https://cdn.test/f","cookie":"   "}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "cookie di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_with_control_characters_is_rejected() {
+        // Socket DLM memakai protokol satu baris per request: CR/LF di dalam
+        // cookie akan memecah request menjadi dua dan membuka jalan untuk
+        // menyuntik URL lain ke antrian unduh.
+        for raw in [
+            "sess=abc\n{\"url\":\"https://evil.test/x\"}",
+            "sess=abc\r",
+            "sess=abc\u{0}",
+            "sess=abc\u{7f}",
+        ] {
+            assert_eq!(
+                Cookie::for_url(raw, "https://cdn.test/f"),
+                None,
+                "{raw:?} harus ditolak"
+            );
+        }
+        // Lewat JSON (newline ter-escape) juga tetap ditolak.
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f","cookie":"a=b\nc=d"}"#),
+            request("https://cdn.test/f")
+        );
+    }
+
+    #[test]
+    fn oversized_cookie_is_rejected_at_the_boundary() {
+        assert!(Cookie::for_url(&"s".repeat(MAX_COOKIE_LEN), "https://cdn.test/f").is_some());
+        assert_eq!(
+            Cookie::for_url(&"s".repeat(MAX_COOKIE_LEN + 1), "https://cdn.test/f"),
+            None
+        );
+        let line = format!(
+            r#"{{"url":"https://cdn.test/f","cookie":"{}"}}"#,
+            "s".repeat(MAX_COOKIE_LEN + 1)
+        );
+        assert_eq!(parse_request(&line), request("https://cdn.test/f"));
+    }
+
+    #[test]
+    fn oversized_url_is_rejected() {
+        let plain = format!("https://cdn.test/{}", "a".repeat(MAX_URL));
+        assert_eq!(parse_request(&plain), ParsedLine::TooLarge);
+        let json = format!(
+            r#"{{"url":"{}"}}"#,
+            "https://cdn.test/x?".to_string() + &"a".repeat(MAX_URL)
+        );
+        assert_eq!(parse_request(&json), ParsedLine::TooLarge);
+        // Di bawah batas masih diterima.
+        assert!(matches!(
+            parse_request(&format!("https://cdn.test/{}", "a".repeat(64))),
+            ParsedLine::Valid(_)
+        ));
+    }
+
+    #[test]
+    fn cookie_debug_never_leaks_the_value() {
+        let cookie = Cookie::for_url("sessionid=RAHASIA-USER", "https://cdn.test/f").unwrap();
+        let rendered = format!("{cookie:?}");
+        assert!(
+            !rendered.contains("RAHASIA"),
+            "bocor lewat Debug: {rendered}"
+        );
+        assert!(rendered.contains("disensor"), "Debug: {rendered}");
+
+        // Request menurunkan Debug ke Cookie, jadi ikut tersensor.
+        let request = Request {
+            url: "https://cdn.test/f".into(),
+            referer: None,
+            cookie: Some(cookie),
+        };
+        assert!(!format!("{request:?}").contains("RAHASIA"));
+    }
+
+    #[test]
+    fn request_line_may_now_carry_a_large_cookie() {
+        // Dulu satu baris dibatasi 8192 byte total, jadi URL + cookie sesi yang
+        // wajar bisa membuat seluruh request ditolak. Sekarang batas barisnya
+        // longgar dan tiap field dijaga terpisah.
+        let line = format!(
+            r#"{{"url":"https://cdn.test/f","cookie":"{}"}}"#,
+            "k=v; ".repeat(4_000)
+        );
+        assert!(line.len() > 8_192, "test-nya harus lewat dari batas lama");
+        assert!(line.len() <= MAX_LINE);
+        assert!(matches!(parse_request(&line), ParsedLine::Valid(_)));
     }
 
     #[test]
@@ -227,23 +540,45 @@ mod tests {
         line
     }
 
+    fn temp_socket(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dlm-server-{tag}-{}.sock", std::process::id()))
+    }
+
     #[tokio::test]
     async fn accepts_valid_urls_and_rejects_the_rest() {
-        let path = std::env::temp_dir().join(format!("dlm-server-test-{}.sock", std::process::id()));
-        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let path = temp_socket("main");
+        let (tx, mut rx) = mpsc::channel::<Request>(8);
         serve_on(path.clone(), tx);
 
-        // Tunggu sampai socket-nya benar-benar mendengarkan.
-        for _ in 0..150 {
-            if UnixStream::connect(&path).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Bind terjadi sinkron di serve_on, jadi socket sudah pasti siap.
+        assert!(socket_is_alive(&path));
 
         let ok = ask(&path, r#"{"url":"https://example.com/file.iso"}"#).await;
         assert!(ok.contains("\"ok\""), "respons: {ok}");
-        assert_eq!(rx.recv().await.unwrap(), "https://example.com/file.iso");
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Request {
+                url: "https://example.com/file.iso".into(),
+                referer: None,
+                cookie: None
+            }
+        );
+
+        // Referer dari browser ikut diteruskan.
+        let with_referer = ask(
+            &path,
+            r#"{"url":"https://example.com/f.zip","referer":"https://situs.test/page"}"#,
+        )
+        .await;
+        assert!(with_referer.contains("\"ok\""), "respons: {with_referer}");
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Request {
+                url: "https://example.com/f.zip".into(),
+                referer: Some("https://situs.test/page".into()),
+                cookie: None
+            }
+        );
 
         let bad_scheme = ask(&path, r#"{"url":"ftp://example.com/file"}"#).await;
         assert!(bad_scheme.contains("invalid url"), "respons: {bad_scheme}");
@@ -251,16 +586,66 @@ mod tests {
         let no_url = ask(&path, r#"{"foo":"bar"}"#).await;
         assert!(no_url.contains("no url"), "respons: {no_url}");
 
-        // Baris melebihi batas 8192 byte ditolak dan TIDAK diteruskan
-        // (kalau diteruskan, recv() untuk URL polos di bawah akan
-        // menerima URL raksasa ini duluan dan testnya gagal).
+        // URL melebihi batas MAX_URL ditolak dan TIDAK diteruskan.
         let long_url = format!("https://example.com/{}", "a".repeat(9000));
         let too_long = ask(&path, &long_url).await;
         assert!(too_long.contains("url too long"), "respons: {too_long}");
 
+        // Data raksasa TANPA newline juga harus ditolak, dan tidak boleh
+        // membuat server menggantung (batas alokasi lewat `take`). Harus lebih
+        // besar dari MAX_LINE supaya yang terpicu adalah batas barisnya.
+        let no_newline = "b".repeat(MAX_LINE + 4_096);
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        stream.write_all(no_newline.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = String::new();
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .await
+            .unwrap();
+        assert!(response.contains("url too long"), "respons: {response}");
+
         // URL polos tanpa JSON juga diterima (dipakai `echo url | socat ...`).
         let plain = ask(&path, "https://example.com/plain.bin").await;
         assert!(plain.contains("\"ok\""), "respons: {plain}");
-        assert_eq!(rx.recv().await.unwrap(), "https://example.com/plain.bin");
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Request {
+                url: "https://example.com/plain.bin".into(),
+                referer: None,
+                cookie: None
+            }
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_live_socket_is_not_stolen_by_a_second_server() {
+        let path = temp_socket("steal");
+        let (tx, mut rx) = mpsc::channel::<Request>(4);
+        serve_on(path.clone(), tx);
+        assert!(socket_is_alive(&path));
+
+        // Instance kedua harus mengalah. Keduanya akan membalas "ok" kalau
+        // ditanya, jadi pembedanya adalah channel MANA yang menerima URL-nya.
+        let (tx2, mut rx2) = mpsc::channel::<Request>(4);
+        serve_on(path.clone(), tx2);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let response = ask(&path, r#"{"url":"https://example.com/masih-hidup"}"#).await;
+        assert!(response.contains("\"ok\""), "respons: {response}");
+
+        let first = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(_))),
+            "URL harus masuk ke instance PERTAMA, bukan yang merebut socket"
+        );
+        assert!(
+            rx2.try_recv().is_err(),
+            "instance kedua tidak boleh menerima apa pun"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

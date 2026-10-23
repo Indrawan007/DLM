@@ -58,8 +58,12 @@ pub struct HyprlandConfig {
     pub window_size: String,
 }
 
-fn default_workspace() -> String { "special:dlm".into() }
-fn default_window_size() -> String { "900 550".into() }
+fn default_workspace() -> String {
+    "special:dlm".into()
+}
+fn default_window_size() -> String {
+    "900 550".into()
+}
 
 impl Default for HyprlandConfig {
     fn default() -> Self {
@@ -77,10 +81,18 @@ fn default_download_dir() -> String {
         .map(|p| p.join("dlm").to_string_lossy().to_string())
         .unwrap_or_else(|| "~/Downloads/dlm".to_string())
 }
-fn default_max_concurrent() -> usize { 2 }
-fn default_num_chunks() -> usize { 4 }
-fn default_true() -> bool { true }
-fn default_user_agent() -> String { "dlm/0.6".to_string() }
+fn default_max_concurrent() -> usize {
+    2
+}
+fn default_num_chunks() -> usize {
+    4
+}
+fn default_true() -> bool {
+    true
+}
+fn default_user_agent() -> String {
+    format!("dlm/{}", crate::VERSION)
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -144,6 +156,15 @@ impl Config {
         if self.user_agent.trim().is_empty() {
             self.user_agent = default_user_agent();
         }
+        // Rule Hyprland dengan nilai kosong menghasilkan perintah hyprctl yang
+        // cacat ("windowrulev2 size ,class:^(dlm)$") dan window-nya malah
+        // tidak pernah muncul. Kembalikan ke default.
+        if self.hyprland.workspace.trim().is_empty() {
+            self.hyprland.workspace = default_workspace();
+        }
+        if self.hyprland.window_size.trim().is_empty() {
+            self.hyprland.window_size = default_window_size();
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -152,7 +173,8 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let content = format!(
-            "# DLM v0.6 Configuration\n\n{}",
+            "# DLM v{} Configuration\n\n{}",
+            crate::VERSION,
             toml::to_string_pretty(self)?
         );
         std::fs::write(&config_path, content)?;
@@ -172,7 +194,9 @@ impl Config {
             return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         }
         match dir.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest),
+            Some(rest) => dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(rest),
             None => PathBuf::from(dir),
         }
     }
@@ -252,7 +276,9 @@ mod tests {
         c.user_agent = "".into();
         c.sanitize();
         assert!(!c.download_dir.trim().is_empty());
-        assert_eq!(c.user_agent, "dlm/0.6");
+        // Versi tidak ditulis di sini: assertion ini ikut benar sendiri
+        // setiap kali versi di Cargo.toml dinaikkan.
+        assert_eq!(c.user_agent, format!("dlm/{}", crate::VERSION));
     }
 
     #[test]
@@ -279,5 +305,47 @@ mod tests {
         assert_eq!(c.bandwidth_limit_bps(), 125_000);
         c.bandwidth_limit_mbps = 0.0;
         assert_eq!(c.bandwidth_limit_bps(), 0);
+    }
+
+    #[test]
+    fn empty_hyprland_rules_fall_back_to_defaults() {
+        // Nilai kosong membuat perintah hyprctl cacat; harus dikoreksi.
+        let mut c = cfg();
+        c.hyprland.enabled = true;
+        c.hyprland.workspace = "   ".into();
+        c.hyprland.window_size = "".into();
+        c.sanitize();
+        assert_eq!(c.hyprland.workspace, "special:dlm");
+        assert_eq!(c.hyprland.window_size, "900 550");
+    }
+
+    #[test]
+    fn hyprland_defaults_are_off_but_complete() {
+        let c = cfg();
+        // Mati secara default: DLM tidak boleh mengubah aturan window user
+        // tanpa diminta.
+        assert!(!c.hyprland.enabled);
+        assert!(c.hyprland.float_window);
+        assert!(!c.hyprland.workspace.trim().is_empty());
+        assert!(!c.hyprland.window_size.trim().is_empty());
+    }
+
+    #[test]
+    fn hyprland_settings_survive_a_config_round_trip() {
+        // `workspace` dan `float_window` dulunya tidak pernah dibaca ulang
+        // setelah di-set user; pastikan keduanya ikut tersimpan.
+        let mut c = cfg();
+        c.hyprland.enabled = true;
+        c.hyprland.workspace = "special:unduh".into();
+        c.hyprland.float_window = false;
+        c.hyprland.window_size = "1200 700".into();
+
+        let serialized = toml::to_string(&c).unwrap();
+        let parsed: Config = toml::from_str(&serialized).unwrap();
+
+        assert!(parsed.hyprland.enabled);
+        assert_eq!(parsed.hyprland.workspace, "special:unduh");
+        assert!(!parsed.hyprland.float_window);
+        assert_eq!(parsed.hyprland.window_size, "1200 700");
     }
 }

@@ -1,0 +1,94 @@
+# Maintainer: <nama Anda> <email Anda>
+# Kontributor : DLM contributors — https://github.com/Indrawan007/DLM
+#
+# Paket berbasis git: sumber diambil langsung dari sebuah branch, jadi
+# pkgver() menurunkan nomor versi dari Cargo.toml + jumlah commit
+# (format <versi>.r<commit>.g<hash>). Tidak ada nomor versi yang ditulis
+# manual di sini — tests/version_check.sh menjaga itu.
+#
+# Bangun dari branch lain (mis. untuk mencoba perubahan yang belum di-merge):
+#     DLM_BRANCH=arena/63207614-dlm makepkg -si
+# Bangun dari fork sendiri:
+#     DLM_REPO=https://github.com/anda/DLM DLM_BRANCH=main makepkg -si
+
+pkgname=dlm-git
+pkgver=0.r0.g0
+pkgrel=1
+pkgdesc="Download manager TUI berbasis Rust: antrian, multi-chunk, resume, pembatas bandwidth global, dan integrasi browser"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Indrawan007/DLM"
+license=('MIT')
+
+# Hanya pustaka C yang benar-benar dipakai binary-nya. TLS memakai rustls
+# (reqwest tanpa fitur default) dan SQLite di-compile dari sumber saat build
+# (rusqlite fitur 'bundled'), jadi TIDAK ada dependensi openssl saat runtime.
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme')
+makedepends=('git' 'rust' 'base-devel')
+optdepends=(
+    'python: native messaging host untuk integrasi browser'
+    'wl-clipboard: pantau clipboard Wayland (wl-paste --watch)'
+    'hyprland: window rule + scratchpad lewat hyprctl'
+    'kitty: terminal default dlm-launcher (ganti lewat DLM_TERMINAL)'
+    'mako: daemon notifikasi desktop — Hyprland tidak membawanya sendiri'
+    'dunst: alternatif daemon notifikasi'
+    'swaync: alternatif daemon notifikasi'
+)
+install=dlm.install
+source=("${pkgname}::git+${DLM_REPO:-https://github.com/Indrawan007/DLM}.git#branch=${DLM_BRANCH:-Update-Fitur}")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$pkgname"
+    # Cargo.toml adalah satu-satunya sumber kebenaran nomor versi.
+    printf '%s.r%s.g%s' \
+        "$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -1)" \
+        "$(git rev-list --count HEAD)" \
+        "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd "$pkgname"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's|host: ||p')"
+}
+
+build() {
+    cd "$pkgname"
+    # --locked: dependensi yang di-build persis yang diuji CI.
+    cargo build --release --locked --offline
+}
+
+check() {
+    cd "$pkgname"
+    # Beberapa test memakai socket dan env sementara, jadi wajib serial.
+    # Lewati dengan: makepkg --nocheck
+    cargo test --release --locked --offline -- --test-threads=1
+}
+
+package() {
+    cd "$pkgname"
+
+    install -Dm755 target/release/dlm "$pkgdir/usr/bin/dlm"
+
+    # Launcher yang sama dipakai oleh entri .desktop dan keybind compositor.
+    # Skrip ini tidak khusus Hyprland: kalau hyprctl tidak ada ia jatuh ke
+    # terminal biasa, jadi tetap berguna di WM/compositor lain.
+    install -Dm755 hyprland/dlm.sh "$pkgdir/usr/bin/dlm-launcher"
+
+    install -Dm644 packaging/dlm.desktop "$pkgdir/usr/share/applications/dlm.desktop"
+    install -Dm644 browser/extension/icons/icon-48.png \
+        "$pkgdir/usr/share/icons/hicolor/48x48/apps/dlm.png"
+    install -Dm644 browser/extension/icons/icon-96.png \
+        "$pkgdir/usr/share/icons/hicolor/96x96/apps/dlm.png"
+    install -Dm644 browser/extension/icons/icon-128.png \
+        "$pkgdir/usr/share/icons/hicolor/128x128/apps/dlm.png"
+
+    # Integrasi browser menulis ke $HOME user, jadi tidak bisa dilakukan
+    # pacman. Berkasnya ditaruh di /usr/share/dlm supaya install.sh-nya bisa
+    # dijalankan kapan pun (lihat pesan post_install/post_upgrade).
+    install -dm755 "$pkgdir/usr/share/dlm"
+    cp -a browser "$pkgdir/usr/share/dlm/browser"
+
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+}
