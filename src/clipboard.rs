@@ -1,97 +1,110 @@
-use std::os::unix::fs::PermissionsExt;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
-const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
-
-/// Polls the Wayland text clipboard and emits each newly copied HTTP(S) URL
-/// once. Polling avoids the line-framing and child-process lifetime issues of
-/// piping `wl-paste --watch` output into the TUI.
-pub fn spawn_clipboard_monitor(
-    tx: mpsc::Sender<String>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
+/// Spawn clipboard monitor (wl-paste --watch)
+/// Mengirim URL yang terdeteksi ke channel
+pub fn spawn_clipboard_monitor(tx: mpsc::Sender<String>) {
     tokio::spawn(async move {
-        if !wl_paste_available() {
-            eprintln!("  ⚠ wl-paste tidak ditemukan. Clipboard monitor dinonaktifkan.");
-            eprintln!("    Install: sudo pacman -S wl-clipboard");
+        // Cek ketersediaan langsung dari wl-paste-nya. Versi lama
+        // memanggil `which` yang tidak selalu terpasang sebagai binary.
+        let available = Command::new("wl-paste")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !available {
+            crate::diag::log(
+                "⚠ wl-paste tidak ditemukan, clipboard monitor nonaktif. Install: wl-clipboard",
+            );
             return;
         }
 
-        let mut last_value: Option<String> = None;
-
+        // Watcher yang mati (compositor restart, wl-paste ter-kill) dihidupkan
+        // lagi dengan backoff. Versi lama hanya mencetak "coba restart",
+        // tidur 2 detik, lalu task-nya selesai — monitor mati permanen
+        // tanpa ada yang menyadarinya.
+        let mut last_url = String::new();
+        let mut backoff_secs: u64 = 2;
         loop {
-            // Explicit annotations: rust-analyzer cannot always infer the
-            // output type of tokio::select! and reports bogus mismatches.
-            let value: Option<String> = tokio::select! {
-                _ = cancel.cancelled() => break,
-                value = read_clipboard_text() => value,
-            };
-
-            if let Some(value) = value {
-                if last_value.as_deref() != Some(value.as_str()) {
-                    let candidate: String = value.clone();
-                    last_value = Some(value);
-                    if is_http_url(&candidate) && tx.send(candidate).await.is_err() {
-                        break;
+            match run_watcher(&tx, &mut last_url).await {
+                WatcherExit::ChannelClosed => return,
+                WatcherExit::Ended(delivered) => {
+                    if delivered {
+                        backoff_secs = 2;
                     }
+                    crate::diag::log(format!(
+                        "⚠ Clipboard monitor mati, restart dalam {backoff_secs}s..."
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
                 }
             }
-
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(750)) => {}
-            }
         }
-    })
+    });
 }
 
-async fn read_clipboard_text() -> Option<String> {
-    let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+enum WatcherExit {
+    /// App sudah tutup (receiver ter-drop) — berhenti selamanya.
+    ChannelClosed,
+    /// Watcher berhenti. `true` kalau sempat mengirim minimal satu URL.
+    Ended(bool),
+}
+
+async fn run_watcher(tx: &mpsc::Sender<String>, last_url: &mut String) -> WatcherExit {
+    let mut child = match Command::new("wl-paste")
+        .arg("--watch")
+        .arg("sh")
+        .arg("-c")
+        // `; echo` wajib: tanpa newline penutup, output tiap perubahan
+        // clipboard menempel jadi satu baris raksasa ("https://ahttps://b")
+        // karena pembacaannya berbasis baris.
+        .arg("wl-paste --no-newline; echo")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut limited = stdout.take((MAX_CLIPBOARD_BYTES + 1) as u64);
-    let mut bytes = Vec::new();
-
-    let read_result = timeout(Duration::from_secs(2), limited.read_to_end(&mut bytes)).await;
-    if !matches!(read_result, Ok(Ok(_))) || bytes.len() > MAX_CLIPBOARD_BYTES {
-        let _ = child.kill().await;
-        return None;
-    }
-    if !child.wait().await.ok()?.success() {
-        return None;
-    }
-    String::from_utf8(bytes)
-        .ok()
-        .map(|value| value.trim().to_string())
-}
-
-fn wl_paste_available() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            crate::diag::log(format!("⚠ Gagal start clipboard monitor: {e}"));
+            return WatcherExit::Ended(false);
+        }
     };
-    std::env::split_paths(&path).any(|directory| {
-        std::fs::metadata(directory.join("wl-paste"))
-            .map(|metadata| {
-                metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
-            })
-            .unwrap_or(false)
-    })
-}
 
-fn is_http_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-        .unwrap_or(false)
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => return WatcherExit::Ended(false),
+    };
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut delivered = false;
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        let trimmed = line.trim().to_string();
+
+        // Filter: hanya URL http/https
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            continue;
+        }
+
+        // Filter: skip jika sama dengan URL terakhir (avoid spam).
+        // `last_url` hidup di luar watcher, jadi restart tidak
+        // menotifikasi ulang isi clipboard yang sama.
+        if trimmed == *last_url {
+            continue;
+        }
+
+        *last_url = trimmed.clone();
+        delivered = true;
+        if tx.send(trimmed).await.is_err() {
+            return WatcherExit::ChannelClosed; // App closed
+        }
+    }
+
+    let _ = child.wait().await;
+    WatcherExit::Ended(delivered)
 }

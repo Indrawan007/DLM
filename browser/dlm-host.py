@@ -1,127 +1,251 @@
 #!/usr/bin/env python3
-"""Chrome/Firefox native-messaging host for DLM."""
+"""DLM Native Messaging Host.
+
+Jembatan antara browser (Chrome/Firefox) dan aplikasi DLM:
+- Dari browser  : protokol native messaging = 4-byte length (little-endian)
+                  diikuti payload JSON, via stdin/stdout.
+- Ke aplikasi   : Unix socket DLM, protokol line-based (1 baris JSON,
+                  dibalas 1 baris JSON), sama seperti src/server.rs.
+
+Tanpa dependensi eksternal (hanya Python 3 stdlib, menggantikan socat).
+"""
 
 import json
 import os
 import socket
 import struct
 import sys
-from pathlib import Path
-from urllib.parse import urlsplit
 
-MAX_MESSAGE_BYTES = 1024 * 1024
-MAX_SOCKET_RESPONSE_BYTES = 8192
-HOST_NAME = "com.dlm.downloader"
+MAX_MESSAGE = 1024 * 1024  # 1 MB, batas keamanan ukuran pesan browser
+MAX_URL = 8192             # byte, selaras MAX_URL di src/server.rs
+MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
+TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
 
 
-def read_exact(stream, size):
-    chunks = []
-    remaining = size
-    while remaining:
-        chunk = stream.read(remaining)
-        if not chunk:
-            return None
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+def candidate_socket_paths():
+    """Daftar kandidat path socket DLM, diurutkan dari yang paling mungkin.
+
+    TUI bisa memakai XDG_RUNTIME_DIR (mis. /run/user/<uid>) atau cache dir,
+    dan lingkungan browser (tempat native host dijalankan) kadang tidak
+    mewarisi variabel XDG_*. Mencoba semua kandidat membuat koneksi jauh
+    lebih andal.
+    """
+    paths = []
+    override = os.environ.get("DLM_SOCKET_PATH")
+    if override:
+        paths.append(override)
+
+    disc = discovery_socket_path()
+    if disc:
+        paths.append(disc)
+
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        paths.append(os.path.join(runtime, "dlm.sock"))
+
+    # Fallback umum untuk session desktop (meskipun env tidak diwariskan).
+    try:
+        paths.append("/run/user/%d/dlm.sock" % os.getuid())
+    except Exception:
+        pass
+
+    cache = os.environ.get("XDG_CACHE_HOME")
+    if not cache:
+        home = os.path.expanduser("~")
+        if home and home != "/":
+            cache = os.path.join(home, ".cache")
+    if cache:
+        paths.append(os.path.join(cache, "dlm.sock"))
+
+    # Tidak lagi fallback ke /tmp/dlm.sock — world-writable rentan symlink attack.
+    # Runtime/cache di atas sudah cover semua kasus normal.
+
+    # Hilangkan duplikat sambil mempertahankan urutan.
+    seen = set()
+    result = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            result.append(p)
+    return result
+
+
+def discovery_socket_path():
+    """Baca path socket yang ditulis TUI (jika ada)."""
+    config = os.environ.get("XDG_CONFIG_HOME")
+    if not config:
+        home = os.path.expanduser("~")
+        if home and home != "/":
+            config = os.path.join(home, ".config")
+    if not config:
+        return None
+    p = os.path.join(config, "dlm", "socket.path")
+    try:
+        with open(p, "r") as f:
+            val = f.read().strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return None
 
 
 def read_message():
-    header = read_exact(sys.stdin.buffer, 4)
-    if header is None:
+    """Baca satu pesan native messaging dari browser.
+
+    Return None jika browser menutup koneksi (EOF normal).
+    """
+    header = sys.stdin.buffer.read(4)
+    if not header:
+        return None  # EOF — browser menutup port, keluar dengan bersih
+    if len(header) < 4:
         return None
-    length = int.from_bytes(header, byteorder=sys.byteorder, signed=False)
-    if length > MAX_MESSAGE_BYTES:
-        return {"_error": "native message too large"}
-    payload = read_exact(sys.stdin.buffer, length)
-    if payload is None:
-        return {"_error": "truncated native message"}
-    try:
-        value = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {"_error": "invalid JSON message"}
-    return value
+    (length,) = struct.unpack("<I", header)
+    if length > MAX_MESSAGE:
+        raise ValueError("pesan melebihi %d byte" % MAX_MESSAGE)
+    payload = sys.stdin.buffer.read(length)
+    if len(payload) < length:
+        return None
+    return json.loads(payload.decode("utf-8"))
 
 
-def write_message(value):
-    payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
-    sys.stdout.buffer.write(len(payload).to_bytes(4, byteorder=sys.byteorder, signed=False))
-    sys.stdout.buffer.write(payload)
+def send_message(obj):
+    """Kirim satu pesan native messaging ke browser."""
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack("<I", len(data)))
+    sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
 
 
-def socket_path():
-    override = os.environ.get("DLM_SOCKET")
-    if override:
-        return Path(override)
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        return Path(runtime_dir) / "dlm.sock"
-    cache_dir = os.environ.get("XDG_CACHE_HOME")
-    if cache_dir:
-        base = Path(cache_dir)
-    else:
-        base = Path.home() / ".cache"
-    return base / "dlm" / "dlm.sock"
+def clean_referer(value):
+    """Referer hanya berguna kalau berupa URL http(s).
+
+    `pageUrl` dari browser bisa berupa about:blank, chrome-extension://...,
+    atau tidak ada sama sekali. Nilai seperti itu dibuang — bukan membuat
+    seluruh request ditolak, karena unduhannya sendiri tetap sah. DLM
+    meneruskannya sebagai header Referer; banyak situs menolak request tanpa
+    header itu (hotlink protection) walau URL-nya benar.
+    """
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > MAX_URL:
+        return None
+    if not value.startswith(("http://", "https://")):
+        return None
+    return value
 
 
-def is_http_url(value):
-    if not isinstance(value, str) or len(value) > 8192:
-        return False
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+def clean_cookie(value):
+    """Header Cookie dari ekstensi, atau None kalau tidak bisa dipakai.
+
+    DLM meneruskannya apa adanya sebagai header Cookie saat probe maupun saat
+    mengunduh tiap chunk: banyak situs baru mau melayani berkasnya kalau
+    request membawa sesi login user.
+
+    Ditolak kalau bukan string, kosong, lebih dari MAX_COOKIE byte, atau
+    mengandung karakter kontrol. Yang terakhir itu penting karena socket DLM
+    memakai protokol satu baris per request — CR/LF di dalam cookie akan
+    memecah satu request menjadi dua dan membuka jalan menyuntik URL lain ke
+    antrian unduh.
+
+    Cookie TIDAK pernah ditulis ke log atau ke disk oleh DLM (hanya memori),
+    jadi di sini pun nilainya tidak boleh dicetak.
+    """
+    if not isinstance(value, str):
+        return None
+    # Karakter kontrol diperiksa SEBELUM strip, meniru Cookie::parse di
+    # src/download.rs: "sess=abc\r" harus ditolak, bukan dirapikan jadi sah.
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
+    value = value.strip()
+    if not value or len(value) > MAX_COOKIE:
+        return None
+    return value
 
 
-def send_to_dlm(url):
-    path = socket_path()
-    request = json.dumps({"url": url}, separators=(",", ":")).encode("utf-8") + b"\n"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(5)
-        connection.connect(str(path))
-        connection.sendall(request)
-        connection.shutdown(socket.SHUT_WR)
-        response = bytearray()
-        while len(response) <= MAX_SOCKET_RESPONSE_BYTES:
-            chunk = connection.recv(4096)
-            if not chunk:
-                break
-            response.extend(chunk)
-        if len(response) > MAX_SOCKET_RESPONSE_BYTES:
-            raise ValueError("socket response too large")
-    return json.loads(response.decode("utf-8"))
+def forward_to_dlm(url, referer=None, cookie=None):
+    """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
+    payload = {"url": url}
+    if referer:
+        payload["referer"] = referer
+    if cookie:
+        payload["cookie"] = cookie
+    last_error = None
+    for path in candidate_socket_paths():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(TIMEOUT)
+        try:
+            sock.connect(path)
+            request = (json.dumps(payload) + "\n").encode("utf-8")
+            sock.sendall(request)
+            reader = sock.makefile("rb")
+            line = reader.readline(64 * 1024)
+            if not line:
+                return {"status": "error", "msg": "DLM tidak mengirim respons"}
+            response = json.loads(line.decode("utf-8", "replace").strip())
+            return response if isinstance(response, dict) else {"status": "ok"}
+        except Exception as e:
+            last_error = e
+            try:
+                sock.close()
+            except Exception:
+                pass
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    # Tidak ada socket yang bisa dihubungi.
+    if isinstance(last_error, FileNotFoundError):
+        return {"status": "error", "msg": "aplikasi DLM tidak berjalan (socket tidak ditemukan)"}
+    if isinstance(last_error, ConnectionRefusedError):
+        return {"status": "error", "msg": "aplikasi DLM tidak merespons (koneksi ditolak)"}
+    if isinstance(last_error, socket.timeout):
+        return {"status": "error", "msg": "aplikasi DLM tidak merespons (timeout)"}
+    return {"status": "error", "msg": str(last_error) if last_error else "socket tidak ditemukan"}
 
 
-def handle_message(message):
-    if not isinstance(message, dict):
-        return {"status": "error", "msg": "message must be a JSON object"}
-    if "_error" in message:
-        return {"status": "error", "msg": message["_error"]}
-    url = message.get("url")
-    if not is_http_url(url):
-        return {"status": "error", "msg": "invalid HTTP(S) URL"}
-    try:
-        response = send_to_dlm(url)
-        if not isinstance(response, dict):
-            return {"status": "error", "msg": "invalid response from DLM"}
-        return response
-    except (OSError, TimeoutError, ValueError, json.JSONDecodeError) as error:
-        return {"status": "error", "msg": str(error)}
+def describe_os_error(e):
+    if isinstance(e, FileNotFoundError):
+        return "aplikasi DLM tidak berjalan (socket tidak ditemukan)"
+    if isinstance(e, ConnectionRefusedError):
+        return "aplikasi DLM tidak merespons (koneksi ditolak)"
+    if isinstance(e, socket.timeout):
+        return "aplikasi DLM tidak merespons (timeout)"
+    return str(e)
 
 
 def main():
-    message = read_message()
-    if message is None:
-        return 0
-    try:
-        write_message(handle_message(message))
-    except (BrokenPipeError, OSError) as error:
-        print(f"{HOST_NAME}: {error}", file=sys.stderr)
-        return 1
-    return 0
+    while True:
+        try:
+            message = read_message()
+        except (ValueError, json.JSONDecodeError) as e:
+            send_message({"status": "error", "msg": "pesan tidak valid: %s" % e})
+            continue
+        except Exception as e:  # jangan sampai host mati tanpa respons
+            send_message({"status": "error", "msg": str(e)})
+            continue
+
+        if message is None:
+            break  # browser menutup koneksi
+
+        url = message.get("url", "") if isinstance(message, dict) else ""
+        referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None
+        cookie = clean_cookie(message.get("cookie")) if isinstance(message, dict) else None
+        # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
+        # sini dengan pesan yang jelas.
+        if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
+            send_message({"status": "error", "msg": "url tidak valid"})
+            continue
+
+        try:
+            send_message(forward_to_dlm(url, referer, cookie))
+        except Exception as e:
+            send_message({"status": "error", "msg": describe_os_error(e)})
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

@@ -1,37 +1,51 @@
 use anyhow::Result;
 use crossterm::{
-    cursor::Show,
-    event::{self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event as CrosstermEvent, KeyCode,
+        KeyEvent, KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use futures_util::future::join_all;
 use ratatui::prelude::*;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::clipboard;
 use crate::config::Config;
 use crate::db::{Database, DbTask};
-use crate::download::{BandwidthLimiter, DownloadEvent, Downloader, FileInfo};
+use crate::diag;
+use crate::download::{
+    is_transient_error, part_file_size_sync, Cookie, DownloadEvent, Downloader, FileInfo,
+    RateLimiter,
+};
 use crate::notify;
 use crate::server;
 use crate::stats::Stats;
 use crate::theme::Theme;
 use crate::ui;
 
+/// Percobaan ulang otomatis untuk kegagalan sementara (jaringan putus, server
+/// sibuk). Backoff-nya 2, 4, 8 detik.
+const MAX_DOWNLOAD_RETRIES: u32 = 3;
+
+/// Batas panjang input URL di dialog, dalam byte.
+const MAX_URL_INPUT: usize = 2048;
+
+// ═══════════════════════════════════════════
+//  STATUS (same as v0.5)
+// ═══════════════════════════════════════════
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Probing,
     Queued,
     Downloading,
-    Pausing,
     Paused,
     Merging,
     Completed,
@@ -39,25 +53,49 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn from_db(value: &str) -> Self {
-        match value {
+    /// Mapping string DB → Status. `downloading`/`merging` crash di tengah jalan
+    /// tidak bisa lanjut sebagai Downloading (koneksi sudah mati) → jadi Queued
+    /// supaya `fill_queue` bisa resume secara teratur, bukan nyangkut Paused.
+    ///
+    /// `error_msg` adalah pesan kegagalan yang dipersisten; tanpa itu semua
+    /// unduhan gagal tampil sebagai "Previous error" setelah restart dan user
+    /// tidak tahu kenapa (403? DNS? disk penuh?).
+    pub fn from_db(s: &str, error_msg: &str) -> Self {
+        match s {
             "probing" => Status::Probing,
             "queued" => Status::Queued,
-            "downloading" | "paused" => Status::Paused,
+            // Crash saat aktif → Queued agar auto-resume lewat antrian, bukan stuck Paused
+            "downloading" => Status::Queued,
+            "merging" => Status::Queued,
+            "paused" => Status::Paused,
             "completed" => Status::Completed,
-            "error" => Status::Error("Previous error".into()),
+            "error" => Status::Error(if error_msg.trim().is_empty() {
+                "Kegagalan sebelumnya (pesan tidak tersimpan)".into()
+            } else {
+                error_msg.to_string()
+            }),
             _ => Status::Queued,
         }
     }
-
     pub fn is_active(&self) -> bool {
-        matches!(self, Status::Downloading | Status::Pausing | Status::Merging)
+        matches!(self, Status::Downloading | Status::Merging)
     }
 }
+
+// ═══════════════════════════════════════════
+//  TASK (same as v0.5)
+// ═══════════════════════════════════════════
 
 pub struct DownloadTask {
     pub id: String,
     pub url: String,
+    /// URL final hasil redirect, ditemukan saat probe. Dipakai untuk semua
+    /// request chunk supaya redirect tidak diikuti ulang sekali per chunk.
+    /// Tidak dipersisten: setelah restart lebih aman mengikuti redirect dari
+    /// URL asli (URL hasil redirect bisa bertoken dan sudah kedaluwarsa).
+    pub resolved_url: Option<String>,
+    /// Halaman asal link, kalau unduhan datang dari ekstensi browser.
+    pub referer: Option<String>,
     pub filename: String,
     pub total_size: u64,
     pub downloaded: u64,
@@ -68,21 +106,40 @@ pub struct DownloadTask {
     pub chunk_sizes: Vec<u64>,
     pub speed_bps: f64,
     pub output_dir: PathBuf,
+    /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
+    probing_started: bool,
+    /// Kapan progress terakhir ditulis ke DB (throttle penulisan disk)
+    last_db_persist: Instant,
     cancel_token: Option<CancellationToken>,
-    worker: Option<JoinHandle<()>>,
-    probe_worker: Option<JoinHandle<()>>,
     last_total: u64,
     last_time: Instant,
 }
 
 impl DownloadTask {
+    /// URL yang benar-benar dipakai untuk mengunduh.
+    pub fn request_url(&self) -> &str {
+        self.resolved_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// Apakah task ini sedang benar-benar memakai satu slot konkurensi?
+    ///
+    /// Probing hanya dihitung kalau probe-nya sudah di-spawn
+    /// (`probing_started`). Versi lama menghitung SEMUA task berstatus
+    /// Probing — termasuk yang masih mengantre probe — jadi kalau jumlah
+    /// task Probing melebihi `max_concurrent` (mis. setelah restart dengan
+    /// banyak unduhan belum ter-probe di DB), `fill_probe_queue` tidak
+    /// pernah bisa memulai probe mana pun: slot terasa penuh padahal tidak
+    /// ada probe yang jalan, dan antrian macet selamanya.
+    pub fn occupies_slot(&self) -> bool {
+        matches!(self.status, Status::Downloading | Status::Merging)
+            || (self.status == Status::Probing && self.probing_started)
+    }
     pub fn progress(&self) -> f64 {
         if self.total_size == 0 {
             return 0.0;
         }
-        (self.downloaded as f64 / self.total_size as f64).clamp(0.0, 1.0)
+        (self.downloaded as f64 / self.total_size as f64).min(1.0)
     }
-
     pub fn eta_secs(&self) -> Option<u64> {
         if self.speed_bps <= 100.0 || self.total_size == 0 {
             return None;
@@ -100,31 +157,47 @@ impl DownloadTask {
         }
     }
 }
+
+// ═══════════════════════════════════════════
+//  APP
+// ═══════════════════════════════════════════
+
 pub struct App {
     pub tasks: Vec<DownloadTask>,
     pub selected: usize,
     pub show_add_dialog: bool,
     pub url_input: String,
     pub show_delete_confirm: bool,
+    pub show_clear_completed_confirm: bool,
     pub show_config_info: bool,
-    pub show_stats: bool,
-    pub stats: Stats,
+    pub show_stats: bool, // ★ NEW
+    pub show_log: bool,   // ★ NEW: overlay diagnostik
+    pub stats: Stats,     // ★ NEW
     pub config: Config,
-    pub theme: Theme,
+    pub theme: Theme, // ★ NEW
+    /// Posisi kursor di dialog "Add URL", dalam jumlah char (bukan byte)
+    /// supaya pergerakan kursor tidak pernah memutus karakter UTF-8.
+    pub url_cursor: usize,
     pub output_dir: PathBuf,
+    /// Header `Cookie` per task id — HANYA di memori.
+    ///
+    /// Sengaja tidak dijadikan field `DownloadTask` (yang ikut dipersisten) dan
+    /// tidak punya kolom di SQLite: sesi login user tidak boleh mengendap
+    /// sebagai plaintext di `downloads.db`. Konsekuensinya, setelah restart
+    /// unduhan yang butuh login harus dikirim ulang dari browser.
+    cookies: HashMap<String, Cookie>,
+    /// Satu limiter dibagi SEMUA unduhan: `bandwidth_limit_mbps` berlaku untuk
+    /// total bandwidth aplikasi, bukan per-task.
+    limiter: Arc<RateLimiter>,
     db: Database,
-    bandwidth_limiter: Arc<BandwidthLimiter>,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
-    socket_rx: mpsc::Receiver<String>,
-    clipboard_cancel: CancellationToken,
-    clipboard_worker: Option<JoinHandle<()>>,
-    socket_cancel: CancellationToken,
-    socket_worker: Option<JoinHandle<()>>,
+    socket_rx: mpsc::Receiver<server::Request>,
+    /// `Some` hanya kalau instance INI yang berhasil bind socket-nya.
+    socket_path: Option<PathBuf>,
     should_quit: bool,
 }
-
 
 impl App {
     pub fn new() -> Result<Self> {
@@ -133,28 +206,32 @@ impl App {
         let db = Database::new()?;
         let output_dir = config.resolved_download_dir();
         std::fs::create_dir_all(&output_dir)?;
-        let bandwidth_limiter = Arc::new(BandwidthLimiter::new(config.bandwidth_limit_bps()));
 
         let (event_tx, event_rx) = mpsc::channel(512);
         let (clip_tx, clip_rx) = mpsc::channel(32);
         let (sock_tx, sock_rx) = mpsc::channel(32);
 
-        let clipboard_cancel = CancellationToken::new();
-        let clipboard_worker = if config.clipboard_monitor {
-            Some(clipboard::spawn_clipboard_monitor(
-                clip_tx,
-                clipboard_cancel.clone(),
-            ))
-        } else {
-            None
-        };
+        // Satu limiter untuk seluruh aplikasi (lihat catatan di RateLimiter).
+        let limiter = Arc::new(RateLimiter::new(config.bandwidth_limit_bps()));
+        // Catat limit yang BENAR-BENAR berlaku (hasil konversi satuan config),
+        // bukan sekadar mengulang isi config: kalau user menulis 8 di
+        // `bandwidth_limit_mbps`, di log terlihat "8.0 MB/s".
+        if !limiter.is_unlimited() {
+            diag::log(format!(
+                "🚦 Bandwidth global dibatasi {}",
+                format_speed(limiter.limit_bps() as f64)
+            ));
+        }
 
-        let socket_cancel = CancellationToken::new();
-        let socket_worker = if config.socket_server {
-            Some(server::spawn_socket_server(
-                sock_tx,
-                socket_cancel.clone(),
-            ))
+        if config.clipboard_monitor {
+            clipboard::spawn_clipboard_monitor(clip_tx);
+        }
+
+        // ★ Socket server untuk browser extension. `Some(path)` hanya kalau
+        // instance ini yang berhasil bind — dipakai untuk cleanup aman (K-05)
+        // dan supaya instance kedua tidak menghapus socket milik yang pertama.
+        let socket_path = if config.socket_server {
+            server::spawn_socket_server(sock_tx)
         } else {
             None
         };
@@ -165,295 +242,467 @@ impl App {
             show_add_dialog: false,
             url_input: String::new(),
             show_delete_confirm: false,
+            show_clear_completed_confirm: false,
             show_config_info: false,
             show_stats: false,
+            show_log: false,
             stats: Stats::default(),
+            url_cursor: 0,
+            cookies: HashMap::new(),
+            limiter,
             config,
             theme,
             output_dir,
             db,
-            bandwidth_limiter,
             event_tx,
             event_rx,
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
-            clipboard_cancel,
-            clipboard_worker,
-            socket_cancel,
-            socket_worker,
+            socket_path,
             should_quit: false,
         };
 
         app.load_from_db()?;
+
+        // ★ Hyprland integration
         app.setup_hyprland();
+
         Ok(app)
     }
 
+    // ★ Hyprland: set window rules
     fn setup_hyprland(&self) {
-        let cfg = &self.config.hyprland;
-        if !cfg.enabled {
+        if !self.config.hyprland.enabled {
             return;
         }
 
-        let mut rules = Vec::new();
+        let cfg = &self.config.hyprland;
+        let class = "class:^(dlm)$";
+
+        // `workspace` dan `float_window` dulunya hanya hiasan config: aturan
+        // yang dikirim selalu float + size + center, dan workspace tidak
+        // pernah di-set sama sekali. Sekarang keduanya benar-benar diterapkan.
+        let mut commands: Vec<String> = Vec::new();
         if cfg.float_window {
-            rules.push("float,class:^(dlm)$".to_string());
+            commands.push(format!("hyprctl keyword windowrulev2 float,{class}"));
+        }
+        if !cfg.workspace.trim().is_empty() {
+            commands.push(format!(
+                "hyprctl keyword windowrulev2 workspace {},{class}",
+                cfg.workspace.trim()
+            ));
         }
         if !cfg.window_size.trim().is_empty() {
-            rules.push(format!("size {},class:^(dlm)$", cfg.window_size.trim()));
+            commands.push(format!(
+                "hyprctl keyword windowrulev2 size {},{class}",
+                cfg.window_size.trim()
+            ));
         }
-        rules.push("center,class:^(dlm)$".to_string());
-        if !cfg.workspace.trim().is_empty() {
-            rules.push(format!("workspace {},class:^(dlm)$", cfg.workspace.trim()));
-        }
-
-        for rule in rules {
-            // Pass the rule as one argument; never interpolate configuration
-            // values through a shell.
-            let _ = std::process::Command::new("hyprctl")
-                .args(["keyword", "windowrulev2"])
-                .arg(rule)
-                .output();
-        }
-
-        // Window rules affect newly created windows. Also apply the configured
-        // layout to the already-open terminal window running DLM.
         if cfg.float_window {
-            let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "setfloating", "active"])
-                .output();
+            commands.push(format!("hyprctl keyword windowrulev2 center,{class}"));
         }
-        let size: Vec<&str> = cfg.window_size.split_whitespace().collect();
-        if let [width, height] = size.as_slice() {
-            let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "resizeactive", "exact", *width, *height])
-                .output();
+
+        for cmd in commands {
+            match std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+            {
+                Ok(output) => {
+                    // hyprctl menulis pesan error ke STDOUT dan tetap exit 0,
+                    // jadi kegagalannya dikenali dari isi output (heuristik yang
+                    // sama dengan hyprland/dlm.sh).
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .to_lowercase();
+                    let failed = !output.status.success()
+                        || ["unknown", "invalid", "error"]
+                            .iter()
+                            .any(|word| combined.contains(word));
+                    if failed {
+                        diag::log(format!("Hyprland menolak aturan: {cmd}"));
+                    }
+                }
+                // hyprctl tidak ada (bukan sesi Hyprland) — bukan kesalahan,
+                // cukup dicatat sekali agar user tahu kenapa window-nya biasa saja.
+                Err(_) => {
+                    diag::log("Hyprland: hyprctl tidak ditemukan, aturan window dilewati");
+                    return;
+                }
+            }
         }
-        let _ = std::process::Command::new("hyprctl")
-            .args(["dispatch", "centerwindow", "active"])
-            .output();
-        if !cfg.workspace.trim().is_empty() {
-            let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "movetoworkspace", cfg.workspace.trim(), "active"])
-                .output();
-        }
-        eprintln!("  🖥️  Hyprland rules applied");
+
+        diag::log("🖥️  Hyprland window rules diterapkan");
     }
 
     fn load_from_db(&mut self) -> Result<()> {
-        for db_task in self.db.get_all()? {
+        for dt in self.db.get_all()? {
             self.tasks.push(DownloadTask {
-                id: db_task.id,
-                url: db_task.url,
-                filename: db_task.filename,
-                total_size: db_task.total_size,
-                downloaded: db_task.downloaded,
-                status: Status::from_db(&db_task.status),
-                num_chunks: db_task.num_chunks.clamp(1, 64),
-                accept_ranges: db_task.accept_ranges,
-                chunk_progress: Vec::new(),
-                chunk_sizes: Vec::new(),
+                id: dt.id,
+                url: dt.url,
+                // URL final hasil redirect tidak dipersisten (bisa bertoken dan
+                // kedaluwarsa); setelah restart redirect diikuti ulang dari
+                // URL asli.
+                resolved_url: None,
+                referer: non_empty(dt.referer),
+                filename: dt.filename,
+                total_size: dt.total_size,
+                downloaded: dt.downloaded,
+                status: Status::from_db(&dt.status, &dt.error_msg),
+                num_chunks: dt.num_chunks,
+                accept_ranges: dt.accept_ranges,
+                chunk_progress: vec![],
+                chunk_sizes: vec![],
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
-                worker: None,
-                probe_worker: None,
-                last_total: db_task.downloaded,
+                probing_started: false,
+                last_db_persist: Instant::now(),
+                last_total: dt.downloaded,
                 last_time: Instant::now(),
             });
         }
         Ok(())
     }
-
-    fn active_count(&self) -> usize {
-        self.tasks.iter().filter(|task| task.status.is_active()).count()
+    fn slot_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.occupies_slot()).count()
     }
 
-    pub fn add_url(&mut self, url: String) {
+    /// Jumlah slot terpakai oleh task LAIN. Dipakai `try_start_download`:
+    /// task yang baru selesai probe masih tercatat memakai slot probe-nya,
+    /// jadi menghitung dirinya sendiri akan memblokir transisinya sendiri
+    /// ke Downloading setiap kali slot sedang penuh.
+    fn slot_count_excluding(&self, task_id: &str) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| t.id != task_id && t.occupies_slot())
+            .count()
+    }
+
+    fn add_url(&mut self, url: String) {
+        self.add_url_with_context(url, None, None);
+    }
+
+    /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
+    ///
+    /// `referer` = halaman asal link, `cookie` = sesi login user; keduanya
+    /// hanya dikirim oleh browser. Cookie dipetakan ke task id di
+    /// `self.cookies` dan tidak pernah menyentuh SQLite.
+    fn add_url_with_context(
+        &mut self,
+        url: String,
+        referer: Option<String>,
+        cookie: Option<Cookie>,
+    ) {
+        // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
+        // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
+        // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
+        // cek skema di titik ini.
         let url = url.trim().to_string();
-        if !is_http_url(&url) {
-            eprintln!("URL tidak valid (gunakan HTTP atau HTTPS).");
+        if url.len() > 8192 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            // Jangan ditelan diam-diam: user menekan Enter / browser mengirim
+            // link, dan kalau tidak ada yang muncul di daftar dia perlu tahu
+            // alasannya.
+            diag::log(format!(
+                "URL ditolak (skema bukan http/https atau lebih dari 8192 byte): {}",
+                ui::truncate(&url, 60)
+            ));
             return;
         }
-
+        let referer = referer
+            .map(|value| value.trim().to_string())
+            .filter(|value| value.starts_with("http://") || value.starts_with("https://"));
+        // Isi cookie TIDAK pernah dicatat — hanya panjangnya, supaya log
+        // diagnostik tidak jadi tempat bocornya sesi login user.
+        if let Some(value) = &cookie {
+            diag::log(format!(
+                "🔑 Cookie {} byte diterima untuk {} (hanya di memori)",
+                value.header_value().len(),
+                ui::truncate(&url, 40)
+            ));
+        }
         let id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
             id: id.clone(),
-            url,
+            url: url.clone(),
             filename: "probing...".to_string(),
             total_size: 0,
             downloaded: 0,
             status: "probing".to_string(),
             num_chunks: self.config.num_chunks,
             accept_ranges: false,
-            created_at: chrono::Local::now().to_rfc3339(),
+            created_at: now,
+            error_msg: String::new(),
+            referer: referer.clone().unwrap_or_default(),
         };
-        if let Err(error) = self.db.insert(&db_task) {
-            eprintln!("Gagal menyimpan tugas ke database: {error:#}");
-        }
+        let _ = self.db.insert(&db_task);
         self.tasks.insert(
             0,
             DownloadTask {
                 id: id.clone(),
-                url: db_task.url,
+                url: url.clone(),
+                resolved_url: None,
+                referer,
                 filename: "probing...".to_string(),
                 total_size: 0,
                 downloaded: 0,
                 status: Status::Probing,
                 num_chunks: self.config.num_chunks,
                 accept_ranges: false,
-                chunk_progress: Vec::new(),
-                chunk_sizes: Vec::new(),
+                chunk_progress: vec![],
+                chunk_sizes: vec![],
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
                 cancel_token: None,
-                worker: None,
-                probe_worker: None,
+                probing_started: false,
+                last_db_persist: Instant::now(),
                 last_total: 0,
                 last_time: Instant::now(),
             },
         );
+        // Cookie dipetakan ke task id di memori saja — tidak ada kolom cookie
+        // di SQLite, jadi tidak ada sesi user yang tertulis ke disk.
+        if let Some(cookie) = cookie {
+            // Yang dicatat hanya panjang dan origin; nilainya tidak pernah.
+            diag::log(format!(
+                "🔑 Cookie {} byte untuk origin {} diterima (hanya di memori)",
+                cookie.header_value().len(),
+                cookie.origin()
+            ));
+            self.cookies.insert(id.clone(), cookie);
+        }
         self.selected = 0;
-        self.start_probe(&id);
+
+        self.fill_probe_queue();
     }
 
-    fn start_probe(&mut self, task_id: &str) {
-        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
-            return;
-        };
-        if !matches!(&task.status, Status::Probing | Status::Error(_)) || task.probe_worker.is_some() {
-            return;
-        }
-
-        let url = task.url.clone();
-        let task_id = task.id.clone();
-        let num_chunks = task.num_chunks;
-        let user_agent = self.config.user_agent.clone();
-        let limiter = Arc::clone(&self.bandwidth_limiter);
-        task.status = Status::Probing;
-        report_db_error("menyimpan status probing", self.db.update_status(&task_id, "probing"));
-
+    fn spawn_probe(
+        &self,
+        task_id: String,
+        url: String,
+        referer: Option<String>,
+        cookie: Option<Cookie>,
+    ) {
         let tx = self.event_tx.clone();
-        let event_id = task_id.clone();
+        let nc = self.config.num_chunks;
+        let limiter = Arc::clone(&self.limiter);
+        let ua = self.config.user_agent.clone();
+        let exit_tx = tx.clone();
+        let exit_id = task_id.clone();
+
         let worker = tokio::spawn(async move {
-            let downloader = match Downloader::new(num_chunks, limiter, &user_agent) {
-                Ok(downloader) => downloader,
-                Err(error) => {
+            let dl = match Downloader::new(nc, limiter, &ua) {
+                Ok(d) => d,
+                Err(e) => {
                     tx.send(DownloadEvent::ProbeFailed {
-                        task_id: event_id,
-                        error: format!("{error:#}"),
+                        task_id,
+                        error: format!("{:#}", e),
                     })
                     .await
                     .ok();
                     return;
                 }
             };
-            match downloader.probe(&url).await {
+            match dl.probe(&url, referer.as_deref(), cookie.as_ref()).await {
                 Ok(info) => {
-                    tx.send(DownloadEvent::Probed {
-                        task_id: event_id,
-                        info,
-                    })
-                    .await
-                    .ok();
+                    tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }
-                Err(error) => {
+                Err(e) => {
                     tx.send(DownloadEvent::ProbeFailed {
-                        task_id: event_id,
-                        error: format!("{error:#}"),
+                        task_id,
+                        error: format!("{:#}", e),
                     })
                     .await
                     .ok();
                 }
             }
         });
-        task.probe_worker = Some(worker);
+        spawn_exit_guard(worker, exit_tx, exit_id);
+    }
+
+    /// Spawn probe untuk task Probing yang belum jalan, dengan batas slot max_concurrent.
+    /// Mencegah 100 HEAD paralel tanpa batas (K-02).
+    fn fill_probe_queue(&mut self) {
+        while self.slot_count() < self.config.max_concurrent {
+            let next = {
+                let task = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.status == Status::Probing && !t.probing_started);
+                task.map(|t| {
+                    t.probing_started = true;
+                    (t.id.clone(), t.url.clone(), t.referer.clone())
+                })
+            };
+            match next {
+                Some((id, url, referer)) => {
+                    let cookie = self.cookies.get(&id).cloned();
+                    self.spawn_probe(id, url, referer, cookie)
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn retry_selected(&mut self) {
+        let Some(task) = self.tasks.get_mut(self.selected) else {
+            return;
+        };
+        if !matches!(task.status, Status::Error(_)) {
+            return;
+        }
+
+        let task_id = task.id.clone();
+        task.status = Status::Probing;
+        task.speed_bps = 0.0;
+        task.downloaded = 0;
+        task.last_time = Instant::now();
+        task.last_total = 0;
+        task.chunk_progress.clear();
+        task.chunk_sizes.clear();
+        task.probing_started = false;
+        // Buang URL hasil redirect lama: probe ulang akan menemukan redirect
+        // baru (URL lama bisa bertoken dan sudah kedaluwarsa).
+        task.resolved_url = None;
+        let _ = self.db.update_status(&task_id, "probing");
+
+        // Re-probe in case the URL metadata changed or the previous failure
+        // happened before a usable filename/size was discovered. Existing part
+        // files are retained so the downloader can resume a compatible partial.
+        self.fill_probe_queue();
     }
 
     fn try_start_download(&mut self, task_id: &str) {
-        if self.active_count() >= self.config.max_concurrent {
-            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                if matches!(&task.status, Status::Probing | Status::Paused | Status::Queued) {
+        // Jangan hitung task ini sendiri: task yang baru selesai probe
+        // masih memegang slot probe-nya, dan slot itulah yang akan berubah
+        // jadi slot download.
+        if self.slot_count_excluding(task_id) >= self.config.max_concurrent {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
-                    report_db_error("menyimpan status antrean", self.db.update_status(task_id, "queued"));
+                    task.probing_started = false;
+                    let _ = self.db.update_status(task_id, "queued");
                 }
             }
             return;
         }
-
-        let (info, output_dir, num_chunks, task_id, cancel, user_agent, limiter) = {
-            let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
-                return;
-            };
-            if !matches!(&task.status, Status::Probing | Status::Queued | Status::Paused) {
-                return;
-            }
-
-            let info = FileInfo {
-                url: task.url.clone(),
-                filename: task.filename.clone(),
-                total_size: task.total_size,
-                accept_ranges: task.accept_ranges,
-            };
-            let cancel = CancellationToken::new();
-            task.cancel_token = Some(cancel.clone());
-            task.status = Status::Downloading;
-            task.last_time = Instant::now();
-            task.last_total = task.downloaded;
-
-            (
-                info,
-                task.output_dir.clone(),
-                task.num_chunks.max(1),
-                task.id.clone(),
-                cancel,
-                self.config.user_agent.clone(),
-                Arc::clone(&self.bandwidth_limiter),
-            )
+        let task = match self.tasks.iter_mut().find(|t| t.id == task_id) {
+            Some(t) => t,
+            None => return,
         };
-        report_db_error("menyimpan status unduhan", self.db.update_status(&task_id, "downloading"));
+        if !matches!(
+            task.status,
+            Status::Probing | Status::Queued | Status::Paused
+        ) {
+            return;
+        }
+
+        let info = FileInfo {
+            // Pakai URL final hasil redirect kalau sudah diketahui: semua
+            // chunk meminta URL yang sama tanpa mengikuti redirect ulang.
+            url: task.request_url().to_string(),
+            filename: task.filename.clone(),
+            total_size: task.total_size,
+            accept_ranges: task.accept_ranges,
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            referer: task.referer.clone(),
+            cookie: self.cookies.get(task_id).cloned(),
+        };
+        let cancel = CancellationToken::new();
+        task.cancel_token = Some(cancel.clone());
+        task.status = Status::Downloading;
+        task.probing_started = false;
+        task.last_time = Instant::now();
+        task.last_total = task.downloaded;
+        task.last_db_persist = Instant::now();
+        let _ = self.db.update_status(task_id, "downloading");
 
         let tx = self.event_tx.clone();
-        let worker_tx = tx.clone();
-        let worker_id = task_id.clone();
+        let output_dir = task.output_dir.clone();
+        let tid = task_id.to_string();
+        let nc = task.num_chunks;
+        let limiter = Arc::clone(&self.limiter);
+        let ua = self.config.user_agent.clone();
+        let exit_tx = tx.clone();
+        let exit_id = tid.clone();
+
         let worker = tokio::spawn(async move {
-            let downloader = match Downloader::new(num_chunks, limiter, &user_agent) {
-                Ok(downloader) => downloader,
-                Err(error) => {
-                    worker_tx
-                        .send(DownloadEvent::Error {
-                            task_id: worker_id,
-                            msg: format!("{error:#}"),
-                        })
-                        .await
-                        .ok();
+            let dl = match Downloader::new(nc, limiter, &ua) {
+                Ok(d) => d,
+                Err(e) => {
+                    tx.send(DownloadEvent::Error {
+                        task_id: tid,
+                        msg: format!("{:#}", e),
+                    })
+                    .await
+                    .ok();
                     return;
                 }
             };
-            if let Err(error) = downloader
-                .download(&info, &output_dir, &worker_id, tx.clone(), cancel)
-                .await
-            {
-                tx.send(DownloadEvent::Error {
-                    task_id: worker_id,
-                    msg: format!("{error:#}"),
-                })
-                .await
-                .ok();
+
+            // ★ Retry otomatis untuk kegagalan sementara (jaringan putus di
+            // tengah stream, server 429/5xx). Sebelumnya satu blip jaringan
+            // langsung menggagalkan seluruh unduhan dan user harus menekan [r]
+            // manual. Downloader selalu melanjutkan dari part file di disk,
+            // jadi byte yang sudah diterima tidak diunduh ulang.
+            let mut attempt = 0u32;
+            loop {
+                match dl
+                    .download(&info, &output_dir, &tid, tx.clone(), cancel.clone())
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        // Pause/hapus dari user: worker sudah mengirim Paused,
+                        // jangan dianggap kegagalan.
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        attempt += 1;
+                        if attempt >= MAX_DOWNLOAD_RETRIES || !is_transient_error(&e) {
+                            tx.send(DownloadEvent::Error {
+                                task_id: tid,
+                                msg: format!("{:#}", e),
+                            })
+                            .await
+                            .ok();
+                            break;
+                        }
+                        let backoff = 2u64.pow(attempt);
+                        let detail = format!("{:#}", e);
+                        diag::log(format!(
+                            "{}: {detail} — retry {}/{} dalam {backoff}s",
+                            ui::truncate(&info.filename, 24),
+                            attempt,
+                            MAX_DOWNLOAD_RETRIES - 1
+                        ));
+                        // Tidur yang bisa dibatalkan: user tetap bisa pause
+                        // saat sedang menunggu backoff.
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                            _ = cancel.cancelled() => break,
+                        }
+                    }
+                }
             }
         });
-        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-            task.worker = Some(worker);
-        }
+        spawn_exit_guard(worker, exit_tx, exit_id);
     }
 
     fn fill_queue(&mut self) {
-        while self.active_count() < self.config.max_concurrent {
+        // Coba mulai probe dulu (probe juga pakai slot), baru download antrian
+        self.fill_probe_queue();
+        while self.slot_count() < self.config.max_concurrent {
             let next = self
                 .tasks
                 .iter()
-                .find(|task| task.status == Status::Queued)
-                .map(|task| task.id.clone());
+                .find(|t| t.status == Status::Queued)
+                .map(|t| t.id.clone());
             match next {
                 Some(id) => self.try_start_download(&id),
                 None => break,
@@ -461,86 +710,85 @@ impl App {
         }
     }
 
+    // ── Main Loop ──
+
     pub async fn run(&mut self) -> Result<()> {
         enable_raw_mode()?;
-        let cleanup = TerminalCleanup;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        // Bracketed paste membuat terminal mengirim seluruh isi clipboard
+        // sebagai SATU event `Paste`. Tanpa ini paste URL panjang datang
+        // sebagai rentetan key event (lambat, dan bisa terpotong), sementara
+        // newline yang ikut ter-copy langsung men-submit dialog.
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        let probing: Vec<String> = self
-            .tasks
-            .iter()
-            .filter(|task| task.status == Status::Probing)
-            .map(|task| task.id.clone())
-            .collect();
-        for id in probing {
-            self.start_probe(&id);
+        // Recover probes interrupted by restart — pakai fill_probe_queue agar tidak burst 100 HEAD
+        for task in &mut self.tasks {
+            if task.status == Status::Probing {
+                task.probing_started = false;
+            }
         }
+        self.fill_probe_queue();
 
-        let resumable: Vec<String> = self
+        // Hanya Queued yang otomatis dilanjutkan saat startup (ini termasuk
+        // unduhan yang crash di tengah jalan — `from_db` memetakannya ke
+        // Queued). Task Paused TIDAK ikut dimulai: user mem-pause secara
+        // sengaja, dan restart aplikasi tidak boleh diam-diam
+        // melanjutkannya (versi lama memulai Paused juga, bahkan
+        // mengubahnya jadi Queued kalau slot penuh).
+        let ids: Vec<String> = self
             .tasks
             .iter()
-            .filter(|task| matches!(&task.status, Status::Paused | Status::Queued))
-            .map(|task| task.id.clone())
+            .filter(|t| t.status == Status::Queued)
+            .map(|t| t.id.clone())
             .collect();
-        for id in resumable {
+        for id in ids {
             self.try_start_download(&id);
         }
 
         loop {
-            terminal.draw(|frame| ui::draw(frame, self))?;
+            terminal.draw(|f| ui::draw(f, self))?;
 
             if event::poll(Duration::from_millis(30))? {
-                if let CrosstermEvent::Key(key) = event::read()? {
-                    self.handle_key(key);
+                match event::read()? {
+                    CrosstermEvent::Key(key) => self.handle_key(key),
+                    CrosstermEvent::Paste(text) => self.handle_paste(text),
+                    _ => {}
                 }
             }
 
+            // Clipboard
             while let Ok(url) = self.clipboard_rx.try_recv() {
-                if self.config.notifications {
+                if self.config.clipboard_monitor {
                     notify::notify_clipboard_url(&url);
-                }
-                self.add_url(url);
-            }
-
-            while let Ok(url) = self.socket_rx.try_recv() {
-                if self.config.notifications {
-                    notify::notify_clipboard_url(&format!("🌐 {url}"));
-                }
-                self.add_url(url);
-            }
-
-            // Snapshot finished workers BEFORE draining events. A worker always
-            // sends its final event before it finishes, so anything it sent is
-            // already in the channel by the time the drain below runs.
-            let finished_workers: Vec<String> = self
-                .tasks
-                .iter()
-                .filter(|task| {
-                    (task.status.is_active()
-                        && task.worker.as_ref().is_some_and(|worker| worker.is_finished()))
-                        || (task.status == Status::Probing
-                            && task
-                                .probe_worker
-                                .as_ref()
-                                .is_some_and(|worker| worker.is_finished()))
-                })
-                .map(|task| task.id.clone())
-                .collect();
-
-            let mut received_event = false;
-            while let Ok(event) = self.event_rx.try_recv() {
-                self.handle_event(event);
-                received_event = true;
-            }
-            if received_event {
-                for task in &mut self.tasks {
-                    if task.status.is_active() {
-                        task.recalculate_speed();
+                    // Auto-add itu opt-in: menyalin link tidak boleh diam-diam
+                    // memicu download. Tanpa flag ini, user cukup tekan [a]
+                    // lalu paste.
+                    if self.config.clipboard_auto_add {
+                        self.add_url(url);
                     }
+                }
+            }
+
+            // ★ Socket (browser extension)
+            while let Ok(request) = self.socket_rx.try_recv() {
+                notify::notify_browser_url(&request.url);
+                self.add_url_with_context(request.url, request.referer, request.cookie);
+            }
+
+            // Download events
+            while let Ok(ev) = self.event_rx.try_recv() {
+                self.handle_event(ev);
+            }
+            // Hitung ulang speed SETIAP putaran, bukan hanya saat ada event:
+            // kalau koneksi macet total (tidak ada ChunkProgress masuk),
+            // speed versi lama membeku di nilai terakhir selamanya dan ETA
+            // terlihat sehat padahal unduhan sudah mati.
+            for task in &mut self.tasks {
+                if task.status.is_active() {
+                    task.recalculate_speed();
                 }
             }
 
@@ -549,36 +797,51 @@ impl App {
             }
         }
 
-        self.clipboard_cancel.cancel();
-        self.socket_cancel.cancel();
-        let mut workers = Vec::new();
-        for task in &mut self.tasks {
+        for task in &self.tasks {
+            // Simpan progress terakhir sebelum keluar, supaya angka
+            // `downloaded` di DB tidak tertinggal dari yang sebenarnya
+            // sudah tertulis di part file.
+            let _ = self
+                .db
+                .update_progress(&task.id, task.downloaded, task.total_size);
             if let Some(token) = &task.cancel_token {
                 token.cancel();
             }
-            if let Some(probe_worker) = task.probe_worker.take() {
-                probe_worker.abort();
-            }
-            if let Some(worker) = task.worker.take() {
-                workers.push(worker);
+        }
+
+        disable_raw_mode()?;
+        execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        )?;
+        terminal.show_cursor()?;
+
+        // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
+        if let Some(our_path) = &self.socket_path {
+            let disc_path = dirs::config_dir().map(|c| c.join("dlm").join("socket.path"));
+            let should_remove = disc_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim() == our_path.to_string_lossy().as_ref())
+                .unwrap_or(false);
+            // Jika tidak ada discovery file (mis. bind gagal), tetap coba hapus socket kita
+            let no_disc = disc_path.as_ref().map(|p| !p.exists()).unwrap_or(true);
+            if should_remove || no_disc {
+                let _ = std::fs::remove_file(our_path);
+                if let Some(dp) = disc_path {
+                    let _ = std::fs::remove_file(dp);
+                }
+            } else {
+                eprintln!("  ℹ Socket discovery milik instance lain, tidak dihapus");
             }
         }
 
-        if !workers.is_empty() {
-            let _ = timeout(Duration::from_secs(3), join_all(workers)).await;
-        }
-        if let Some(worker) = self.clipboard_worker.take() {
-            let _ = timeout(Duration::from_secs(1), worker).await;
-        }
-        if let Some(worker) = self.socket_worker.take() {
-            let _ = timeout(Duration::from_secs(1), worker).await;
-        }
-
-        drop(terminal);
-        drop(cleanup);
         println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
         Ok(())
     }
+
+    // ── Keys ──
 
     fn handle_key(&mut self, key: KeyEvent) {
         if self.show_add_dialog {
@@ -589,6 +852,10 @@ impl App {
             self.handle_delete_confirm_key(key);
             return;
         }
+        if self.show_clear_completed_confirm {
+            self.handle_clear_completed_confirm_key(key);
+            return;
+        }
         if self.show_config_info {
             self.show_config_info = false;
             return;
@@ -596,7 +863,11 @@ impl App {
         if self.show_stats {
             self.show_stats = false;
             return;
-        }
+        } // ★ any key closes
+        if self.show_log {
+            self.show_log = false;
+            return;
+        } // ★ any key closes
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
@@ -609,96 +880,161 @@ impl App {
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !self.tasks.is_empty() && self.selected + 1 < self.tasks.len() {
+                if !self.tasks.is_empty() && self.selected < self.tasks.len() - 1 {
                     self.selected += 1;
                 }
             }
             KeyCode::Char('a') => {
                 self.show_add_dialog = true;
                 self.url_input.clear();
+                self.url_cursor = 0;
             }
             KeyCode::Char('p') => {
-                let mut start_id = None;
+                let mut paused_now = false;
+                let mut resume_id = None;
                 if let Some(task) = self.tasks.get_mut(self.selected) {
-                    match task.status.clone() {
-                        Status::Downloading | Status::Merging => {
+                    match &task.status {
+                        Status::Downloading => {
                             if let Some(token) = &task.cancel_token {
                                 token.cancel();
                             }
-                            task.status = Status::Pausing;
-                            report_db_error(
-                                "menyimpan status jeda",
-                                self.db.update_status(&task.id, "paused"),
-                            );
+                            task.status = Status::Paused;
+                            task.speed_bps = 0.0;
+                            let _ = self.db.update_status(&task.id, "paused");
+                            let _ =
+                                self.db
+                                    .update_progress(&task.id, task.downloaded, task.total_size);
+                            paused_now = true;
                         }
-                        Status::Paused | Status::Queued => start_id = Some(task.id.clone()),
+                        Status::Paused | Status::Queued => {
+                            resume_id = Some(task.id.clone());
+                        }
                         _ => {}
                     }
                 }
-                if let Some(id) = start_id {
+                if let Some(id) = resume_id {
                     self.try_start_download(&id);
                 }
+                if paused_now {
+                    // Slot baru saja bebas: langsung mulai antrian
+                    // berikutnya. Versi lama menunggu event Paused dari
+                    // worker — yang baru sadar ada cancel saat chunk
+                    // berikutnya tiba, jadi slot bisa menganggur lama
+                    // kalau koneksi sedang macet.
+                    self.fill_queue();
+                }
             }
-            KeyCode::Char('r') => self.retry_selected(),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.retry_selected(),
             KeyCode::Char('d') => {
                 if !self.tasks.is_empty() {
                     self.show_delete_confirm = true;
                 }
             }
-            KeyCode::Char('i') => self.show_config_info = true,
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if self
+                    .tasks
+                    .iter()
+                    .any(|task| task.status == Status::Completed)
+                {
+                    self.show_clear_completed_confirm = true;
+                }
+            }
+            KeyCode::Char('i') => {
+                self.show_config_info = true;
+            }
             KeyCode::Char('s') => {
-                self.stats = match self.db.get_stats() {
-                    Ok(stats) => stats,
-                    Err(error) => {
-                        let mut stats = Stats::default();
-                        stats.error = Some(format!("{error:#}"));
-                        stats
-                    }
-                };
+                // ★ Stats
+                self.stats = self.db.get_stats().unwrap_or_default();
                 self.show_stats = true;
             }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                // ★ Log diagnostik: pengganti eprintln yang dulu mengotori
+                // layar TUI (mis. "wl-paste tidak ditemukan", retry unduhan).
+                self.show_log = true;
+            }
             _ => {}
-        }
-    }
-
-    fn retry_selected(&mut self) {
-        let Some(task) = self.tasks.get_mut(self.selected) else {
-            return;
-        };
-        if !matches!(&task.status, Status::Error(_)) {
-            return;
-        }
-
-        let id = task.id.clone();
-        if task.filename == "probing..." {
-            task.status = Status::Probing;
-            self.start_probe(&id);
-        } else {
-            task.status = Status::Paused;
-            self.try_start_download(&id);
         }
     }
 
     fn handle_add_dialog_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.show_add_dialog = false;
-                self.url_input.clear();
-            }
+            KeyCode::Esc => self.close_add_dialog(),
             KeyCode::Enter => {
                 let url = self.url_input.trim().to_string();
-                if !url.is_empty() {
-                    self.add_url(url);
-                }
-                self.show_add_dialog = false;
-                self.url_input.clear();
+                // Validasi (dan pencatatan penolakan) dilakukan add_url, jadi
+                // dialog tidak perlu menduplikasi aturan skema/panjang.
+                self.add_url(url);
+                self.close_add_dialog();
             }
             KeyCode::Backspace => {
-                self.url_input.pop();
+                if self.url_cursor > 0 {
+                    let index = cursor_byte_index(&self.url_input, self.url_cursor - 1);
+                    self.url_input.remove(index);
+                    self.url_cursor -= 1;
+                }
             }
-            KeyCode::Char(character) => self.url_input.push(character),
+            KeyCode::Delete => {
+                if self.url_cursor < self.url_input.chars().count() {
+                    let index = cursor_byte_index(&self.url_input, self.url_cursor);
+                    self.url_input.remove(index);
+                }
+            }
+            KeyCode::Left => self.url_cursor = self.url_cursor.saturating_sub(1),
+            KeyCode::Right => {
+                self.url_cursor = (self.url_cursor + 1).min(self.url_input.chars().count())
+            }
+            KeyCode::Home => self.url_cursor = 0,
+            KeyCode::End => self.url_cursor = self.url_input.chars().count(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Ctrl+U: kosongkan input (kebiasaan readline).
+                self.url_input.clear();
+                self.url_cursor = 0;
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                // Batasi panjang agar paste raksasa tidak OOM (S-03)
+                && self.url_input.len() < MAX_URL_INPUT =>
+            {
+                let index = cursor_byte_index(&self.url_input, self.url_cursor);
+                self.url_input.insert(index, c);
+                self.url_cursor += 1;
+            }
             _ => {}
         }
+    }
+
+    fn close_add_dialog(&mut self) {
+        self.show_add_dialog = false;
+        self.url_input.clear();
+        self.url_cursor = 0;
+    }
+
+    /// Sisipkan teks hasil paste pada posisi kursor.
+    ///
+    /// Clipboard sering berisi lebih dari sekadar URL (newline, spasi, teks
+    /// pengantar dari "Copy link address" beberapa situs). Diambil token
+    /// pertama yang memang terlihat seperti URL; panjangnya tetap dibatasi
+    /// `MAX_URL_INPUT` dan pemotongannya tidak pernah memutus karakter UTF-8.
+    fn handle_paste(&mut self, text: String) {
+        if !self.show_add_dialog {
+            return;
+        }
+        let candidate = text
+            .split_whitespace()
+            .find(|part| part.starts_with("http://") || part.starts_with("https://"))
+            .or_else(|| text.split_whitespace().next())
+            .unwrap_or("");
+        let room = MAX_URL_INPUT.saturating_sub(self.url_input.len());
+        let mut take = candidate.len().min(room);
+        while take > 0 && !candidate.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take == 0 {
+            return;
+        }
+        let index = cursor_byte_index(&self.url_input, self.url_cursor);
+        self.url_input.insert_str(index, &candidate[..take]);
+        self.url_cursor += candidate[..take].chars().count();
     }
 
     fn handle_delete_confirm_key(&mut self, key: KeyEvent) {
@@ -707,7 +1043,9 @@ impl App {
                 self.delete_selected();
                 self.show_delete_confirm = false;
             }
-            _ => self.show_delete_confirm = false,
+            _ => {
+                self.show_delete_confirm = false;
+            }
         }
     }
 
@@ -715,161 +1053,189 @@ impl App {
         if self.selected >= self.tasks.len() {
             return;
         }
-
-        let task = self.tasks.remove(self.selected);
-        let id = task.id.clone();
-        if let Some(token) = task.cancel_token {
+        let task = &self.tasks[self.selected];
+        if let Some(token) = &task.cancel_token {
             token.cancel();
         }
-        if let Some(worker) = task.probe_worker {
-            worker.abort();
+        let output_path = task.output_dir.join(&task.filename);
+        remove_part_files(&output_path);
+        if task.status != Status::Completed {
+            let _ = std::fs::remove_file(&output_path);
         }
-        let output_path = task.output_dir.join(task.filename);
-        let worker = task.worker;
-        report_db_error("menghapus tugas", self.db.delete(&id));
-
-        tokio::spawn(async move {
-            if let Some(mut worker) = worker {
-                if timeout(Duration::from_secs(3), &mut worker).await.is_err() {
-                    worker.abort();
-                    let _ = worker.await;
-                }
-            }
-            let _ = crate::download::cleanup_partial_files(&output_path).await;
-        });
-
+        let _ = self.db.delete(&task.id);
+        self.cookies.remove(&task.id);
+        self.tasks.remove(self.selected);
         if self.selected >= self.tasks.len() && self.selected > 0 {
             self.selected -= 1;
         }
+        // Task yang dihapus bisa saja sedang memegang slot: isi slotnya
+        // dengan antrian berikutnya sekarang juga, jangan tunggu event
+        // lain yang mungkin tidak pernah datang.
+        self.fill_queue();
     }
 
-    fn unique_filename(&self, task_id: &str, requested: &str) -> String {
-        let requested = Path::new(requested)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("download");
-        let path = Path::new(requested);
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or("download");
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        let extension_suffix = extension.map(|extension| format!(".{extension}")).unwrap_or_default();
-
-        for index in 0u64.. {
-            let candidate = if index == 0 {
-                requested.to_string()
-            } else {
-                format!("{stem} ({index}){extension_suffix}")
-            };
-            let used_by_task = self
-                .tasks
-                .iter()
-                .any(|task| task.id != task_id && task.filename == candidate);
-            if !used_by_task && !self.output_dir.join(&candidate).exists() {
-                return candidate;
-            }
+    fn handle_clear_completed_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.clear_completed(),
+            _ => {}
         }
-        unreachable!("u64 filename counter exhausted")
+        self.show_clear_completed_confirm = false;
     }
 
-    /// A worker that panicked (or otherwise exited without sending a terminal
-    /// event) would leave its task active forever and hold a concurrency slot.
-    /// Mark such tasks as failed so the queue keeps moving.
-    fn recover_stalled_workers(&mut self, task_ids: Vec<String>) {
-        const MESSAGE: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
-        for id in task_ids {
-            let mut filename = None;
-            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
-                if task.status.is_active()
-                    && task.worker.as_ref().is_some_and(|worker| worker.is_finished())
-                {
-                    task.worker = None;
-                    task.cancel_token = None;
-                    task.speed_bps = 0.0;
-                    task.status = Status::Error(MESSAGE.to_string());
-                    filename = Some(task.filename.clone());
-                } else if task.status == Status::Probing
-                    && task
-                        .probe_worker
-                        .as_ref()
-                        .is_some_and(|worker| worker.is_finished())
-                {
-                    task.probe_worker = None;
-                    task.status = Status::Error(MESSAGE.to_string());
-                    filename = Some(task.filename.clone());
-                }
-            }
-            let Some(filename) = filename else {
-                continue;
-            };
-            report_db_error(
-                "menyimpan status error worker",
-                self.db.update_status(&id, "error"),
-            );
-            if self.config.notifications {
-                notify::notify_download_error(&filename, MESSAGE);
-            }
-            self.fill_queue();
+    fn clear_completed(&mut self) {
+        let completed_ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == Status::Completed)
+            .map(|task| task.id.clone())
+            .collect();
+        if completed_ids.is_empty() {
+            return;
         }
+
+        let removed_before_selection = self
+            .tasks
+            .iter()
+            .take(self.selected)
+            .filter(|task| task.status == Status::Completed)
+            .count();
+        for id in completed_ids {
+            let _ = self.db.delete(&id);
+            self.cookies.remove(&id);
+        }
+
+        // Clear completed entries from the manager only. Keep the actual
+        // downloaded files on disk, just like deleting one completed entry.
+        self.tasks.retain(|task| task.status != Status::Completed);
+        self.selected = self
+            .selected
+            .saturating_sub(removed_before_selection)
+            .min(self.tasks.len().saturating_sub(1));
     }
+
+    // ── Events (same logic as v0.5, abbreviated) ──
 
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Probed { task_id, info } => {
-                let filename = self.unique_filename(&task_id, &info.filename);
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    task.probe_worker.take();
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+                    // Nama dari server atau query URL didahulukan.
+                    // Jika tidak tersedia, pertahankan nama yang sudah ada saat retry.
+                    let own_name = self.tasks[idx].filename.clone();
+                    let candidate = if info.filename_from_content_disposition
+                        || info.filename_from_url_query
+                        || own_name.trim().is_empty()
+                        || own_name == "probing..."
+                    {
+                        info.filename.clone()
+                    } else {
+                        own_name.clone()
+                    };
+
+                    // Cegah tabrakan nama: dua unduhan dengan nama file sama
+                    // akan berbagi part file `.part.N` dan saling menimpa
+                    // hasil akhir. Nama yang sudah dimiliki task ini sendiri
+                    // (kasus retry/resume, part file-nya sudah di disk)
+                    // tidak diganti selama tidak ada task lain yang
+                    // memakainya juga.
+                    let used_by_other = self
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| i != idx && t.filename == candidate);
+                    let owns_name =
+                        candidate == own_name && own_name != "probing..." && !used_by_other;
+                    let filename = if owns_name {
+                        candidate
+                    } else {
+                        unique_filename(&candidate, |name| {
+                            self.tasks
+                                .iter()
+                                .enumerate()
+                                .any(|(i, t)| i != idx && t.filename == name)
+                                || self.output_dir.join(name).exists()
+                        })
+                    };
+
+                    let request_url = info.url.clone();
+                    let task = &mut self.tasks[idx];
                     task.filename = filename.clone();
                     task.total_size = info.total_size;
                     task.accept_ranges = info.accept_ranges;
-                    report_db_error(
-                        "menyimpan metadata unduhan",
-                        self.db.update_info(
-                            &task_id,
-                            &filename,
-                            info.total_size,
-                            info.accept_ranges,
-                        ),
+                    task.probing_started = false;
+                    // Simpan URL final hasil redirect (kalau berbeda) supaya
+                    // tiap chunk tidak mengikuti redirect ulang sendiri-sendiri.
+                    task.resolved_url = if request_url != task.url {
+                        Some(request_url)
+                    } else {
+                        None
+                    };
+                    let _ = self.db.update_info(
+                        &task_id,
+                        &filename,
+                        info.total_size,
+                        info.accept_ranges,
                     );
                 }
                 self.try_start_download(&task_id);
+                self.fill_queue();
             }
             DownloadEvent::ProbeFailed { task_id, error } => {
-                let mut filename = String::new();
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    task.probe_worker.take();
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error.clone());
-                    filename = task.filename.clone();
-                    report_db_error(
-                        "menyimpan status error probe",
-                        self.db.update_status(&task_id, "error"),
-                    );
+                    task.probing_started = false;
+                    // Pesannya ikut dipersisten: setelah restart user masih
+                    // bisa melihat KENAPA unduhan ini gagal.
+                    let _ = self.db.update_error(&task_id, &error);
                 }
-                if self.config.notifications && !filename.is_empty() {
-                    notify::notify_download_error(&filename, &error);
-                }
+                self.fill_queue();
             }
-            DownloadEvent::Started { task_id, num_chunks } => {
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    task.num_chunks = num_chunks.max(1);
-                    task.chunk_progress = vec![0; task.num_chunks];
-                    let chunk_size = task.total_size / task.num_chunks as u64;
-                    task.chunk_sizes = (0..task.num_chunks)
-                        .map(|index| {
-                            if index + 1 == task.num_chunks {
-                                task.total_size - chunk_size * (task.num_chunks - 1) as u64
+            DownloadEvent::Started {
+                task_id,
+                num_chunks,
+            } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    // Jaga-jaga dari event rusak: 0 akan jadi div-by-zero di bawah.
+                    let num_chunks = num_chunks.max(1);
+                    task.num_chunks = num_chunks;
+                    let cs = task.total_size / num_chunks as u64;
+                    task.chunk_sizes = (0..num_chunks)
+                        .map(|i| {
+                            if i == num_chunks - 1 {
+                                task.total_size - cs * (num_chunks - 1) as u64
                             } else {
-                                chunk_size
+                                cs
                             }
                         })
                         .collect();
-                    task.downloaded = 0;
-                    task.speed_bps = 0.0;
-                    task.last_total = 0;
-                    task.last_time = Instant::now();
+
+                    // Seed chunk_progress dari part file yang benar-benar ada
+                    // di disk. Versi lama menolkan vec ini, dan karena
+                    // `downloaded` = jumlah chunk_progress, progress bar
+                    // sempat ANJLOK ke ~1/n lalu naik lagi setiap kali
+                    // unduhan di-resume atau di-retry.
+                    let total_size = task.total_size;
+                    let chunk_sizes = task.chunk_sizes.clone();
+                    let output_path = task.output_dir.join(&task.filename);
+                    task.chunk_progress = (0..num_chunks)
+                        .map(|i| {
+                            let on_disk = part_file_size_sync(&output_path, i);
+                            // Ukuran file belum diketahui (server tanpa
+                            // Content-Length): tidak ada batas untuk di-clamp.
+                            if total_size == 0 {
+                                on_disk
+                            } else {
+                                on_disk.min(*chunk_sizes.get(i).unwrap_or(&0))
+                            }
+                        })
+                        .collect();
+                    task.downloaded = task.chunk_progress.iter().sum();
+
+                    // Simpan rencana chunk yang benar-benar dipakai, supaya
+                    // setelah restart part file lama masih bisa di-resume.
+                    let _ = self
+                        .db
+                        .update_chunks(&task_id, num_chunks, task.accept_ranges);
                 }
             }
             DownloadEvent::ChunkProgress {
@@ -877,109 +1243,123 @@ impl App {
                 chunk_index,
                 downloaded,
             } => {
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     if chunk_index < task.chunk_progress.len() {
                         task.chunk_progress[chunk_index] = downloaded;
                     }
-                    task.downloaded = task
-                        .chunk_progress
-                        .iter()
-                        .copied()
-                        .fold(0u64, u64::saturating_add);
-                    if task.downloaded % 1_048_576 < 65_536 {
-                        report_db_error(
-                            "menyimpan progres unduhan",
-                            self.db.update_progress(
-                                &task_id,
-                                task.downloaded,
-                                task.total_size,
-                            ),
-                        );
+                    task.downloaded = task.chunk_progress.iter().sum();
+                    // Throttle berbasis WAKTU. Heuristik modulo lama
+                    // (`downloaded % 1MB < 64KB`) tidak bisa diprediksi:
+                    // dengan ukuran chunk jaringan tertentu ia menulis ke
+                    // SQLite hampir di setiap event, dengan ukuran lain bisa
+                    // tidak menulis sama sekali selama bermegabyte-megabyte.
+                    if task.last_db_persist.elapsed() >= Duration::from_secs(1) {
+                        task.last_db_persist = Instant::now();
+                        let _ = self
+                            .db
+                            .update_progress(&task_id, task.downloaded, task.total_size);
                     }
                 }
             }
             DownloadEvent::Merging { task_id } => {
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Merging;
                     task.speed_bps = 0.0;
                 }
             }
-            DownloadEvent::Completed {
-                task_id,
-                downloaded,
-            } => {
-                let mut filename = String::new();
-                let mut display_size = String::new();
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+            DownloadEvent::Completed { task_id } => {
+                let mut fn_ = String::new();
+                let mut sz = String::new();
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Completed;
                     task.speed_bps = 0.0;
-                    task.downloaded = downloaded;
-                    if task.total_size == 0 {
-                        task.total_size = downloaded;
+                    if task.total_size > 0 {
+                        task.downloaded = task.total_size;
+                    } else {
+                        // Ukuran file memang tidak pernah diketahui (server
+                        // tanpa Content-Length): jangan paksa `downloaded`
+                        // jadi 0 — catat ukuran aktualnya sebagai total.
+                        task.total_size = task.downloaded;
                     }
-                    filename = task.filename.clone();
-                    display_size = format_bytes(downloaded);
-                    task.cancel_token = None;
-                    task.worker.take();
-                    report_db_error(
-                        "menyimpan status selesai",
-                        self.db.update_status(&task_id, "completed"),
-                    );
-                    report_db_error(
-                        "menyimpan progres selesai",
-                        self.db.update_progress(&task_id, downloaded, task.total_size),
-                    );
+                    fn_ = task.filename.clone();
+                    sz = format_bytes(task.downloaded);
+                    let _ = self.db.update_status(&task_id, "completed");
+                    let _ = self
+                        .db
+                        .update_progress(&task_id, task.downloaded, task.total_size);
                 }
-                if self.config.notifications && !filename.is_empty() {
-                    notify::notify_download_complete(&filename, &display_size);
+                if self.config.notifications && !fn_.is_empty() {
+                    notify::notify_download_complete(&fn_, &sz);
                 }
                 self.fill_queue();
             }
             DownloadEvent::Paused { task_id } => {
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    task.status = Status::Paused;
-                    task.speed_bps = 0.0;
-                    task.cancel_token = None;
-                    task.worker.take();
-                    report_db_error(
-                        "menyimpan status jeda",
-                        self.db.update_status(&task_id, "paused"),
-                    );
-                    report_db_error(
-                        "menyimpan progres jeda",
-                        self.db.update_progress(&task_id, task.downloaded, task.total_size),
-                    );
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    if task.status != Status::Paused {
+                        task.status = Status::Paused;
+                        task.speed_bps = 0.0;
+                        let _ = self.db.update_status(&task_id, "paused");
+                    }
+                    // Selalu simpan progress terakhir: ChunkProgress yang
+                    // terantre sebelum event Paused bisa sudah menambah
+                    // `downloaded` setelah handler tombol [p] menyimpan.
+                    let _ = self
+                        .db
+                        .update_progress(&task_id, task.downloaded, task.total_size);
                 }
                 self.fill_queue();
             }
             DownloadEvent::Error { task_id, msg } => {
-                let mut filename = String::new();
-                let mut was_pausing = false;
-                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
-                    was_pausing = task.status == Status::Pausing;
-                    task.status = if was_pausing {
-                        Status::Paused
-                    } else {
-                        filename = task.filename.clone();
-                        Status::Error(msg.clone())
-                    };
-                    task.speed_bps = 0.0;
-                    task.cancel_token = None;
-                    task.worker.take();
-                    report_db_error(
-                        "menyimpan status tugas",
-                        self.db.update_status(
-                            &task_id,
-                            if was_pausing { "paused" } else { "error" },
-                        ),
-                    );
-                    report_db_error(
-                        "menyimpan progres tugas",
-                        self.db.update_progress(&task_id, task.downloaded, task.total_size),
-                    );
+                let mut fn_ = String::new();
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    if task.status != Status::Paused {
+                        fn_ = task.filename.clone();
+                        task.status = Status::Error(msg.clone());
+                        task.speed_bps = 0.0;
+                        // Pesan error ikut dipersisten (dulu hanya status
+                        // 'error', jadi setelah restart semua kegagalan tampil
+                        // sebagai "Previous error" tanpa penjelasan).
+                        let _ = self.db.update_error(&task_id, &msg);
+                        let _ = self
+                            .db
+                            .update_progress(&task_id, task.downloaded, task.total_size);
+                    }
                 }
-                if self.config.notifications && !filename.is_empty() {
-                    notify::notify_download_error(&filename, &msg);
+                if self.config.notifications && !fn_.is_empty() {
+                    notify::notify_download_error(&fn_, &msg);
+                }
+                self.fill_queue();
+            }
+            DownloadEvent::WorkerExited { task_id } => {
+                // Worker sudah selesai. Kalau task-nya MASIH memegang slot,
+                // berarti worker berhenti tanpa mengirim hasil. `occupies_slot`
+                // sengaja dipakai sebagai syaratnya: ia mencakup Probing yang
+                // probe-nya sudah di-spawn, kasus yang membuat antrian macet
+                // permanen karena fill_probe_queue hanya memilih task dengan
+                // probing_started == false.
+                let stale = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task_id && t.occupies_slot())
+                    .map(|task| {
+                        task.status = Status::Error(WORKER_EXITED_MSG.to_string());
+                        task.speed_bps = 0.0;
+                        task.cancel_token = None;
+                        task.probing_started = false;
+                        task.filename.clone()
+                    });
+                if let Some(filename) = stale {
+                    // update_error juga menyetel status='error' di DB, sama
+                    // seperti arm ProbeFailed — jadi setelah restart penyebabnya
+                    // masih terbaca, bukan "Previous error" kosong.
+                    let _ = self.db.update_error(&task_id, WORKER_EXITED_MSG);
+                    diag::log(format!(
+                        "{}: {WORKER_EXITED_MSG}",
+                        ui::truncate(&filename, 24)
+                    ));
+                    if self.config.notifications {
+                        notify::notify_download_error(&filename, WORKER_EXITED_MSG);
+                    }
                 }
                 self.fill_queue();
             }
@@ -987,76 +1367,135 @@ impl App {
     }
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        self.clipboard_cancel.cancel();
-        self.socket_cancel.cancel();
-        for task in &mut self.tasks {
-            if let Some(token) = &task.cancel_token {
-                token.cancel();
-            }
-            if let Some(worker) = task.probe_worker.take() {
-                worker.abort();
+/// Pesan untuk task yang worker-nya berhenti tanpa mengirim hasil apa pun.
+const WORKER_EXITED_MSG: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
+
+/// Awasi sebuah worker dan kirim `WorkerExited` begitu ia selesai — normal
+/// maupun panic.
+///
+/// `JoinHandle::await` menghasilkan `Err` kalau worker panic, dan dalam kasus
+/// itu semua `tx.send(...)` di dalam worker tidak pernah dijalankan. Tanpa
+/// supervisor ini task-nya menggantung selamanya di status aktif (0 B/s, tanpa
+/// pesan error) dan slot konkurensinya tidak pernah bebas — kelas bug "antrian
+/// macet" yang tidak terlihat dari TUI dan tidak bisa di-retry karena statusnya
+/// bukan Error.
+fn spawn_exit_guard(
+    worker: tokio::task::JoinHandle<()>,
+    tx: mpsc::Sender<DownloadEvent>,
+    task_id: String,
+) {
+    tokio::spawn(async move {
+        if let Err(join_error) = worker.await {
+            diag::log(format!("Worker berhenti tak normal: {join_error}"));
+        }
+        tx.send(DownloadEvent::WorkerExited { task_id }).await.ok();
+    });
+}
+
+/// Cari nama file yang belum dipakai, menyisipkan ` (N)` sebelum ekstensi:
+/// `video.mp4` -> `video (1).mp4` -> `video (2).mp4`.
+///
+/// Tanpa ini, dua unduhan bernama sama berbagi file `.part.N` yang sama
+/// (saling mengkorupsi isi) dan hasil akhirnya saling menimpa.
+fn unique_filename(candidate: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(candidate) {
+        return candidate.to_string();
+    }
+    let (stem, ext) = match candidate.rfind('.') {
+        Some(pos) if pos > 0 && pos + 1 < candidate.len() => (&candidate[..pos], &candidate[pos..]),
+        _ => (candidate, ""),
+    };
+    for n in 1..10_000 {
+        let name = format!("{stem} ({n}){ext}");
+        if !is_taken(&name) {
+            return name;
+        }
+    }
+    // Praktis tidak akan tercapai; tetap kembalikan sesuatu yang unik.
+    format!("{stem} ({}){ext}", uuid::Uuid::new_v4())
+}
+
+/// Hapus semua part file `<nama>.part.N` milik sebuah unduhan.
+///
+/// Dulunya loop-nya berhenti di index 16, jadi task dengan `num_chunks > 16`
+/// meninggalkan part file yatim di folder download. Sekarang index-nya dibaca
+/// dari `num_chunks` task, plus satu sapuan direktori untuk part file dari
+/// konfigurasi chunk yang lebih lama.
+fn remove_part_files(output_path: &Path) {
+    let dir = match output_path.parent() {
+        Some(dir) => dir.to_path_buf(),
+        None => return,
+    };
+    let file_name = match output_path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => return,
+    };
+    let prefix = format!("{file_name}.part.");
+
+    // Fallback 0..128 untuk file lama dengan MAX_CHUNKS lebih besar, jaga-jaga read_dir gagal
+    let mut indexes: Vec<usize> = (0..128).collect();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(suffix) = name.strip_prefix(&prefix) {
+                if let Ok(index) = suffix.parse::<usize>() {
+                    indexes.push(index);
+                }
             }
         }
     }
-}
 
-struct TerminalCleanup;
-
-impl Drop for TerminalCleanup {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+    indexes.sort_unstable();
+    indexes.dedup();
+    for index in indexes {
+        let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
     }
 }
 
-fn report_db_error(operation: &str, result: Result<()>) {
-    if let Err(error) = result {
-        eprintln!("  ⚠ Gagal {operation}: {error:#}");
-    }
+/// Index byte dari posisi kursor ke-`char_index` (kursor dihitung dalam char).
+///
+/// Kursor sengaja disimpan sebagai jumlah char supaya pergerakannya tidak
+/// pernah jatuh di tengah karakter UTF-8; fungsi ini menerjemahkannya ke index
+/// byte yang dibutuhkan `String::insert`/`remove`. Nilai di luar rentang
+/// di-clamp ke ujung string, jadi tidak mungkin panic.
+pub fn cursor_byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
 }
 
-fn is_http_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-        .unwrap_or(false)
+/// Kolom TEXT kosong di DB dibaca sebagai `None`, bukan `Some("")`.
+fn non_empty(value: String) -> Option<String> {
+    match value.trim() {
+        "" => None,
+        _ => Some(value),
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
     const GB: f64 = 1_073_741_824.0;
     const MB: f64 = 1_048_576.0;
     const KB: f64 = 1_024.0;
-    let value = bytes as f64;
-    if value >= GB {
-        format!("{:.2} GiB", value / GB)
-    } else if value >= MB {
-        format!("{:.1} MiB", value / MB)
-    } else if value >= KB {
-        format!("{:.1} KiB", value / KB)
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
     } else {
         format!("{} B", bytes)
     }
 }
 
-/// Shortens `value` to at most `limit` characters (not bytes), appending "..."
-/// when truncated. Slicing by byte index would panic on multi-byte UTF-8.
-pub fn truncate_chars(value: &str, limit: usize) -> String {
-    if value.chars().count() <= limit {
-        return value.to_string();
-    }
-    let kept: String = value.chars().take(limit.saturating_sub(3)).collect();
-    format!("{kept}...")
-}
-
-pub fn format_speed(bytes_per_second: f64) -> String {
-    if bytes_per_second >= 1_048_576.0 {
-        format!("{:.1} MiB/s", bytes_per_second / 1_048_576.0)
-    } else if bytes_per_second >= 1_024.0 {
-        format!("{:.1} KiB/s", bytes_per_second / 1_024.0)
-    } else if bytes_per_second > 0.0 {
-        format!("{:.0} B/s", bytes_per_second)
+pub fn format_speed(bps: f64) -> String {
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1_024.0 {
+        format!("{:.1} KB/s", bps / 1_024.0)
+    } else if bps > 0.0 {
+        format!("{:.0} B/s", bps)
     } else {
         "--".to_string()
     }
@@ -1064,38 +1503,197 @@ pub fn format_speed(bytes_per_second: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
+        unique_filename, DownloadTask, Status,
+    };
+    use std::fs;
+    use std::path::Path;
 
-    #[test]
-    fn http_url_validation_rejects_bad_schemes_and_missing_hosts() {
-        assert!(is_http_url("https://example.com/file.zip"));
-        assert!(is_http_url("http://127.0.0.1:8080/file"));
-        assert!(!is_http_url("ftp://example.com/file"));
-        assert!(!is_http_url("http://"));
-        assert!(!is_http_url("not a URL"));
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dlm-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
-    fn progress_is_clamped() {
-        let task = DownloadTask {
-            id: "test".to_string(),
-            url: "https://example.com/file".to_string(),
-            filename: "file".to_string(),
-            total_size: 10,
-            downloaded: 15,
-            status: Status::Downloading,
-            num_chunks: 1,
-            accept_ranges: false,
-            chunk_progress: vec![],
-            chunk_sizes: vec![],
-            speed_bps: 0.0,
-            output_dir: PathBuf::new(),
-            cancel_token: None,
-            worker: None,
-            probe_worker: None,
-            last_total: 0,
-            last_time: Instant::now(),
-        };
-        assert_eq!(task.progress(), 1.0);
+    fn removes_part_files_beyond_the_old_sixteen_index_cap() {
+        let dir = temp_dir("many-chunks");
+        let target = dir.join("big.iso");
+        // Index 0..40: jauh melewati batas 16 yang lama.
+        for i in 0..40 {
+            fs::write(format!("{}.part.{i}", target.display()), b"x").unwrap();
+        }
+
+        remove_part_files(&target);
+
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "part file tersisa: {left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaves_unrelated_and_sibling_files_alone() {
+        let dir = temp_dir("neighbors");
+        let target = dir.join("big.iso");
+        fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
+        // Nama lain yang punya prefix sama: harus TIDAK ikut terhapus.
+        fs::write(
+            format!("{}.part.0", dir.join("big.iso.bak").display()),
+            b"x",
+        )
+        .unwrap();
+        fs::write(dir.join("other.zip"), b"x").unwrap();
+
+        remove_part_files(&target);
+
+        assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
+        assert!(dir.join("big.iso.bak.part.0").exists());
+        assert!(dir.join("other.zip").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tolerates_missing_directory_and_bare_filename() {
+        let dir = temp_dir("missing");
+        // Folder yang tidak ada: tidak boleh panic.
+        remove_part_files(&dir.join("tidak-ada").join("file.bin"));
+        // Path tanpa parent: tidak boleh panic.
+        remove_part_files(Path::new("file.bin"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_filename_avoids_collisions() {
+        let taken = ["video.mp4", "video (1).mp4", "arsip", ".gitignore"];
+        let is_taken = |n: &str| taken.contains(&n);
+        // Bebas -> apa adanya.
+        assert_eq!(unique_filename("lain.zip", is_taken), "lain.zip");
+        // Tabrakan -> (N) sebelum ekstensi, melompati yang sudah dipakai.
+        assert_eq!(unique_filename("video.mp4", is_taken), "video (2).mp4");
+        // Tanpa ekstensi -> suffix di ujung.
+        assert_eq!(unique_filename("arsip", is_taken), "arsip (1)");
+        // Dotfile: titik di posisi 0 bukan pemisah ekstensi.
+        assert_eq!(unique_filename(".gitignore", is_taken), ".gitignore (1)");
+    }
+
+    #[test]
+    fn formats_sizes_and_speeds() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(2_048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1_048_576), "5.0 MB");
+        assert_eq!(format_bytes(3 * 1_073_741_824), "3.00 GB");
+        assert_eq!(format_speed(0.0), "--");
+        assert_eq!(format_speed(512.0), "512 B/s");
+        assert_eq!(format_speed(2_048.0), "2.0 KB/s");
+        assert_eq!(format_speed(3_145_728.0), "3.0 MB/s");
+    }
+
+    // ── Kursor dialog URL (temuan #15) ──
+
+    #[test]
+    fn cursor_byte_index_maps_chars_to_bytes_without_splitting() {
+        assert_eq!(cursor_byte_index("", 0), 0);
+        assert_eq!(cursor_byte_index("abc", 0), 0);
+        assert_eq!(cursor_byte_index("abc", 2), 2);
+        // Di luar rentang -> clamp ke ujung, bukan panic.
+        assert_eq!(cursor_byte_index("abc", 99), 3);
+        // "✓" = 3 byte: char ke-1 harus mulai di byte 3.
+        assert_eq!(cursor_byte_index("✓ab", 1), 3);
+        assert_eq!(cursor_byte_index("a✓b", 2), 1 + 3);
+        assert_eq!(cursor_byte_index("🎬🎬", 1), 4);
+        // Index hasil mapping selalu jatuh di batas karakter.
+        let text = "a✓🎬z";
+        for char_index in 0..=text.chars().count() {
+            let byte_index = cursor_byte_index(text, char_index);
+            assert!(
+                text.is_char_boundary(byte_index),
+                "bukan batas char: {byte_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_db_text_columns_become_none() {
+        assert_eq!(non_empty(String::new()), None);
+        assert_eq!(non_empty("   ".to_string()), None);
+        assert_eq!(
+            non_empty("https://a.test".to_string()).as_deref(),
+            Some("https://a.test")
+        );
+    }
+
+    // ── Pesan error yang dipersisten (temuan #5) ──
+
+    #[test]
+    fn persisted_error_message_survives_a_restart() {
+        match Status::from_db("error", "Chunk 0 expected HTTP 206, got 403") {
+            Status::Error(msg) => assert_eq!(msg, "Chunk 0 expected HTTP 206, got 403"),
+            other => panic!("status salah: {other:?}"),
+        }
+        // DB lama tanpa kolom pesan: tetap ada penjelasan, bukan string kosong.
+        match Status::from_db("error", "") {
+            Status::Error(msg) => assert!(!msg.trim().is_empty(), "pesan tidak boleh kosong"),
+            other => panic!("status salah: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupted_active_states_resume_as_queued_not_paused() {
+        // Crash saat aktif harus auto-resume; pause sengaja harus tetap pause.
+        assert_eq!(Status::from_db("downloading", ""), Status::Queued);
+        assert_eq!(Status::from_db("merging", ""), Status::Queued);
+        assert_eq!(Status::from_db("paused", ""), Status::Paused);
+        assert_eq!(Status::from_db("status-tidak-dikenal", ""), Status::Queued);
+        assert_eq!(Status::from_db("completed", ""), Status::Completed);
+    }
+
+    #[test]
+    fn penjaga_worker_mati_hanya_menyentuh_task_yang_dipegang_worker() {
+        // `WorkerExited` selalu dikirim supervisor, termasuk sesudah unduhan
+        // selesai dengan normal. Jadi syaratnya harus tepat: task yang sudah
+        // punya hasil tidak boleh ditandai gagal, sementara task yang masih
+        // dipegang worker — termasuk Probing yang probe-nya sudah di-spawn —
+        // harus tertangkap, karena tanpa itu antrian macet permanen.
+        fn task(status: Status, probing_started: bool) -> DownloadTask {
+            DownloadTask {
+                id: "t".into(),
+                url: "https://cdn.test/f".into(),
+                resolved_url: None,
+                referer: None,
+                filename: "f".into(),
+                total_size: 0,
+                downloaded: 0,
+                status,
+                num_chunks: 4,
+                accept_ranges: false,
+                chunk_progress: vec![],
+                chunk_sizes: vec![],
+                speed_bps: 0.0,
+                output_dir: std::path::PathBuf::from("/tmp"),
+                cancel_token: None,
+                probing_started,
+                last_db_persist: std::time::Instant::now(),
+                last_total: 0,
+                last_time: std::time::Instant::now(),
+            }
+        }
+
+        // Harus tertangkap: ada worker yang memegang task ini.
+        assert!(task(Status::Probing, true).occupies_slot());
+        assert!(task(Status::Downloading, false).occupies_slot());
+        assert!(task(Status::Merging, false).occupies_slot());
+
+        // Tidak boleh disentuh: tidak ada worker, atau hasilnya sudah ada.
+        assert!(!task(Status::Probing, false).occupies_slot());
+        assert!(!task(Status::Queued, false).occupies_slot());
+        assert!(!task(Status::Paused, false).occupies_slot());
+        assert!(!task(Status::Completed, false).occupies_slot());
+        assert!(!task(Status::Error("sudah gagal".into()), false).occupies_slot());
     }
 }

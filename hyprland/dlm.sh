@@ -1,65 +1,36 @@
-#!/usr/bin/env bash
-# Launch DLM in a Kitty window on the configured Hyprland workspace.
+#!/bin/bash
+# DLM launcher for Hyprland
 # Usage: bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
-set -u
+#
+# Catatan: versi lama mengecek `$?` setelah `hyprctl ... 2>/dev/null`, yang
+# selalu bernilai 0 selama shell-nya hidup — jadi fallback-nya tidak pernah
+# jalan. Sekarang kegagalan hyprctl dideteksi dari exit code + output-nya
+# (hyprctl menulis pesan error ke stdout, bukan ke exit code).
 
-if ! command -v kitty >/dev/null 2>&1; then
-    echo "DLM launcher requires kitty." >&2
-    exit 1
+WIN_CLASS="dlm"
+WIN_RULES="[workspace special:dlm float;size 900 550;center]"
+TERMINAL="${DLM_TERMINAL:-kitty}"
+
+launch_fallback() {
+    "$TERMINAL" --class "$WIN_CLASS" -e dlm &
+}
+
+if ! command -v hyprctl >/dev/null 2>&1; then
+    launch_fallback
+    exit 0
 fi
 
-config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
-config_file="$config_home/dlm/config.toml"
-workspace="special:dlm"
-window_size="900 550"
-float_window=true
+out="$(hyprctl dispatch exec "$WIN_RULES $TERMINAL --class $WIN_CLASS -e dlm" 2>&1)"
+rc=$?
 
-if [[ -f "$config_file" ]]; then
-    read_config_value() {
-        awk -F' = ' -v key="$1" '
-            /^\[hyprland\]$/ { in_hyprland = 1; next }
-            /^\[/ { in_hyprland = 0 }
-            in_hyprland && $1 == key {
-                value = $2
-                gsub(/"/, "", value)
-                print value
-                exit
-            }
-        ' "$config_file"
-    }
-    workspace=$(read_config_value workspace || true)
-    window_size=$(read_config_value window_size || true)
-    float_window=$(read_config_value float_window || true)
-    workspace=${workspace:-special:dlm}
-    window_size=${window_size:-"900 550"}
-    float_window=${float_window:-true}
+if [ $rc -ne 0 ] || printf '%s' "$out" | grep -qi 'unknown\|invalid\|error'; then
+    launch_fallback
+    exit 0
 fi
 
-if [[ ! "$workspace" =~ ^[[:alnum:]_.:-]+$ ]]; then
-    workspace="special:dlm"
+# Dispatch diterima Hyprland. Kalau 1 detik kemudian window-nya belum ada,
+# jalankan fallback.
+sleep 1
+if ! hyprctl -j clients 2>/dev/null | grep -q "\"class\": *\"$WIN_CLASS\""; then
+    launch_fallback
 fi
-read -r width height <<< "$window_size"
-if [[ ! "$width" =~ ^[0-9]{1,5}$ || ! "$height" =~ ^[0-9]{1,5}$ ]]; then
-    width=900
-    height=550
-else
-    width=$((10#$width))
-    height=$((10#$height))
-    if (( width < 1 || height < 1 )); then
-        width=900
-        height=550
-    fi
-fi
-
-if command -v hyprctl >/dev/null 2>&1; then
-    dispatch="[workspace $workspace"
-    if [[ "$float_window" == "true" ]]; then
-        dispatch+=";float"
-    fi
-    dispatch+=";size $width $height;center]"
-    if hyprctl dispatch exec "$dispatch kitty --class dlm -e dlm" 2>/dev/null; then
-        exit 0
-    fi
-fi
-
-exec kitty --class dlm -e dlm

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DLM
+GenericName=Download Manager
+Comment=Download manager TUI dengan antrian, multi-chunk, dan integrasi browser
+Exec=dlm-launcher
+Icon=dlm
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;unduh;manager;
+StartupNotify=false

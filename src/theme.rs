@@ -25,16 +25,36 @@ pub struct ThemeConfig {
     pub selected_bg: String,
 }
 
-fn default_header() -> String { "Cyan".into() }
-fn default_accent() -> String { "Magenta".into() }
-fn default_progress() -> String { "Blue".into() }
-fn default_progress_bg() -> String { "DarkGray".into() }
-fn default_success() -> String { "Green".into() }
-fn default_error() -> String { "Red".into() }
-fn default_warning() -> String { "Yellow".into() }
-fn default_info() -> String { "Cyan".into() }
-fn default_muted() -> String { "DarkGray".into() }
-fn default_selected_bg() -> String { "Blue".into() }
+fn default_header() -> String {
+    "Cyan".into()
+}
+fn default_accent() -> String {
+    "Magenta".into()
+}
+fn default_progress() -> String {
+    "Blue".into()
+}
+fn default_progress_bg() -> String {
+    "DarkGray".into()
+}
+fn default_success() -> String {
+    "Green".into()
+}
+fn default_error() -> String {
+    "Red".into()
+}
+fn default_warning() -> String {
+    "Yellow".into()
+}
+fn default_info() -> String {
+    "Cyan".into()
+}
+fn default_muted() -> String {
+    "DarkGray".into()
+}
+fn default_selected_bg() -> String {
+    "Blue".into()
+}
 
 impl Default for ThemeConfig {
     fn default() -> Self {
@@ -91,19 +111,38 @@ impl Default for Theme {
 }
 
 /// Parse color string → ratatui::Color
-/// Support: named colors (e.g. "Red", "DarkGray") and "#RRGGBB"
+/// Support: "Red", "Green", "#FF5733", "Rgb(255,87,51)"
 fn parse_color(s: &str) -> Color {
     let s = s.trim();
 
     // Hex format: #RRGGBB
-    // Only slice after checking the value is pure ASCII; byte slicing a
-    // non-ASCII string at the wrong offset panics.
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 && hex.is_ascii() {
+    // `is_ascii` wajib: string 7 byte berawalan '#' yang berisi karakter
+    // multibyte (mis. "#✓✓") akan membuat slicing byte [1..3] jatuh di
+    // tengah karakter dan PANIC saat startup hanya karena config tema.
+    if s.starts_with('#') && s.len() == 7 && s.is_ascii() {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[1..3], 16),
+            u8::from_str_radix(&s[3..5], 16),
+            u8::from_str_radix(&s[5..7], 16),
+        ) {
+            return Color::Rgb(r, g, b);
+        }
+    }
+
+    // Rgb format: Rgb(255,87,51) — didokumentasikan sejak lama tapi
+    // versi lama tidak pernah benar-benar mem-parsingnya (selalu jatuh
+    // ke fallback White).
+    let lower = s.to_lowercase();
+    if lower.starts_with("rgb(") && lower.ends_with(')') {
+        // Slice dari `lower` (prefixnya pasti ASCII "rgb("), bukan dari
+        // string asli yang batas bytenya bisa berbeda setelah lowercase.
+        let inner = &lower[4..lower.len() - 1];
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 3 {
             if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
+                parts[0].trim().parse(),
+                parts[1].trim().parse(),
+                parts[2].trim().parse(),
             ) {
                 return Color::Rgb(r, g, b);
             }
@@ -129,6 +168,53 @@ fn parse_color(s: &str) -> Color {
         "lightcyan" => Color::LightCyan,
         "white" => Color::White,
         "reset" => Color::Reset,
-        _ => Color::White, // fallback
+        _ => {
+            crate::diag::log(format!("⚠ Warna tidak dikenal '{s}', fallback ke White"));
+            Color::White
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_color, ThemeConfig};
+    use ratatui::style::Color;
+
+    #[test]
+    fn parses_named_colors_case_insensitively() {
+        assert_eq!(parse_color("Red"), Color::Red);
+        assert_eq!(parse_color("darkgray"), Color::DarkGray);
+        assert_eq!(parse_color("  LightBlue  "), Color::LightBlue);
+    }
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(parse_color("#FF5733"), Color::Rgb(255, 87, 51));
+        assert_eq!(parse_color("#000000"), Color::Rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn parses_rgb_function_notation() {
+        assert_eq!(parse_color("Rgb(255,87,51)"), Color::Rgb(255, 87, 51));
+        assert_eq!(parse_color("rgb(0, 128, 255)"), Color::Rgb(0, 128, 255));
+        assert_eq!(parse_color("rgb(999,0,0)"), Color::White);
+        assert_eq!(parse_color("rgb(1,2)"), Color::White);
+    }
+
+    #[test]
+    fn falls_back_to_white_on_garbage() {
+        assert_eq!(parse_color("not-a-color"), Color::White);
+        assert_eq!(parse_color("#GGHHII"), Color::White);
+        assert_eq!(parse_color("#FFF"), Color::White);
+        // 7 byte berawalan '#' tapi multibyte: harus fallback, bukan panic.
+        assert_eq!(parse_color("#✓✓"), Color::White);
+    }
+
+    #[test]
+    fn default_theme_has_no_reset_colors() {
+        let theme = ThemeConfig::default().to_theme();
+        assert_ne!(theme.header, Color::Reset);
+        assert_eq!(theme.success, Color::Green);
+        assert_eq!(theme.error, Color::Red);
     }
 }

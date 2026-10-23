@@ -1,0 +1,8 @@
+# Isi folder ini dibangkitkan oleh ../make-aur.sh dan TIDAK di-commit.
+#
+# Repo AUR adalah git repo terpisah (ssh://aur@aur.archlinux.org/dlm-git.git).
+# Kalau bundle-nya ikut di-commit ke repo aplikasi, akan ada dua salinan
+# PKGBUILD yang bisa saling berbeda tanpa ketahuan — dan yang di AUR itulah
+# yang benar-benar dipakai yay/paru.
+*
+!.gitignore

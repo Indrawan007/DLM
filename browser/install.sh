@@ -1,58 +1,88 @@
 #!/usr/bin/env bash
+# DLM — pemasang integrasi browser (native messaging host)
+# Bisa dijalankan dari direktori mana pun.
 set -euo pipefail
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
-DLM_DIR="$CONFIG_HOME/dlm"
-FF_DIR="$HOME/.mozilla/native-messaging-hosts"
-CHROME_DIR="$CONFIG_HOME/google-chrome/NativeMessagingHosts"
-CHROMIUM_DIR="$CONFIG_HOME/chromium/NativeMessagingHosts"
-HOST_PATH="$DLM_DIR/dlm-host.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DLM_DIR="$HOME/.config/dlm"
+HOST_PATH="$DLM_DIR/dlm-host.py"
+HOST_NAME="com.dlm.downloader"
 
-mkdir -p "$DLM_DIR" "$FF_DIR" "$CHROME_DIR" "$CHROMIUM_DIR"
-install -m 755 "$SCRIPT_DIR/dlm-host.sh" "$DLM_DIR/dlm-host.sh"
-install -m 755 "$SCRIPT_DIR/dlm-host.py" "$DLM_DIR/dlm-host.py"
+echo "==> Memasang DLM browser integration…"
 
-CHROME_ID=${DLM_CHROME_EXTENSION_ID:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
-if [[ ! "$CHROME_ID" =~ ^[a-p]{32}$ ]]; then
-    echo "DLM_CHROME_EXTENSION_ID harus berupa ID extension Chrome 32 karakter (a-p)." >&2
-    exit 2
+# 1. Python 3 wajib ada (dipakai oleh dlm-host.py, pengganti socat)
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "❌ python3 tidak ditemukan. Install dulu, contoh:"
+    echo "     sudo pacman -S python    # Arch"
+    echo "     sudo apt install python3 # Debian/Ubuntu"
+    exit 1
 fi
 
-python3 - \
-    "$SCRIPT_DIR/manifest.json" \
-    "$SCRIPT_DIR/manifest-firefox.json" \
-    "$HOST_PATH" \
-    "$CHROME_ID" \
-    "$FF_DIR" \
-    "$CHROME_DIR" \
-    "$CHROMIUM_DIR" <<'PY'
-import json
-import pathlib
-import sys
+# 2. Salin host script
+mkdir -p "$DLM_DIR"
+cp "$SCRIPT_DIR/dlm-host.py" "$HOST_PATH"
+chmod +x "$HOST_PATH"
+echo "  ✓ host script: $HOST_PATH"
 
-chrome_template, firefox_template, host_path, chrome_id, *directories = sys.argv[1:]
-host_path = str(pathlib.Path(host_path).resolve())
+# 3. Pasang native messaging manifest per browser.
+#    Placeholder @DLM_HOST_PATH@ diganti dengan path absolut (wajib,
+#    $HOME/relative path tidak diterima Chrome maupun Firefox).
+install_manifest() {
+    local target_dir="$1" template="$2"
+    if [ ! -f "$SCRIPT_DIR/$template" ]; then
+        echo "  ⚠ template $template tidak ditemukan, lewati"
+        return 0
+    fi
+    mkdir -p "$target_dir"
+    sed "s|@DLM_HOST_PATH@|$HOST_PATH|" "$SCRIPT_DIR/$template" \
+        > "$target_dir/$HOST_NAME.json"
+    echo "  ✓ $target_dir/$HOST_NAME.json"
+}
 
-chrome_manifest = json.loads(pathlib.Path(chrome_template).read_text(encoding="utf-8"))
-chrome_manifest["path"] = host_path
-chrome_manifest["allowed_origins"] = [f"chrome-extension://{chrome_id}/"]
+# Firefox — wajib allowed_extensions (bukan allowed_origins)
+install_manifest "$HOME/.mozilla/native-messaging-hosts" "native-host.firefox.json"
 
-firefox_manifest = json.loads(pathlib.Path(firefox_template).read_text(encoding="utf-8"))
-firefox_manifest["path"] = host_path
+# Chrome / Chromium — wajib allowed_origins berisi ID ekstensi
+install_manifest "$HOME/.config/google-chrome/NativeMessagingHosts" "native-host.chrome.json"
+install_manifest "$HOME/.config/chromium/NativeMessagingHosts" "native-host.chrome.json"
 
-for index, directory in enumerate(directories):
-    target = pathlib.Path(directory) / "com.dlm.downloader.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    manifest = firefox_manifest if index == 0 else chrome_manifest
-    target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    target.chmod(0o644)
-PY
+# Chromium-family lain — dipasang jika folder browser-nya ada, atau jika
+# di situ masih ada manifest DLM lama (basi) yang perlu diganti
+for cfg in \
+    "$HOME/.config/BraveSoftware/Brave-Browser" \
+    "$HOME/.config/microsoft-edge" \
+    "$HOME/.config/vivaldi" \
+    "$HOME/.config/thorium" \
+    "$HOME/.config/net.imput.helium" \
+    "$HOME/.config/Helium"; do
+    if [ -d "$cfg" ] || [ -f "$cfg/NativeMessagingHosts/$HOST_NAME.json" ]; then
+        install_manifest "$cfg/NativeMessagingHosts" "native-host.chrome.json"
+    fi
+done
 
-printf '\n✅ Integrasi native messaging DLM terpasang.\n'
-printf '\nLangkah berikutnya:\n'
-printf '  • Chrome/Chromium: load unpacked dari %s/extension, lalu salin ID extension.\n' "$SCRIPT_DIR"
-printf '    Jalankan ulang installer: DLM_CHROME_EXTENSION_ID=<ID> %s/install.sh\n' "$SCRIPT_DIR"
-printf '  • Firefox: load sementara %s/extension/firefox/manifest.json dari about:debugging.\n' "$SCRIPT_DIR"
-printf '  • Restart DLM dan browser setelah manifest host terpasang.\n'
-printf '  • Klik kanan tautan → Download with DLM.\n'
+# Argumen tambahan: config dir browser lain (mis. fork yang belum dikenal).
+# Lihat "Profile Path" di chrome://version, lalu pakai folder induknya.
+for cfg in "$@"; do
+    install_manifest "$cfg/NativeMessagingHosts" "native-host.chrome.json"
+done
+
+EXT_ID="$(grep -oE '[a-p]{32}' "$SCRIPT_DIR/native-host.chrome.json" | head -1)"
+
+echo ""
+echo "✅ DLM browser integration terpasang!"
+echo ""
+echo "Langkah selanjutnya — pasang ekstensi:"
+echo ""
+echo "  Chrome/Chromium/Brave/Edge/Helium:"
+echo "    1. Buka chrome://extensions → aktifkan Developer mode"
+echo "    2. Load unpacked → pilih folder: $SCRIPT_DIR/extension"
+echo "    3. ID ekstensi harus: $EXT_ID"
+echo "       (otomatis benar karena manifest.json punya \"key\" tetap)"
+echo ""
+echo "  Firefox:"
+echo "    1. Buka about:debugging#/runtime/this-firefox"
+echo "    2. Load Temporary Add-on… → pilih file:"
+echo "       $SCRIPT_DIR/extension/manifest.firefox.json"
+echo ""
+echo "Cara pakai: jalankan aplikasi DLM, lalu klik kanan link apa pun"
+echo "di browser → 'Download with DLM'."
