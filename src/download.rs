@@ -501,7 +501,7 @@ impl RateLimiter {
 
     /// Tunggu sampai `bytes` boleh dikirim menurut limit global.
     pub async fn acquire(&self, bytes: u64) {
-        if self.limit_bps == 0 || bytes == 0 {
+        if self.is_unlimited() || bytes == 0 {
             return;
         }
         let wait = {

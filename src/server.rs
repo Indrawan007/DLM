@@ -83,6 +83,7 @@ pub fn spawn_socket_server(tx: mpsc::Sender<Request>) -> Option<PathBuf> {
 /// perilakunya bisa diuji tanpa menyentuh environment proses. Sengaja TIDAK
 /// menulis file discovery: test tidak boleh menimpa `socket.path` milik DLM
 /// yang sedang benar-benar dipakai user.
+#[cfg(test)]
 pub fn serve_on(path: PathBuf, tx: mpsc::Sender<Request>) {
     match bind_socket(&path) {
         Ok(listener) => serve_with(listener, tx),

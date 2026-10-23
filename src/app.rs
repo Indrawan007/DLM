@@ -204,6 +204,15 @@ impl App {
 
         // Satu limiter untuk seluruh aplikasi (lihat catatan di RateLimiter).
         let limiter = Arc::new(RateLimiter::new(config.bandwidth_limit_bps()));
+        // Catat limit yang BENAR-BENAR berlaku (hasil konversi satuan config),
+        // bukan sekadar mengulang isi config: kalau user menulis 8 di
+        // `bandwidth_limit_mbps`, di log terlihat "8.0 MB/s".
+        if !limiter.is_unlimited() {
+            diag::log(format!(
+                "🚦 Bandwidth global dibatasi {}",
+                format_speed(limiter.limit_bps() as f64)
+            ));
+        }
 
         if config.clipboard_monitor {
             clipboard::spawn_clipboard_monitor(clip_tx);
@@ -606,10 +615,10 @@ impl App {
                             break;
                         }
                         let backoff = 2u64.pow(attempt);
+                        let detail = format!("{:#}", e);
                         diag::log(format!(
-                            "{}: {} — retry {}/{} dalam {backoff}s",
+                            "{}: {detail} — retry {}/{} dalam {backoff}s",
                             ui::truncate(&info.filename, 24),
-                            format!("{:#}", e),
                             attempt,
                             MAX_DOWNLOAD_RETRIES - 1
                         ));

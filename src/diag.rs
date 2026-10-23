@@ -30,7 +30,7 @@ fn buffer() -> &'static Mutex<VecDeque<String>> {
 /// Pesan multi-baris akan merusak layout footer yang tingginya satu baris.
 fn sanitize_line(message: &str) -> String {
     let flat: String = message.chars().take(MAX_LINE_LEN * 4).collect();
-    let flat = flat.replace('\n', " ").replace('\r', " ");
+    let flat = flat.replace(['\n', '\r'], " ");
     flat.trim().chars().take(MAX_LINE_LEN).collect()
 }
 
