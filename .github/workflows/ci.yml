@@ -145,3 +145,17 @@ jobs:
         run: |
           bash -n browser/install.sh
           bash -n hyprland/dlm.sh
+          bash -n tests/version_check.sh
+
+  version:
+    name: Konsistensi versi (SemVer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Menjaga standar penomoran versi: Cargo.toml adalah sumber kebenaran,
+      # Cargo.lock (CI build pakai --locked) dan kedua manifest ekstensi harus
+      # sama, kode Rust tidak boleh hardcode nomor versi, dan setiap versi wajib
+      # punya entri di CHANGELOG.md.
+      - name: Cek versi seragam di semua tempat
+        run: bash tests/version_check.sh

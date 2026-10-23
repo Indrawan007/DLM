@@ -80,7 +80,7 @@ fn default_download_dir() -> String {
 fn default_max_concurrent() -> usize { 2 }
 fn default_num_chunks() -> usize { 4 }
 fn default_true() -> bool { true }
-fn default_user_agent() -> String { "dlm/0.6".to_string() }
+fn default_user_agent() -> String { format!("dlm/{}", crate::VERSION) }
 
 impl Default for Config {
     fn default() -> Self {
@@ -161,7 +161,8 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let content = format!(
-            "# DLM v0.6 Configuration\n\n{}",
+            "# DLM v{} Configuration\n\n{}",
+            crate::VERSION,
             toml::to_string_pretty(self)?
         );
         std::fs::write(&config_path, content)?;
@@ -261,7 +262,9 @@ mod tests {
         c.user_agent = "".into();
         c.sanitize();
         assert!(!c.download_dir.trim().is_empty());
-        assert_eq!(c.user_agent, "dlm/0.6");
+        // Versi tidak ditulis di sini: assertion ini ikut benar sendiri
+        // setiap kali versi di Cargo.toml dinaikkan.
+        assert_eq!(c.user_agent, format!("dlm/{}", crate::VERSION));
     }
 
     #[test]

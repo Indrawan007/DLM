@@ -1,0 +1,111 @@
+# Changelog
+
+Semua perubahan penting pada proyek ini dicatat di file ini.
+
+Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/),
+dan penomoran versi mengikuti [Semantic Versioning](https://semver.org/lang/id/)
+(`MAJOR.MINOR.PATCH`). Lihat bagian [Versi](README.md#versi) di README untuk
+aturan menaikkan versi dan checklist rilisnya.
+
+Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
+
+## [0.7.0] - 2026-10-23
+
+Rilis perbaikan hasil audit kode menyeluruh: 18 temuan (keandalan unduhan,
+TUI, keamanan, dokumentasi) diperbaiki, dan jumlah test naik dari 43 menjadi 76.
+
+### Added
+
+- **Retry otomatis kegagalan sementara.** Jaringan putus di tengah stream atau
+  server sibuk (408/425/429/5xx) dicoba ulang sampai 3 kali dengan backoff `2^n`
+  detik. Tidur backoff-nya bisa dibatalkan, jadi tombol pause tetap responsif,
+  dan unduhan selalu dilanjutkan dari part file yang sudah ada di disk — tidak
+  ada byte yang diunduh ulang. Klasifikasi error memakai tipe `TransientError`,
+  bukan mencocokkan teks pesan, supaya keputusan retry tidak rusak saat wording
+  error diubah.
+- **Log diagnostik di dalam aplikasi** (`src/diag.rs`, baru). Semua pesan dari
+  task latar ditampung ring buffer 80 baris, ditampilkan sebagai satu baris
+  ticker di footer, dan bisa dibaca lengkap lewat overlay **`[l] Log`**.
+- **Penerusan `Referer` end-to-end**: halaman asal link dikirim ekstensi browser
+  (`info.pageUrl`) → native host → socket → probe & setiap chunk → database.
+  Situs dengan proteksi hotlink yang menolak request tanpa `Referer` kini bisa
+  diunduh. Nilai non-`http(s)` (mis. `about:blank`) dibuang.
+- **Bracketed paste dan kursor yang bisa digeser** di dialog tambah URL:
+  `←` `→` `Home` `End` `Delete` `Ctrl+U`. Paste teks panjang mengambil token
+  http(s) pertama, dan input dibatasi 2048 char pada batas char yang sah.
+- **Persisten penyebab kegagalan**: kolom `error_msg` disimpan ke SQLite dan
+  ditampilkan lagi setelah aplikasi dimatikan-nyalakan.
+- **`dlm --version` / `dlm -V`** mencetak versi lalu keluar tanpa menyentuh
+  terminal (aman dipanggil dari script).
+- **Auto-upgrade skema database** lewat `ALTER TABLE` (kolom `error_msg` dan
+  `referer`), jadi DB lama dari 0.6.0 tetap bisa dipakai.
+- **`tests/version_check.sh`** + job CI "Konsistensi versi": menjaga nomor versi
+  tetap sama di `Cargo.toml`, `Cargo.lock`, dan kedua manifest ekstensi, serta
+  melarang versi hardcode di kode Rust.
+
+### Changed
+
+- **Batas bandwidth sekarang global.** Satu `Arc<RateLimiter>` (token bucket)
+  dibagi semua task. Sebelumnya setiap task mendapat limit penuh, sehingga
+  `max_concurrent = 2` dengan `bandwidth_limit_mbps = 8` bisa memakai 16 Mbps —
+  dua kali yang dijanjikan config.
+- **Dukungan Range juga disimpulkan dari respons 206**, bukan hanya dari header
+  `Accept-Ranges`. Banyak server mendukung Range tanpa mengirim header itu di
+  respons HEAD; sebelumnya unduhan seperti itu selamanya jatuh ke single-stream.
+- **Progress tidak anjlok lagi saat resume/retry.** `chunk_progress` di-seed dari
+  ukuran part file yang benar-benar ada di disk (di-clamp ke ukuran chunk), bukan
+  dinolkan — dulu bar progres sempat jatuh ke ~1/n lalu naik kembali.
+- **Redirect diselesaikan satu kali** saat probe; URL final dipakai semua chunk.
+  URL final tidak dipersisten (URL bertoken sekali-pakai bisa kedaluwarsa) dan
+  dibersihkan saat retry manual.
+- **Bagian `[hyprland]` di config benar-benar dihormati**: `float_window`,
+  `workspace`, `window_size`, dan `center` kini dipakai `setup_hyprland`, dan
+  `Config::sanitize` memulihkan default untuk nilai kosong. Sebelumnya seluruh
+  bagian itu adalah config mati.
+- **Kolom daftar sejajar untuk teks lebar.** `display_width()` / `fit_width()`
+  menghitung lebar tampilan (CJK dan emoji dihitung 2 sel, combining mark 0 sel)
+  menggantikan `truncate(&nama, 29)` + `{:<30}` yang menghitung jumlah char.
+- **Socket hanya di path milik user**: `$XDG_RUNTIME_DIR/dlm.sock`, fallback
+  `~/.cache/dlm.sock` (folder 0700), override lewat `DLM_SOCKET_PATH`, dan file
+  penemuan `~/.config/dlm/socket.path`.
+- **`cargo fmt --check` dilaporkan apa adanya** (non-blocking, potongan diff-nya
+  ditempel ke laporan CI) dan README kini menyebut gate CI yang sebenarnya:
+  clippy, test, build release, browser integration, dan konsistensi versi.
+- Semua string versi (header TUI, komentar file config, User-Agent HTTP default
+  `dlm/<versi>`) diturunkan dari `crate::VERSION` (`env!("CARGO_PKG_VERSION")`),
+  jadi menaikkan versi cukup mengubah satu baris di `Cargo.toml`.
+
+### Fixed
+
+- **Daftar unduhan bisa discroll.** Item yang dipilih tidak pernah terlihat kalau
+  riwayat lebih panjang daripada panel — TUI terasa macet walau navigasinya jalan.
+  Sekarang viewport mengikuti seleksi (`ListState` offset) dengan indikator
+  `↕ / ↑ / ↓` di judul panel.
+- **Hasil unduhan tidak hilang saat listrik mati.** `fsync` file sebelum rename
+  dan `fsync` direktori sesudahnya, di jalur single-stream maupun merge chunk.
+- **Instance kedua tidak lagi mengambil alih socket.** Kalau path socket masih
+  bisa di-connect, instance baru mengalah dan mencatatnya di log; hanya pemilik
+  socket yang menghapusnya saat keluar. Sebelumnya instance kedua merebut path,
+  membuat instance pertama tidak terjangkau browser, lalu menghapus file
+  discovery milik instance pertama saat ia keluar.
+- **Baca socket dibatasi.** `BufReader::take(8192)` di dalam timeout 10 detik —
+  sebelumnya satu klien nakal bisa mengirim data tanpa newline dan memaksa
+  alokasi memori tak terbatas.
+- **Dependency `bytes` yang tidak terpakai dihapus** dari `Cargo.toml` dan
+  `Cargo.lock`.
+- **README dikoreksi**: path socket (dulu menyebut `/tmp/dlm.sock`), daftar
+  keybinding (termasuk `[l]` dan tombol dialog tambah URL), bagian `[theme]` dan
+  `[hyprland]` yang sebelumnya tidak terdokumentasi, semantik bandwidth global,
+  dan perilaku single-instance.
+
+### Security
+
+- Path socket `/tmp/dlm.sock` yang world-writable dibuang (permukaan serangan
+  symlink: user lain bisa menautkan path itu ke file korban atau menyamar sebagai
+  socket DLM). Penghapusan socket basi juga didahului pemeriksaan symlink.
+- Penerusan **cookie sengaja tidak diikutkan** dalam rilis ini: itu memerlukan
+  permission `cookies` + host permission `<all_urls>` pada ekstensi dan
+  menyimpan cookie sesi user sebagai plaintext di SQLite. `Referer` sudah
+  menutup kasus proteksi hotlink yang paling umum.
+
+[0.7.0]: https://github.com/Indrawan007/DLM/compare/80f04a5...v0.7.0

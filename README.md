@@ -17,6 +17,7 @@ Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 ```sh
 cargo build --release
 ./target/release/dlm
+./target/release/dlm --version   # cetak versi, tanpa membuka TUI
 ```
 
 ## Tombol
@@ -52,7 +53,7 @@ notifications = true
 clipboard_monitor = true # pantau clipboard
 clipboard_auto_add = false # true = URL hasil copy langsung masuk antrian
 socket_server = true     # socket untuk ekstensi browser
-user_agent = "dlm/0.6"
+user_agent = "dlm/0.7.0" # default-nya mengikuti versi aplikasi
 
 [theme]
 header = "Cyan"          # nama warna, "#RRGGBB", atau "Rgb(255,87,51)"
@@ -128,12 +129,51 @@ python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
 (environment `DLM_SOCKET_PATH` dan buffer log diagnostik).
 
 CI (`.github/workflows/ci.yml`) menjalankan `cargo test`, `cargo clippy
--D warnings`, build release, plus pemeriksaan integrasi browser (Python
+-D warnings`, build release, pemeriksaan integrasi browser (Python
 compile + E2E native host, `node --check`, validasi JSON manifest, dan
-`bash -n` untuk skrip shell). `cargo fmt --check` ikut dijalankan tapi
-**tidak memblokir** — hasilnya dilaporkan sebagai jumlah blok diff dan
-potongan diff-nya dilampirkan di laporan CI, jadi perapian format bisa
-dilakukan bertahap tanpa membuat build merah.
+`bash -n` untuk skrip shell), serta `tests/version_check.sh` untuk
+konsistensi versi. `cargo fmt --check` ikut dijalankan tapi **tidak
+memblokir** — hasilnya dilaporkan sebagai jumlah blok diff dan potongan
+diff-nya dilampirkan di laporan CI, jadi perapian format bisa dilakukan
+bertahap tanpa membuat build merah.
 
 Laporan lengkap tiap run diposting sebagai komentar commit dan diunggah
 sebagai artifact `rust-check-report`.
+
+## Versi
+
+Penomoran versi mengikuti [Semantic Versioning 2.0.0](https://semver.org/lang/id/):
+`MAJOR.MINOR.PATCH`.
+
+| Bagian | Dinaikkan kalau | Contoh |
+| --- | --- | --- |
+| `PATCH` | perbaikan bug yang kompatibel ke belakang | `0.7.0` → `0.7.1` |
+| `MINOR` | ada fitur baru / perubahan perilaku yang kompatibel ke belakang | `0.7.0` → `0.8.0` |
+| `MAJOR` | ada perubahan yang merusak: format config, skema DB tanpa migrasi, argumen CLI, atau protokol socket | `0.7.0` → `1.0.0` |
+
+Selama `MAJOR` masih `0` (fase pengembangan awal), aturan yang sama dipakai
+satu tingkat lebih longgar sesuai anjuran SemVer: fitur baru menaikkan `MINOR`,
+perbaikan bug menaikkan `PATCH`. Menambah field opsional ke skema DB **tidak**
+termasuk breaking selama migrasinya otomatis (`ALTER TABLE`), seperti yang
+dilakukan `src/db.rs`.
+
+**Setiap update atau perbaikan bug wajib menaikkan versi** dan mencatat isinya.
+Checklist-nya:
+
+1. Naikkan `version` di `Cargo.toml` — ini sumber kebenarannya.
+2. Samakan `Cargo.lock` (jalankan `cargo update -p dlm --precise <versi>`, atau
+   build sekali supaya Cargo yang menulisnya). CI memakai `--locked`, jadi kalau
+   lupa, build langsung merah.
+3. Samakan `version` di `browser/extension/manifest.json` dan
+   `browser/extension/manifest.firefox.json`.
+4. Tambah entri `## [<versi>] - <tanggal>` di `CHANGELOG.md` (format
+   [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/): `Added`,
+   `Changed`, `Fixed`, `Security`).
+5. Jalankan `bash tests/version_check.sh` — CI menjalankan skrip yang sama.
+
+Kode Rust tidak boleh menulis nomor versi secara hardcode. Header TUI, komentar
+file config yang dibuat aplikasi, dan User-Agent default (`dlm/<versi>`) semuanya
+memakai `crate::VERSION` (`env!("CARGO_PKG_VERSION")`), jadi langkah 1 sudah
+otomatis mengubah ketiganya; `version_check.sh` menolak literal seperti
+`"DLM v0.6"` atau `"dlm/0.6"` di `src/*.rs` supaya tidak muncul versi yang
+berbeda-beda di dalam satu build.

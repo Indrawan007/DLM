@@ -34,7 +34,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     } else { String::new() };
 
     frame.render_widget(
-        Paragraph::new(format!("  ⬇  DLM v0.6  [{} active/{} max{}]", active, app.config.max_concurrent, bw))
+        Paragraph::new(format!("  ⬇  DLM v{}  [{} active/{} max{}]", crate::VERSION, active, app.config.max_concurrent, bw))
             .style(Style::default().fg(t.header).add_modifier(Modifier::BOLD))
             .block(Block::default().borders(Borders::ALL)),
         area,

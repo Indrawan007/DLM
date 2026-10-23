@@ -12,8 +12,27 @@ mod ui;
 
 use anyhow::Result;
 
+/// Versi aplikasi.
+///
+/// Satu-satunya sumber kebenaran adalah `version` di `Cargo.toml` — dibaca saat
+/// compile lewat `env!`. Header TUI, komentar file config, dan User-Agent HTTP
+/// semuanya memakai konstanta ini, jadi menaikkan versi cukup mengubah satu
+/// baris di `Cargo.toml` (plus manifest ekstensi, yang dijaga `tests/version_check.sh`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `dlm --version` / `dlm -V` mencetak versi lalu keluar tanpa menyentuh
+    // terminal (tanpa raw mode / alternate screen), jadi aman dipanggil dari
+    // script atau `dlm --version | head -1`.
+    if std::env::args()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "--version" | "-V"))
+    {
+        println!("dlm {}", VERSION);
+        return Ok(());
+    }
+
     let mut app = app::App::new()?;
     app.run().await?;
     Ok(())
