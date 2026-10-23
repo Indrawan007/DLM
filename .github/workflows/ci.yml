@@ -159,3 +159,35 @@ jobs:
       # punya entri di CHANGELOG.md.
       - name: Cek versi seragam di semua tempat
         run: bash tests/version_check.sh
+
+  # Job manual: merapikan format dengan rustfmt sungguhan lalu mengunggah
+  # hasilnya sebagai artifact. Berguna di lingkungan pengembangan yang tidak
+  # punya toolchain Rust — jalankan lewat `gh workflow run CI`, unduh artifact
+  # `formatted-src`, lalu timpa file lokal. Tidak jalan pada push/PR.
+  fmt-fix:
+    name: Hasilkan src terformat (artifact, manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --all
+        run: |
+          cargo fmt --all
+          git --no-pager diff --stat
+          echo "--- sisa diff setelah fmt (harus kosong) ---"
+          cargo fmt --all --check
+
+      - name: Bungkus hasil
+        run: tar czf formatted-src.tar.gz src
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formatted-src
+          path: formatted-src.tar.gz
