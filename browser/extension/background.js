@@ -21,7 +21,7 @@ try { ensureMenu(); } catch (_) {}
 
 chrome.contextMenus.onClicked.addListener((info) => {
     if (info.menuItemId === MENU_ID && info.linkUrl) {
-        sendToDLM(info.linkUrl);
+        sendToDLM(info.linkUrl, info.pageUrl);
     }
 });
 
@@ -35,8 +35,16 @@ chrome.contextMenus.onClicked.addListener((info) => {
 //     }
 // });
 
-function sendToDLM(url) {
-    chrome.runtime.sendNativeMessage(NATIVE_HOST, { url: url }, (response) => {
+function sendToDLM(url, referer) {
+    const message = { url: url };
+    // pageUrl = halaman tempat link diklik. DLM meneruskannya sebagai header
+    // Referer, karena banyak situs menolak request tanpa itu (hotlink
+    // protection) dengan 403 walau URL-nya sah. Hanya http(s) yang dikirim;
+    // pageUrl seperti about:blank atau chrome-extension:// tidak berguna.
+    if (referer && /^https?:\/\//i.test(referer)) {
+        message.referer = referer;
+    }
+    chrome.runtime.sendNativeMessage(NATIVE_HOST, message, (response) => {
         if (chrome.runtime.lastError) {
             // Host tidak terinstall, manifest salah, atau koneksi putus
             console.error("DLM:", chrome.runtime.lastError.message);

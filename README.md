@@ -2,14 +2,15 @@
 
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
-- Multi-connection per file (HTTP `Range`), otomatis turun ke single-stream kalau server tidak mendukung.
+- Multi-connection per file (HTTP `Range`), otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
 - Resume setelah pause/restart (part file `.part.N`). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
+- Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari part file, bukan dari nol.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
-- Antrian unduhan dengan batas konkurensi + pembatas bandwidth.
-- Persisten di SQLite — riwayat unduhan tetap ada setelah aplikasi ditutup.
-- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging.
+- Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
+- Persisten di SQLite — riwayat unduhan (termasuk alasan kegagalan) tetap ada setelah aplikasi ditutup.
+- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging, lengkap dengan `Referer` halaman asal link.
 - Monitor clipboard (Wayland, `wl-paste --watch`).
-- Notifikasi desktop, statistik, dan tema yang bisa dikonfigurasi.
+- Notifikasi desktop, statistik, tema yang bisa dikonfigurasi, dan log diagnostik in-app (`l`).
 
 ## Build & jalankan
 
@@ -23,14 +24,20 @@ cargo build --release
 | Tombol | Fungsi |
 | --- | --- |
 | `a` | Tambah URL |
-| `↑` `↓` / `k` `j` | Pindah pilihan |
+| `↑` `↓` / `k` `j` | Pindah pilihan (daftar ikut scroll) |
 | `p` | Pause / lanjutkan |
 | `r` | Ulangi unduhan yang gagal |
 | `d` | Hapus item terpilih |
 | `c` | Bersihkan item selesai dari daftar (file di disk tetap ada) |
 | `s` | Statistik |
+| `l` | Log diagnostik (pengganti pesan yang dulu dicetak ke stderr) |
 | `i` | Info konfigurasi |
-| `q` / `Esc` | Keluar |
+| `q` / `Esc` / `Ctrl+C` | Keluar |
+
+Di dalam dialog **Add URL**: `←` `→` `Home` `End` memindahkan kursor, `Delete`
+menghapus char di kanan kursor, `Ctrl+U` mengosongkan input, dan paste dari
+clipboard didukung (bracketed paste — URL panjang masuk sebagai satu event,
+bukan rentetan ketikan).
 
 ## Konfigurasi
 
@@ -40,18 +47,33 @@ cargo build --release
 download_dir = "~/Downloads/dlm"
 max_concurrent = 2       # minimal 1; nilai 0 otomatis diperbaiki
 num_chunks = 4           # dibatasi 1..=32
-bandwidth_limit_mbps = 0 # 0 = tanpa batas
+bandwidth_limit_mbps = 0 # 0 = tanpa batas; berlaku untuk TOTAL semua unduhan
 notifications = true
 clipboard_monitor = true # pantau clipboard
 clipboard_auto_add = false # true = URL hasil copy langsung masuk antrian
 socket_server = true     # socket untuk ekstensi browser
 user_agent = "dlm/0.6"
+
+[theme]
+header = "Cyan"          # nama warna, "#RRGGBB", atau "Rgb(255,87,51)"
+success = "Green"
+error = "Red"
+# ... lihat config.toml yang dibuat otomatis untuk kunci lengkapnya
+
+[hyprland]
+enabled = false          # true = terapkan window rule saat DLM dimulai
+workspace = "special:dlm"
+float_window = true
+window_size = "900 550"
 ```
 
-Nilai yang tidak masuk akal (mis. `max_concurrent = 0`) dikoreksi otomatis saat
-load, supaya antrian tidak pernah macet.
+Nilai yang tidak masuk akal (mis. `max_concurrent = 0`, atau `workspace`
+kosong) dikoreksi otomatis saat load lalu koreksinya disimpan kembali, supaya
+antrian tidak pernah macet dan file config tidak terus salah tiap restart.
 
-Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`.
+Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`. Skema lama di-upgrade
+otomatis saat start (kolom baru ditambahkan lewat `ALTER TABLE`), jadi riwayat
+tidak hilang setelah upgrade.
 
 ## Integrasi browser
 
@@ -68,9 +90,20 @@ Setelah itu load ekstensinya:
 
 Cara pakai: jalankan DLM, lalu klik kanan link di browser → **Download with DLM**.
 
-Alurnya: ekstensi → native messaging (stdio) → `dlm-host.py` → Unix socket
-(`~/.cache/dlm.sock`, path sebenarnya dicatat di `~/.config/dlm/socket.path`) →
-TUI DLM.
+Alurnya: ekstensi → native messaging (stdio) → `dlm-host.py` → Unix socket →
+TUI DLM. Lokasi socket-nya `$XDG_RUNTIME_DIR/dlm.sock` (mis.
+`/run/user/1000/dlm.sock`), fallback ke `~/.cache/dlm.sock`; path yang
+sebenarnya dipakai selalu dicatat di `~/.config/dlm/socket.path` dan dibaca
+oleh native host, jadi perbedaan environment XDG antara browser dan terminal
+tidak masalah. Override manual: `DLM_SOCKET_PATH=/path/dlm.sock`.
+
+Ekstensi juga mengirim halaman asal link (`pageUrl`), dan DLM meneruskannya
+sebagai header `Referer` pada probe maupun setiap request chunk — ini yang
+membuat link dari situs dengan hotlink protection tidak langsung kena `403`.
+
+Kalau DLM sudah berjalan di sesi yang sama, instance kedua tidak akan merebut
+socket-nya (socket yang masih hidup dideteksi dulu, instance kedua mengalah dan
+mencatatnya di log `[l]`).
 
 ## Hyprland
 
@@ -87,10 +120,20 @@ diganti lewat variabel `DLM_TERMINAL`.
 ## Pengembangan
 
 ```sh
-cargo test                       # unit test Rust
+cargo test -- --test-threads=1   # unit test Rust
 python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
 ```
 
-CI (`.github/workflows/ci.yml`) menjalankan `cargo fmt --check`,
-`cargo clippy -D warnings`, `cargo test`, build release, plus pemeriksaan
-integrasi browser.
+`--test-threads=1` dipakai karena beberapa test menyentuh proses global
+(environment `DLM_SOCKET_PATH` dan buffer log diagnostik).
+
+CI (`.github/workflows/ci.yml`) menjalankan `cargo test`, `cargo clippy
+-D warnings`, build release, plus pemeriksaan integrasi browser (Python
+compile + E2E native host, `node --check`, validasi JSON manifest, dan
+`bash -n` untuk skrip shell). `cargo fmt --check` ikut dijalankan tapi
+**tidak memblokir** — hasilnya dilaporkan sebagai jumlah blok diff dan
+potongan diff-nya dilampirkan di laporan CI, jadi perapian format bisa
+dilakukan bertahap tanpa membuat build merah.
+
+Laporan lengkap tiap run diposting sebagai komentar commit dan diunggah
+sebagai artifact `rust-check-report`.

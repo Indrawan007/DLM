@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex};
@@ -15,12 +15,17 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub struct FileInfo {
+    /// URL yang benar-benar dipakai untuk request. Setelah probe, ini adalah
+    /// URL FINAL hasil redirect — bukan URL asli yang user berikan.
     pub url: String,
     pub filename: String,
     pub filename_from_content_disposition: bool,
     pub filename_from_url_query: bool,
     pub total_size: u64,
     pub accept_ranges: bool,
+    /// Halaman asal link (dikirim ekstensi browser). Banyak situs menolak
+    /// request tanpa `Referer` (hotlink protection) dengan 403.
+    pub referer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,11 +55,12 @@ pub enum DownloadEvent {
 pub struct Downloader {
     client: Client,
     num_chunks: usize,
-    speed_limit_bps: u64, // 0 = unlimited
+    /// Pembatas bandwidth GLOBAL, dibagi dengan semua unduhan aktif.
+    limiter: Arc<RateLimiter>,
 }
 
 impl Downloader {
-    pub fn new(num_chunks: usize, speed_limit_bps: u64, user_agent: &str) -> Result<Self> {
+    pub fn new(num_chunks: usize, limiter: Arc<RateLimiter>, user_agent: &str) -> Result<Self> {
         let client = Client::builder()
             .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -70,37 +76,45 @@ impl Downloader {
         Ok(Self {
             client,
             num_chunks,
-            speed_limit_bps,
+            limiter,
         })
     }
 
-    pub async fn probe(&self, url: &str) -> Result<FileInfo> {
+    /// Probe metadata file. `referer` diteruskan sebagai header `Referer`
+    /// kalau link datang dari browser.
+    pub async fn probe(&self, url: &str, referer: Option<&str>) -> Result<FileInfo> {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match self
-                .client
-                .head(url)
+            match with_referer(self.client.head(url), referer)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     let mut head_info = file_info_from_response(
-                        url,
                         &resp,
                         &fallback_filename,
                         fallback_from_query,
+                        referer,
                     );
-                    if head_info.filename_from_content_disposition || head_info.filename_from_url_query {
+                    let filename_is_authoritative = head_info.filename_from_content_disposition
+                        || head_info.filename_from_url_query;
+                    // HEAD yang sudah memberi nama pasti DAN sudah terbukti
+                    // mendukung Range tidak butuh request kedua.
+                    if filename_is_authoritative && head_info.accept_ranges {
                         return Ok(head_info);
                     }
 
                     // Some servers omit Content-Disposition on HEAD but include it
-                    // on GET. Read response headers only; the response body is dropped.
-                    if let Ok(get_info) = self
-                        .probe_via_get(url, &fallback_filename, fallback_from_query)
-                        .await
+                    // on GET. Banyak juga yang mendukung Range (membalas 206)
+                    // tanpa mengirim header Accept-Ranges di HEAD — tanpa
+                    // probe kedua, unduhan seperti itu selamanya jatuh ke
+                    // single-stream. Read response headers only; the response
+                    // body is dropped.
+                    if let Ok(get_info) =
+                        self.probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                            .await
                     {
                         if get_info.filename_from_content_disposition {
                             return Ok(get_info);
@@ -111,14 +125,25 @@ impl Downloader {
                             head_info.total_size = get_info.total_size;
                         }
                         head_info.accept_ranges |= get_info.accept_ranges;
+                        // URL final dari GET lebih bisa dipercaya untuk
+                        // request chunk berikutnya (lihat catatan resolved URL).
+                        head_info.url = get_info.url;
                     }
                     return Ok(head_info);
                 }
-                Ok(_) => return self.probe_via_get(url, &fallback_filename, fallback_from_query).await,
+                Ok(_) => {
+                    return self
+                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .await
+                }
                 Err(_) if attempt < 3 => {
                     tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
                 }
-                Err(_) => return self.probe_via_get(url, &fallback_filename, fallback_from_query).await,
+                Err(_) => {
+                    return self
+                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .await
+                }
             }
         }
         anyhow::bail!("Probe gagal")
@@ -129,15 +154,13 @@ impl Downloader {
         url: &str,
         fallback_filename: &str,
         fallback_from_query: bool,
+        referer: Option<&str>,
     ) -> Result<FileInfo> {
         // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
         // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
         // koneksi yang dibuang di tengah jalan tetap menyedot bandwidth user
         // sampai reqwest menutupnya.
-        let resp = self
-            .client
-            .get(url)
-            .header("Range", "bytes=0-0")
+        let resp = with_referer(self.client.get(url).header("Range", "bytes=0-0"), referer)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
@@ -156,7 +179,7 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let mut info = file_info_from_response(url, &resp, fallback_filename, fallback_from_query);
+        let mut info = file_info_from_response(&resp, fallback_filename, fallback_from_query, referer);
         if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
             // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
@@ -211,16 +234,19 @@ impl Downloader {
         }
 
         let requested_range = existing > 0 && info.accept_ranges;
+        let request = with_referer(self.client.get(&info.url), info.referer.as_deref());
         let resp = if requested_range {
-            self.client.get(&info.url)
-                .header("Range", format!("bytes={}-", existing))
-                .send().await?
+            request.header("Range", format!("bytes={}-", existing)).send().await?
         } else {
-            self.client.get(&info.url).send().await?
+            request.send().await?
         };
 
         if !resp.status().is_success() {
-            anyhow::bail!("HTTP {}", resp.status());
+            let status = resp.status();
+            if is_retryable_status(status) {
+                return Err(transient(format!("HTTP {status}")));
+            }
+            anyhow::bail!("HTTP {status}");
         }
 
         // Server membalas 206 tapi untuk range yang BERBEDA dari yang kita
@@ -250,9 +276,6 @@ impl Downloader {
 
         let mut stream = resp.bytes_stream();
         let mut downloaded = resume_from;
-        let limit = self.speed_limit_bps;
-        let mut window_start = Instant::now();
-        let mut window_bytes: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
             if cancel.is_cancelled() {
@@ -272,12 +295,9 @@ impl Downloader {
                     info.total_size
                 );
             }
-            window_bytes += len;
 
-            // ★ Bandwidth limiter
-            if limit > 0 {
-                throttle(&mut window_start, &mut window_bytes, limit).await;
-            }
+            // ★ Bandwidth limiter global (dibagi dengan semua unduhan aktif)
+            self.limiter.acquire(len).await;
 
             tx.send(DownloadEvent::ChunkProgress {
                 task_id: task_id.to_string(), chunk_index: 0, downloaded,
@@ -291,14 +311,20 @@ impl Downloader {
         // file terpotong di-rename dan ditandai Completed. Part file
         // dibiarkan di disk agar retry bisa resume dari titik ini.
         if info.total_size > 0 && downloaded != info.total_size {
-            anyhow::bail!(
+            return Err(transient(format!(
                 "Unduhan terputus: baru {} dari {} byte",
                 downloaded,
                 info.total_size
-            );
+            )));
         }
 
+        // fsync SEBELUM rename: tanpa ini rename bisa tercatat di jurnal
+        // lebih dulu daripada isi file, dan mati listrik sesaat sesudahnya
+        // meninggalkan file final berukuran 0 byte.
+        sync_file(&file).await?;
+        drop(file);
         tokio::fs::rename(&part_path, output_path).await?;
+        sync_dir(output_path).await;
         tx.send(DownloadEvent::Completed { task_id: task_id.to_string() }).await.ok();
         Ok(())
     }
@@ -315,17 +341,7 @@ impl Downloader {
         let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
         let mut handles = Vec::new();
 
-        // ★ Bandwidth limit per-chunk = total / num_chunks, sisa dibagi rata ke chunk awal
-        // Sebelumnya `total/num_chunks` integer division → remainder hilang (mis. 10_000_001/4=2_500_000*4=10_000_000 sisa 1 hilang)
-        let per_chunk_limits: Vec<u64> = if self.speed_limit_bps > 0 {
-            let base = self.speed_limit_bps / num_chunks as u64;
-            let rem = self.speed_limit_bps % num_chunks as u64;
-            (0..num_chunks).map(|i| if (i as u64) < rem { base + 1 } else { base }).collect()
-        } else {
-            vec![0; num_chunks]
-        };
-
-        for (idx, chunk) in chunks.iter().enumerate() {
+        for chunk in chunks.iter() {
             let client = self.client.clone();
             let url = info.url.clone();
             let chunk = chunk.clone();
@@ -335,7 +351,11 @@ impl Downloader {
                 tx: tx.clone(),
                 cancel: cancel.clone(),
                 task_id: task_id.to_string(),
-                speed_limit_bps: per_chunk_limits[idx],
+                // Satu limiter yang sama untuk SEMUA chunk dan SEMUA task:
+                // limit di config berlaku untuk total bandwidth aplikasi,
+                // bukan per-unduhan.
+                limiter: Arc::clone(&self.limiter),
+                referer: info.referer.clone(),
             };
 
             handles.push(tokio::spawn(async move {
@@ -419,36 +439,123 @@ fn chunk_plan(total_size: u64, num_chunks: usize) -> Vec<ChunkInfo> {
 }
 
 // ═══════════════════════════════════════════
-//  ★ BANDWIDTH THROTTLE
+//  ★ BANDWIDTH LIMITER (TOKEN BUCKET GLOBAL)
 // ═══════════════════════════════════════════
 
-/// Simple window-based rate limiter.
-/// Jika bytes dalam window melebihi limit, sleep sisa waktu window.
-/// Versi lama reset `window_bytes=0` → kelebihan burst hilang; sekarang sisa di-carry.
-async fn throttle(window_start: &mut Instant, window_bytes: &mut u64, limit_bps: u64) {
-    if limit_bps == 0 {
-        return;
-    }
+/// Kredit burst maksimum, dalam detik dari limit. Setengah detik cukup untuk
+/// menyerap read jaringan yang datang bergelombang tanpa melewati limit.
+const BURST_SECS: f64 = 0.5;
 
-    let window_secs = 0.5; // 500ms window
-    let max_bytes_per_window = (limit_bps as f64 * window_secs) as u64;
-    if max_bytes_per_window == 0 {
-        return;
-    }
+/// Tidur maksimum per pengambilan token. Dibatasi supaya worker tetap sering
+/// memeriksa `CancellationToken` walau limitnya sangat kecil.
+const MAX_SLEEP_SECS: f64 = 5.0;
 
-    if *window_bytes >= max_bytes_per_window {
-        let elapsed = window_start.elapsed().as_secs_f64();
-        let expected = *window_bytes as f64 / limit_bps as f64;
-        if expected > elapsed {
-            let sleep_dur = std::time::Duration::from_secs_f64(expected - elapsed);
-            tokio::time::sleep(sleep_dur).await;
+/// Pembatas bandwidth token-bucket yang DIBAGI oleh semua unduhan aktif.
+///
+/// Versi lama memberi setiap task `bandwidth_limit_bps()` penuh (lalu
+/// memecahnya per-chunk di dalam task itu saja). Akibatnya dengan
+/// `max_concurrent = 2` dan `bandwidth_limit_mbps = 8`, pemakaian riil bisa
+/// mencapai 16 Mbps — dua kali yang dijanjikan config. Sekarang satu
+/// `Arc<RateLimiter>` dipegang bersama oleh semua Downloader, sehingga limit
+/// berlaku untuk total bandwidth aplikasi.
+#[derive(Debug)]
+pub struct RateLimiter {
+    limit_bps: u64,
+    bucket: Mutex<Bucket>,
+}
+
+/// Keadaan token bucket.
+///
+/// Token dan timestamp-nya harus berubah dalam satu critical section: kalau
+/// dipisah, dua worker yang refill bersamaan bisa menggandakan kredit dan
+/// melewati limit.
+#[derive(Debug)]
+struct Bucket {
+    /// Kredit byte yang tersedia. Negatif = utang yang dibayar dengan tidur.
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    /// `limit_bps` = 0 berarti tanpa batas (`acquire` langsung kembali).
+    ///
+    /// Mengembalikan `Self` biasa; pemanggil yang mau membaginya antar worker
+    /// membungkusnya dengan `Arc::new(..)` sendiri.
+    pub fn new(limit_bps: u64) -> Self {
+        Self {
+            limit_bps,
+            bucket: Mutex::new(Bucket {
+                tokens: 0.0,
+                last: Instant::now(),
+            }),
         }
-        // Carry sisa, bukan buang — cegah burst tiap window
-        *window_start = Instant::now();
-        *window_bytes %= max_bytes_per_window;
-    } else if window_start.elapsed().as_secs_f64() >= window_secs {
-        *window_start = Instant::now();
-        *window_bytes = 0;
+    }
+
+    pub fn limit_bps(&self) -> u64 {
+        self.limit_bps
+    }
+
+    pub fn is_unlimited(&self) -> bool {
+        self.limit_bps == 0
+    }
+
+    /// Tunggu sampai `bytes` boleh dikirim menurut limit global.
+    pub async fn acquire(&self, bytes: u64) {
+        if self.limit_bps == 0 || bytes == 0 {
+            return;
+        }
+        let wait = {
+            let mut bucket = self.bucket.lock().await;
+            let now = Instant::now();
+            let elapsed = now.duration_since(bucket.last).as_secs_f64();
+            bucket.last = now;
+            let (tokens, wait) = refill_and_spend(bucket.tokens, elapsed, self.limit_bps, bytes);
+            bucket.tokens = tokens;
+            wait
+        };
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait.min(MAX_SLEEP_SECS))).await;
+        }
+    }
+}
+
+/// Aritmetika token bucket, dipisah jadi fungsi murni supaya bisa diuji tanpa
+/// bergantung pada waktu nyata.
+///
+/// Mengembalikan `(token_baru, detik_yang_harus_ditunggu)`. Utang dibiarkan
+/// negatif lalu "dibayar" dengan tidur, jadi tidak mungkin deadlock walau satu
+/// read jaringan lebih besar daripada kapasitas burst.
+fn refill_and_spend(tokens: f64, elapsed_secs: f64, limit_bps: u64, bytes: u64) -> (f64, f64) {
+    if limit_bps == 0 {
+        return (tokens, 0.0);
+    }
+    let limit = limit_bps as f64;
+    let burst = limit * BURST_SECS;
+    let elapsed = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+        elapsed_secs
+    } else {
+        0.0
+    };
+    let refilled = (tokens + elapsed * limit).min(burst);
+    let after = refilled - bytes as f64;
+    if after >= 0.0 {
+        (after, 0.0)
+    } else {
+        (after, -after / limit)
+    }
+}
+
+/// Terapkan header `Referer` kalau ada.
+///
+/// Link yang dikirim ekstensi browser sering dilindungi hotlink protection:
+/// tanpa `Referer` halaman asal, server membalas 403 walau URL-nya valid.
+fn with_referer(
+    request: reqwest::RequestBuilder,
+    referer: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match referer {
+        Some(value) if !value.trim().is_empty() => request.header("Referer", value),
+        _ => request,
     }
 }
 
@@ -465,13 +572,14 @@ struct ChunkShared {
     tx: mpsc::Sender<DownloadEvent>,
     cancel: CancellationToken,
     task_id: String,
-    speed_limit_bps: u64,
+    limiter: Arc<RateLimiter>,
+    referer: Option<String>,
 }
 
 async fn download_one_chunk(
     client: &Client, url: &str, chunk: &ChunkInfo, part_path: &Path, shared: ChunkShared,
 ) -> Result<()> {
-    let ChunkShared { progress, tx, cancel, task_id, speed_limit_bps } = shared;
+    let ChunkShared { progress, tx, cancel, task_id, limiter, referer } = &shared;
     let mut existing = file_size(part_path).await;
     if existing > chunk.size {
         // Discard incompatible/corrupt partial data before retrying this range.
@@ -489,13 +597,22 @@ async fn download_one_chunk(
         return Ok(());
     }
 
-    let resp = client.get(url)
-        .header("Range", format!("bytes={}-{}", actual_start, chunk.end))
-        .send().await
-        .with_context(|| format!("Chunk {} connect", chunk.index))?;
+    let resp = with_referer(
+        client.get(url).header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
+        referer.as_deref(),
+    )
+    .send()
+    .await
+    .with_context(|| format!("Chunk {} connect", chunk.index))?;
 
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        anyhow::bail!("Chunk {} expected HTTP 206, got {}", chunk.index, resp.status());
+        let status = resp.status();
+        // Server sibuk / koneksi diputus server: layak dicoba lagi. 4xx lain
+        // (403, 404) permanen — retry hanya membuang waktu user.
+        if is_retryable_status(status) {
+            return Err(transient(format!("Chunk {} HTTP {status}", chunk.index)));
+        }
+        anyhow::bail!("Chunk {} expected HTTP 206, got {status}", chunk.index);
     }
 
     // 206 untuk range yang salah = isi chunk bergeser = file hasil merge
@@ -519,8 +636,6 @@ async fn download_one_chunk(
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
-    let mut window_start = Instant::now();
-    let mut window_bytes: u64 = 0;
 
     while let Some(data_result) = stream.next().await {
         if cancel.is_cancelled() {
@@ -542,12 +657,9 @@ async fn download_one_chunk(
                 chunk.size
             );
         }
-        window_bytes += len;
 
-        // ★ Bandwidth limiter per-chunk
-        if speed_limit_bps > 0 {
-            throttle(&mut window_start, &mut window_bytes, speed_limit_bps).await;
-        }
+        // ★ Bandwidth limiter global (satu bucket untuk semua chunk & task)
+        limiter.acquire(len).await;
 
         {
             let mut p = progress.lock().await;
@@ -566,12 +678,12 @@ async fn download_one_chunk(
     // yang putus diam-diam menghasilkan chunk pendek yang lolos ke merge
     // dan mengkorupsi file akhir.
     if downloaded != chunk.size {
-        anyhow::bail!(
+        return Err(transient(format!(
             "Chunk {} tidak lengkap: {} dari {} byte",
             chunk.index,
             downloaded,
             chunk.size
-        );
+        )));
     }
     {
         let mut p = progress.lock().await;
@@ -630,9 +742,13 @@ async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
             );
         }
     }
-    output.flush().await?;
+    // fsync file + direktori sebelum part dihapus. Tanpa ini, mati listrik
+    // sesaat setelah rename bisa meninggalkan file final 0 byte DAN part file
+    // yang sudah terhapus — unduhan harus diulang dari nol.
+    sync_file(&output).await?;
     drop(output);
     tokio::fs::rename(&tmp_path, output_path).await?;
+    sync_dir(output_path).await;
     for chunk in chunks {
         let part_path = part_file_path(output_path, chunk.index);
         tokio::fs::remove_file(&part_path).await.ok();
@@ -646,8 +762,91 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Paksa isi file keluar dari page cache ke media penyimpanan.
+async fn sync_file(file: &File) -> Result<()> {
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+/// Paksa entri direktori (hasil rename) ke disk. Kegagalan di sini tidak
+/// fatal: datanya sendiri sudah aman, hanya metadata rename yang tertunda.
+async fn sync_dir(path: &Path) {
+    let Some(dir) = path.parent() else { return };
+    if let Ok(handle) = tokio::fs::File::open(dir).await {
+        let _ = handle.sync_all().await;
+    }
+}
+
+// ═══════════════════════════════════════════
+//  KLASIFIKASI ERROR UNTUK RETRY
+// ═══════════════════════════════════════════
+
+/// Error yang layak dicoba lagi otomatis: jaringan putus di tengah stream,
+/// atau server yang sedang sibuk.
+///
+/// Dibungkus jadi tipe sendiri — bukan dicocokkan dari teks pesan — supaya
+/// keputusan retry tidak diam-diam rusak saat wording error diubah.
+#[derive(Debug)]
+struct TransientError(String);
+
+impl std::fmt::Display for TransientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientError {}
+
+fn transient(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TransientError(message.into()))
+}
+
+/// Apakah kegagalan ini sementara, sehingga layak di-retry otomatis?
+///
+/// Dipakai `app.rs` untuk memutuskan retry unduhan. Retry selalu melanjutkan
+/// dari part file yang ada di disk, jadi tidak ada byte yang diunduh ulang.
+pub fn is_transient_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<TransientError>().is_some() {
+        return true;
+    }
+    // Kegagalan jaringan dari reqwest sering terbungkus `.context(...)`,
+    // jadi periksa error-nya sendiri dan akar penyebabnya.
+    if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
+        return is_transient_reqwest(reqwest_err);
+    }
+    match err.root_cause().downcast_ref::<reqwest::Error>() {
+        Some(reqwest_err) => is_transient_reqwest(reqwest_err),
+        None => false,
+    }
+}
+
+fn is_transient_reqwest(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_body()
+}
+
+/// Status HTTP yang layak dicoba lagi. 4xx selain ini (401/403/404/410)
+/// bersifat permanen: retry hanya memperlambat munculnya pesan error.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 425 | 429 | 500 | 502 | 503 | 504
+    )
+}
+
 pub async fn file_size(path: &Path) -> u64 {
     tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0)
+}
+
+/// Ukuran part file `.part.<index>`, 0 kalau belum ada.
+///
+/// Versi sinkron untuk dipakai event loop TUI (seed progress saat unduhan
+/// dimulai). Ini hanya `stat` di filesystem lokal — mikrodetik, jauh lebih
+/// murah daripada memblokir runtime lewat `spawn_blocking`.
+pub fn part_file_size_sync(output_path: &Path, index: usize) -> u64 {
+    std::fs::metadata(part_file_path(output_path, index))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 fn get_content_length(resp: &reqwest::Response) -> u64 {
@@ -691,11 +890,22 @@ fn check_accept_ranges(resp: &reqwest::Response) -> bool {
         .unwrap_or(false)
 }
 
+/// Dukungan Range terbukti dari header `Accept-Ranges: bytes` ATAU dari
+/// respons 206 itu sendiri.
+///
+/// Banyak CDN/object storage tidak mengirim `Accept-Ranges` di HEAD tapi tetap
+/// membalas 206 pada request ber-`Range`. Versi lama hanya membaca header,
+/// jadi server seperti itu selamanya dianggap tidak mendukung Range dan
+/// unduhannya jatuh ke single-stream — fitur multi-koneksi mati diam-diam.
+fn supports_ranges(accept_ranges_header: bool, got_partial_content: bool) -> bool {
+    accept_ranges_header || got_partial_content
+}
+
 fn file_info_from_response(
-    url: &str,
     response: &reqwest::Response,
     fallback_filename: &str,
     fallback_from_query: bool,
+    referer: Option<&str>,
 ) -> FileInfo {
     let header_filename = response
         .headers()
@@ -706,12 +916,22 @@ fn file_info_from_response(
     let filename = header_filename.unwrap_or_else(|| fallback_filename.to_string());
 
     FileInfo {
-        url: url.to_string(),
+        // URL FINAL setelah semua redirect diikuti. Request berikutnya (satu
+        // per chunk!) memakai URL ini, jadi redirect tidak diulang berkali-
+        // kali dan URL bertoken sekali-pakai tidak diminta ulang.
+        url: response.url().to_string(),
         filename,
         filename_from_content_disposition,
         filename_from_url_query: !filename_from_content_disposition && fallback_from_query,
         total_size: get_content_length(response),
-        accept_ranges: check_accept_ranges(response),
+        accept_ranges: supports_ranges(
+            check_accept_ranges(response),
+            response.status() == reqwest::StatusCode::PARTIAL_CONTENT,
+        ),
+        referer: referer
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -895,8 +1115,9 @@ fn extract_filename(url: &str) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        chunk_plan, content_disposition_filename, extract_filename, parse_content_range_start,
-        parse_content_range_total, sanitize_filename,
+        chunk_plan, content_disposition_filename, extract_filename, is_retryable_status,
+        is_transient_error, parse_content_range_start, parse_content_range_total, refill_and_spend,
+        sanitize_filename, supports_ranges, transient, RateLimiter, BURST_SECS,
     };
 
     #[test]
@@ -999,5 +1220,135 @@ mod tests {
         let max = *sizes.iter().max().unwrap();
         let min = *sizes.iter().min().unwrap();
         assert!(max - min <= 3, "tidak seimbang: {sizes:?}");
+    }
+
+    // ── Dukungan Range (temuan #2) ──
+
+    #[test]
+    fn partial_content_proves_range_support_without_the_header() {
+        // Server yang mengirim header: terdeteksi lewat jalur mana pun.
+        assert!(supports_ranges(true, false));
+        assert!(supports_ranges(true, true));
+        // Server yang TIDAK mengirim Accept-Ranges tapi membalas 206.
+        assert!(supports_ranges(false, true));
+        // Benar-benar tidak mendukung Range.
+        assert!(!supports_ranges(false, false));
+    }
+
+    // ── Bandwidth limiter global (temuan #1) ──
+
+    #[test]
+    fn burst_credit_is_capped_at_a_fraction_of_a_second() {
+        // Idle 60 detik tidak boleh menabung kredit lebih dari BURST_SECS.
+        let limit = 1_000_000u64;
+        let (tokens, wait) = refill_and_spend(0.0, 60.0, limit, 0);
+        assert_eq!(tokens, limit as f64 * BURST_SECS);
+        assert_eq!(wait, 0.0);
+    }
+
+    #[test]
+    fn spending_within_credit_never_waits() {
+        let (tokens, wait) = refill_and_spend(500_000.0, 0.0, 1_000_000, 500_000);
+        assert_eq!(tokens, 0.0);
+        assert_eq!(wait, 0.0);
+    }
+
+    #[test]
+    fn overspending_becomes_debt_paid_with_sleep() {
+        // 500 KB pada limit 1 MB/s dari bucket kosong = utang 0.5 detik.
+        let (tokens, wait) = refill_and_spend(0.0, 0.0, 1_000_000, 500_000);
+        assert_eq!(tokens, -500_000.0);
+        assert!((wait - 0.5).abs() < 1e-9, "wait={wait}");
+        // Utang lunas tepat setelah 0.5 detik berlalu.
+        let (tokens, wait) = refill_and_spend(tokens, 0.5, 1_000_000, 0);
+        assert_eq!(tokens, 0.0);
+        assert_eq!(wait, 0.0);
+    }
+
+    #[test]
+    fn unlimited_and_nan_elapsed_are_safe() {
+        // limit 0 = tanpa batas: tidak pernah menunggu, berapapun byte-nya.
+        assert_eq!(refill_and_spend(0.0, 0.0, 0, 10_000_000).1, 0.0);
+        // Elapsed NaN/negatif/tak terhingga (clock aneh) tidak boleh meracuni
+        // bucket: semuanya diperlakukan sebagai "belum ada waktu berlalu".
+        assert_eq!(refill_and_spend(0.0, f64::NAN, 1_000_000, 0), (0.0, 0.0));
+        assert_eq!(refill_and_spend(0.0, -5.0, 1_000_000, 0), (0.0, 0.0));
+        assert_eq!(refill_and_spend(0.0, f64::INFINITY, 1_000_000, 0), (0.0, 0.0));
+    }
+
+    #[tokio::test]
+    async fn unlimited_limiter_returns_immediately() {
+        let limiter = RateLimiter::new(0);
+        assert!(limiter.is_unlimited());
+        assert_eq!(limiter.limit_bps(), 0);
+        // Tidak boleh tidur walau byte-nya raksasa.
+        limiter.acquire(u64::MAX).await;
+    }
+
+    #[tokio::test]
+    async fn shared_limiter_caps_the_total_not_each_consumer() {
+        // 1 MB/s TOTAL untuk dua konsumen, masing-masing 500 KB.
+        let limiter = std::sync::Arc::new(RateLimiter::new(1_000_000));
+        let started = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let shared = std::sync::Arc::clone(&limiter);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..5 {
+                    shared.acquire(100_000).await;
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let elapsed = started.elapsed();
+        // 1 MB pada 1 MB/s tidak mungkin lebih cepat dari ~1 detik. Versi lama
+        // (limit per task) selesai sekitar 0.5 detik karena tiap task mendapat
+        // 1 MB/s-nya sendiri — persis bug yang diperbaiki di sini.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(700),
+            "limit global tidak berlaku: {elapsed:?}"
+        );
+    }
+
+    // ── Klasifikasi retry (temuan #4) ──
+
+    #[test]
+    fn only_busy_or_client_timeout_statuses_are_retryable() {
+        use reqwest::StatusCode;
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(is_retryable_status(status), "{status} harus retryable");
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+        ] {
+            assert!(!is_retryable_status(status), "{status} tidak boleh retryable");
+        }
+    }
+
+    #[test]
+    fn marked_transient_errors_are_retryable_and_others_are_not() {
+        assert!(is_transient_error(&transient("Chunk 2 tidak lengkap: 10 dari 100 byte")));
+        // Error yang dibungkus context tetap terdeteksi lewat root cause.
+        let wrapped = transient("koneksi putus").context("saat mengunduh chunk 0");
+        assert!(is_transient_error(&wrapped));
+        // Kegagalan permanen tidak boleh di-retry.
+        assert!(!is_transient_error(&anyhow::anyhow!("Chunk 0 expected HTTP 206, got 403")));
+        assert!(!is_transient_error(&anyhow::anyhow!(
+            "Part 0 ukurannya 5 byte, seharusnya 100 — merge dibatalkan"
+        )));
     }
 }

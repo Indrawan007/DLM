@@ -59,7 +59,13 @@ jobs:
             echo "| clippy | $clippy_rc |"
             echo "| build release | $build_rc |"
             echo ""
-            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff."
+            echo "fmt menyisakan $(grep -c '^Diff in' fmt.txt) blok diff (non-blocking)."
+            echo ""
+            echo "### cargo fmt — potongan diff"
+            echo '```diff'
+            head -60 fmt.txt
+            echo '(kosong = sudah rapi)'
+            echo '```'
             echo ""
             echo "### cargo test — hasil"
             echo '```'

@@ -2,6 +2,7 @@ mod app;
 mod clipboard;
 mod config;
 mod db;
+mod diag;
 mod download;
 mod notify;
 mod server;

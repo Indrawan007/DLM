@@ -17,8 +17,9 @@ pub fn spawn_clipboard_monitor(tx: mpsc::Sender<String>) {
             .map(|s| s.success())
             .unwrap_or(false);
         if !available {
-            eprintln!("  ⚠ wl-paste tidak ditemukan. Clipboard monitor disabled.");
-            eprintln!("    Install: sudo pacman -S wl-clipboard");
+            crate::diag::log(
+                "⚠ wl-paste tidak ditemukan, clipboard monitor nonaktif. Install: wl-clipboard",
+            );
             return;
         }
 
@@ -35,7 +36,9 @@ pub fn spawn_clipboard_monitor(tx: mpsc::Sender<String>) {
                     if delivered {
                         backoff_secs = 2;
                     }
-                    eprintln!("  ⚠ Clipboard monitor mati, restart dalam {backoff_secs}s...");
+                    crate::diag::log(format!(
+                        "⚠ Clipboard monitor mati, restart dalam {backoff_secs}s..."
+                    ));
                     tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                     backoff_secs = (backoff_secs * 2).min(30);
                 }
@@ -67,7 +70,7 @@ async fn run_watcher(tx: &mpsc::Sender<String>, last_url: &mut String) -> Watche
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("  ⚠ Gagal start clipboard monitor: {}", e);
+            crate::diag::log(format!("⚠ Gagal start clipboard monitor: {e}"));
             return WatcherExit::Ended(false);
         }
     };

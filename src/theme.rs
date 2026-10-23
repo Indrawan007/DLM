@@ -149,7 +149,7 @@ fn parse_color(s: &str) -> Color {
         "white" => Color::White,
         "reset" => Color::Reset,
         _ => {
-            eprintln!("  ⚠ Warna tidak dikenal '{}', fallback ke White", s);
+            crate::diag::log(format!("⚠ Warna tidak dikenal '{s}', fallback ke White"));
             Color::White
         }
     }

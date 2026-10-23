@@ -447,7 +447,6 @@ name = "dlm"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "bytes",
  "chrono",
  "crossterm",
  "dirs",

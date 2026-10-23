@@ -121,6 +121,8 @@ mod tests {
             num_chunks: 4,
             accept_ranges: true,
             created_at: created_at.into(),
+            error_msg: String::new(),
+            referer: String::new(),
         }
     }
 
@@ -165,5 +167,19 @@ mod tests {
         assert_eq!(s.today_downloads, 1);
         assert_eq!(s.today_bytes, 4096);
         assert_eq!(s.completed, 2);
+    }
+
+    #[test]
+    fn failed_counter_follows_the_persisted_error_state() {
+        // `update_error` menulis status 'error' + pesannya; statistik harus
+        // tetap menghitungnya sebagai gagal (bukan hilang dari semua counter).
+        let db = db();
+        db.insert(&row("a", "probing", 0, "2020-01-01T00:00:00+08:00")).unwrap();
+        db.update_error("a", "HTTP 403").unwrap();
+
+        let s = db.get_stats().unwrap();
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.total_downloads, 1);
+        assert_eq!(s.completed, 0);
     }
 }

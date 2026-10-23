@@ -144,6 +144,15 @@ impl Config {
         if self.user_agent.trim().is_empty() {
             self.user_agent = default_user_agent();
         }
+        // Rule Hyprland dengan nilai kosong menghasilkan perintah hyprctl yang
+        // cacat ("windowrulev2 size ,class:^(dlm)$") dan window-nya malah
+        // tidak pernah muncul. Kembalikan ke default.
+        if self.hyprland.workspace.trim().is_empty() {
+            self.hyprland.workspace = default_workspace();
+        }
+        if self.hyprland.window_size.trim().is_empty() {
+            self.hyprland.window_size = default_window_size();
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -279,5 +288,47 @@ mod tests {
         assert_eq!(c.bandwidth_limit_bps(), 125_000);
         c.bandwidth_limit_mbps = 0.0;
         assert_eq!(c.bandwidth_limit_bps(), 0);
+    }
+
+    #[test]
+    fn empty_hyprland_rules_fall_back_to_defaults() {
+        // Nilai kosong membuat perintah hyprctl cacat; harus dikoreksi.
+        let mut c = cfg();
+        c.hyprland.enabled = true;
+        c.hyprland.workspace = "   ".into();
+        c.hyprland.window_size = "".into();
+        c.sanitize();
+        assert_eq!(c.hyprland.workspace, "special:dlm");
+        assert_eq!(c.hyprland.window_size, "900 550");
+    }
+
+    #[test]
+    fn hyprland_defaults_are_off_but_complete() {
+        let c = cfg();
+        // Mati secara default: DLM tidak boleh mengubah aturan window user
+        // tanpa diminta.
+        assert!(!c.hyprland.enabled);
+        assert!(c.hyprland.float_window);
+        assert!(!c.hyprland.workspace.trim().is_empty());
+        assert!(!c.hyprland.window_size.trim().is_empty());
+    }
+
+    #[test]
+    fn hyprland_settings_survive_a_config_round_trip() {
+        // `workspace` dan `float_window` dulunya tidak pernah dibaca ulang
+        // setelah di-set user; pastikan keduanya ikut tersimpan.
+        let mut c = cfg();
+        c.hyprland.enabled = true;
+        c.hyprland.workspace = "special:unduh".into();
+        c.hyprland.float_window = false;
+        c.hyprland.window_size = "1200 700".into();
+
+        let serialized = toml::to_string(&c).unwrap();
+        let parsed: Config = toml::from_str(&serialized).unwrap();
+
+        assert!(parsed.hyprland.enabled);
+        assert_eq!(parsed.hyprland.workspace, "special:unduh");
+        assert!(!parsed.hyprland.float_window);
+        assert_eq!(parsed.hyprland.window_size, "1200 700");
     }
 }

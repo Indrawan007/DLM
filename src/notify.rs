@@ -44,3 +44,21 @@ pub fn notify_clipboard_url(url: &str) {
             .show();
     });
 }
+
+/// URL yang dikirim ekstensi browser.
+///
+/// Terpisah dari `notify_clipboard_url`: versi lama memakai fungsi clipboard
+/// dengan prefix "🌐 " sehingga notifikasi browser mengaku "Terdeteksi di
+/// Clipboard" padahal user tidak menyalin apa pun.
+pub fn notify_browser_url(url: &str) {
+    let display = crate::ui::truncate(url, 50);
+
+    std::thread::spawn(move || {
+        let _ = Notification::new()
+            .summary("🌐 Diterima dari Browser")
+            .body(&display)
+            .icon("network-transmit")
+            .timeout(3000)
+            .show();
+    });
+}

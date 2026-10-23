@@ -50,6 +50,19 @@ live = {"DLM_SOCKET_PATH": SOCK}
 rc, res = run(frame({"url": "https://example.com/file.iso"}), live)
 check("URL https diteruskan", (rc, res), (0, [{"status": "ok"}]))
 
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://situs.test/halaman"}), live)
+check("referer dari browser diteruskan", (rc, res),
+      (0, [{"status": "ok", "referer": "https://situs.test/halaman"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "about:blank"}), live)
+check("referer non-http dibuang, URL tetap jalan", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": 42}), live)
+check("referer bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://x.test/" + "a" * 9000}), live)
+check("referer raksasa dibuang", (rc, res), (0, [{"status": "ok"}]))
+
 rc, res = run(frame({"url": "ftp://example.com/a"}), live)
 check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
 
@@ -67,7 +80,6 @@ check("DLM mati -> pesan jelas", (rc, res),
 rc, res = run(b"", live)
 check("EOF browser -> exit bersih", (rc, res), (0, []))
 
-import ast
 tree = ast.parse(open(HOST).read())
 defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
 called = {n.func.id for n in ast.walk(tree)
