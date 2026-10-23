@@ -615,7 +615,7 @@ impl App {
                         ));
                         // Tidur yang bisa dibatalkan: user tetap bisa pause
                         // saat sedang menunggu backoff.
-                        tokio::time::select! {
+                        tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
                             _ = cancel.cancelled() => break,
                         }

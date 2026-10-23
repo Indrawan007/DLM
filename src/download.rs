@@ -321,7 +321,7 @@ impl Downloader {
         // fsync SEBELUM rename: tanpa ini rename bisa tercatat di jurnal
         // lebih dulu daripada isi file, dan mati listrik sesaat sesudahnya
         // meninggalkan file final berukuran 0 byte.
-        sync_file(&file).await?;
+        sync_file(&mut file).await?;
         drop(file);
         tokio::fs::rename(&part_path, output_path).await?;
         sync_dir(output_path).await;
@@ -745,7 +745,7 @@ async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
     // fsync file + direktori sebelum part dihapus. Tanpa ini, mati listrik
     // sesaat setelah rename bisa meninggalkan file final 0 byte DAN part file
     // yang sudah terhapus — unduhan harus diulang dari nol.
-    sync_file(&output).await?;
+    sync_file(&mut output).await?;
     drop(output);
     tokio::fs::rename(&tmp_path, output_path).await?;
     sync_dir(output_path).await;
@@ -763,7 +763,7 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
 }
 
 /// Paksa isi file keluar dari page cache ke media penyimpanan.
-async fn sync_file(file: &File) -> Result<()> {
+async fn sync_file(file: &mut File) -> Result<()> {
     file.flush().await?;
     file.sync_all().await?;
     Ok(())
