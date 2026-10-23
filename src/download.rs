@@ -484,9 +484,8 @@ impl Downloader {
                         .ok();
                         return Ok(());
                     }
-                    let detail = format!(
-                        "part file {existing} byte != ukuran server {remote_total} byte"
-                    );
+                    let detail =
+                        format!("part file {existing} byte != ukuran server {remote_total} byte");
                     crate::diag::log(format!(
                         "{}: {detail} — diulang dari awal",
                         crate::ui::truncate(&info.filename, 24)
@@ -1510,8 +1509,9 @@ fn extract_filename(url: &str) -> (String, bool) {
 mod tests {
     use super::{
         chunk_plan, content_disposition_filename, extract_filename, is_retryable_status,
-        is_transient_error, parse_content_range_start, parse_content_range_total, refill_and_spend,
-        sanitize_filename, supports_ranges, transient, Cookie, FileInfo, RateLimiter, BURST_SECS,
+        is_transient_error, parse_content_range_start, parse_content_range_total,
+        parse_unsatisfied_content_range, refill_and_spend, sanitize_filename, supports_ranges,
+        transient, Cookie, FileInfo, RateLimiter, BURST_SECS,
     };
 
     #[test]
@@ -1575,7 +1575,10 @@ mod tests {
     #[test]
     fn unsatisfied_content_range_hanya_menerima_bentuk_416() {
         // Bentuk yang sah: server melaporkan ukuran file saat menolak range.
-        assert_eq!(parse_unsatisfied_content_range("bytes */12345"), Some(12345));
+        assert_eq!(
+            parse_unsatisfied_content_range("bytes */12345"),
+            Some(12345)
+        );
         assert_eq!(parse_unsatisfied_content_range("bytes */0"), Some(0));
         assert_eq!(parse_unsatisfied_content_range("  bytes */77  "), Some(77));
         assert_eq!(parse_unsatisfied_content_range("BYTES */7"), Some(7));

@@ -1694,6 +1694,6 @@ mod tests {
         assert!(!task(Status::Queued, false).occupies_slot());
         assert!(!task(Status::Paused, false).occupies_slot());
         assert!(!task(Status::Completed, false).occupies_slot());
-        assert!(!task(Status::Error("sudah gagal".into())).occupies_slot());
+        assert!(!task(Status::Error("sudah gagal".into()), false).occupies_slot());
     }
 }
