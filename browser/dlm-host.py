@@ -17,7 +17,8 @@ import struct
 import sys
 
 MAX_MESSAGE = 1024 * 1024  # 1 MB, batas keamanan ukuran pesan browser
-MAX_URL = 8192             # byte, selaras batas satu baris di src/server.rs
+MAX_URL = 8192             # byte, selaras MAX_URL di src/server.rs
+MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
 
 
@@ -135,11 +136,39 @@ def clean_referer(value):
     return value
 
 
-def forward_to_dlm(url, referer=None):
+def clean_cookie(value):
+    """Header Cookie dari ekstensi, atau None kalau tidak bisa dipakai.
+
+    DLM meneruskannya apa adanya sebagai header Cookie saat probe maupun saat
+    mengunduh tiap chunk: banyak situs baru mau melayani berkasnya kalau
+    request membawa sesi login user.
+
+    Ditolak kalau bukan string, kosong, lebih dari MAX_COOKIE byte, atau
+    mengandung karakter kontrol. Yang terakhir itu penting karena socket DLM
+    memakai protokol satu baris per request — CR/LF di dalam cookie akan
+    memecah satu request menjadi dua dan membuka jalan menyuntik URL lain ke
+    antrian unduh.
+
+    Cookie TIDAK pernah ditulis ke log atau ke disk oleh DLM (hanya memori),
+    jadi di sini pun nilainya tidak boleh dicetak.
+    """
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > MAX_COOKIE:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
+    return value
+
+
+def forward_to_dlm(url, referer=None, cookie=None):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
     payload = {"url": url}
     if referer:
         payload["referer"] = referer
+    if cookie:
+        payload["cookie"] = cookie
     last_error = None
     for path in candidate_socket_paths():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -203,14 +232,15 @@ def main():
 
         url = message.get("url", "") if isinstance(message, dict) else ""
         referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None
-        # Batas panjang selaras server (MAX_URL byte per baris di
-        # src/server.rs); tolak di sini dengan pesan yang jelas.
+        cookie = clean_cookie(message.get("cookie")) if isinstance(message, dict) else None
+        # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
+        # sini dengan pesan yang jelas.
         if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
             send_message({"status": "error", "msg": "url tidak valid"})
             continue
 
         try:
-            send_message(forward_to_dlm(url, referer))
+            send_message(forward_to_dlm(url, referer, cookie))
         except Exception as e:
             send_message({"status": "error", "msg": describe_os_error(e)})
 

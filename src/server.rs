@@ -4,11 +4,20 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use crate::diag;
+use crate::download::{Cookie, MAX_COOKIE_LEN};
 
 /// Batas panjang satu baris request, dalam byte.
 ///
-/// Selaras dengan batas URL di `app.rs` dan `browser/dlm-host.py`.
-const MAX_LINE: usize = 8192;
+/// Ini batas ALOKASI (dipakai `BufReader::take`), bukan batas URL: satu baris
+/// sekarang bisa memuat URL + `referer` + `cookie`, dan cookie sesi bisa
+/// berukuran puluhan kilobyte. Tiap field punya batasnya sendiri di bawah.
+const MAX_LINE: usize = 65_536;
+
+/// Batas panjang URL, dalam byte. Selaras dengan `browser/dlm-host.py`.
+const MAX_URL: usize = 8_192;
+
+/// Batas panjang `Referer`, dalam byte.
+const MAX_REFERER: usize = 8_192;
 
 /// Timeout per koneksi. Klien yang connect lalu diam tidak boleh menumpuk
 /// task zombie.
@@ -22,6 +31,10 @@ pub struct Request {
     /// header `Referer` karena banyak situs menolak request tanpa itu.
     /// `None` kalau browser tidak mengirimnya atau isinya bukan http(s).
     pub referer: Option<String>,
+    /// Header `Cookie` (sesi login user) untuk situs yang menolak request
+    /// tanpa autentikasi. `None` kalau browser tidak mengirimnya atau isinya
+    /// ditolak `Cookie::parse`. Tidak pernah dipersisten ke SQLite.
+    pub cookie: Option<Cookie>,
 }
 
 /// Hasil parsing satu baris request.
@@ -33,6 +46,8 @@ pub enum ParsedLine {
     InvalidScheme,
     /// Tidak ada URL sama sekali (JSON rusak, key hilang, atau teks bebas).
     NoUrl,
+    /// URL-nya ada tapi lebih panjang dari `MAX_URL`.
+    TooLarge,
 }
 
 /// Path default socket — hanya di direktori milik user (XDG_RUNTIME_DIR / XDG_CACHE_HOME).
@@ -169,8 +184,8 @@ fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
 
                 // `take()` membatasi ALOKASI, bukan hanya memeriksa setelah
                 // seluruh baris terbaca: versi lama membaca baris sepanjang
-                // apa pun ke memori dulu, baru menolak yang > 8192 byte, jadi
-                // satu klien nakal bisa memaksa alokasi tak terbatas.
+                // apa pun ke memori dulu, baru menolaknya, jadi satu klien
+                // nakal bisa memaksa alokasi tak terbatas.
                 let read_result = tokio::time::timeout(
                     std::time::Duration::from_secs(CONNECTION_TIMEOUT_SECS),
                     buf_reader.take((MAX_LINE + 1) as u64).read_line(&mut line),
@@ -190,6 +205,9 @@ fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
                                 b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n"
                             }
                             ParsedLine::NoUrl => b"{\"status\":\"error\",\"msg\":\"no url\"}\n",
+                            ParsedLine::TooLarge => {
+                                b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
+                            }
                         }
                     };
                     let _ = writer.write_all(response).await;
@@ -200,7 +218,7 @@ fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
     });
 }
 
-/// Parse satu baris request: JSON `{"url": ..., "referer": ...}` atau URL polos.
+/// Parse satu baris request: JSON `{"url":…, "referer":…, "cookie":…}` atau URL polos.
 ///
 /// Pakai serde_json, bukan mencari substring `"url"` — parser naif bisa
 /// diinjeksi lewat value yang mengandung substring itu (mis.
@@ -222,23 +240,41 @@ fn parse_request(line: &str) -> ParsedLine {
         if !is_http_url(url) {
             return ParsedLine::InvalidScheme;
         }
+        if url.len() > MAX_URL {
+            return ParsedLine::TooLarge;
+        }
         // Referer yang bukan http(s) dibuang, bukan membuat seluruh request
         // ditolak: unduhannya sendiri tetap sah.
         let referer = value
             .get("referer")
             .and_then(|field| field.as_str())
             .filter(|value| is_http_url(value))
-            .map(|value| value.trim().to_string());
+            .map(|value| value.trim())
+            .filter(|value| value.len() <= MAX_REFERER)
+            .map(str::to_string);
+        // Cookie diperlakukan sama: kalau cacat, dibuang — unduhannya tetap
+        // jalan, hanya saja tanpa sesi login. `Cookie::parse` juga menolak
+        // karakter kontrol supaya protokol satu-baris ini tidak bisa dipecah
+        // menjadi dua request (injeksi).
+        let cookie = value
+            .get("cookie")
+            .and_then(|field| field.as_str())
+            .and_then(Cookie::parse);
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
+            cookie,
         });
     }
 
     if is_http_url(trimmed) {
+        if trimmed.len() > MAX_URL {
+            return ParsedLine::TooLarge;
+        }
         return ParsedLine::Valid(Request {
             url: trimmed.to_string(),
             referer: None,
+            cookie: None,
         });
     }
 
@@ -252,7 +288,14 @@ fn is_http_url(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request};
+    use super::{
+        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request, MAX_LINE,
+        MAX_URL,
+    };
+    // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
+    // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
+    // meneruskannya.
+    use crate::download::{Cookie, MAX_COOKIE_LEN};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -270,6 +313,7 @@ mod tests {
         ParsedLine::Valid(Request {
             url: url.to_string(),
             referer: None,
+            cookie: None,
         })
     }
 
@@ -333,6 +377,7 @@ mod tests {
             ParsedLine::Valid(Request {
                 url: "https://cdn.test/f.iso".into(),
                 referer: Some("https://situs.test/halaman".into()),
+                cookie: None,
             })
         );
 
@@ -356,6 +401,111 @@ mod tests {
             parse_request(r#"{"url":"https://cdn.test/f","referer":42}"#),
             request("https://cdn.test/f")
         );
+    }
+
+    #[test]
+    fn cookie_is_forwarded_when_valid() {
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f.iso","cookie":"sess=abc; tema=gelap"}"#),
+            ParsedLine::Valid(Request {
+                url: "https://cdn.test/f.iso".into(),
+                referer: None,
+                cookie: Cookie::parse("sess=abc; tema=gelap"),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_cookie_is_dropped_but_the_url_survives() {
+        for line in [
+            r#"{"url":"https://cdn.test/f","cookie":42}"#,
+            r#"{"url":"https://cdn.test/f","cookie":null}"#,
+            r#"{"url":"https://cdn.test/f","cookie":""}"#,
+            r#"{"url":"https://cdn.test/f","cookie":"   "}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "cookie di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_with_control_characters_is_rejected() {
+        // Socket DLM memakai protokol satu baris per request: CR/LF di dalam
+        // cookie akan memecah request menjadi dua dan membuka jalan untuk
+        // menyuntik URL lain ke antrian unduh.
+        for raw in [
+            "sess=abc\n{\"url\":\"https://evil.test/x\"}",
+            "sess=abc\r",
+            "sess=abc\u{0}",
+            "sess=abc\u{7f}",
+        ] {
+            assert_eq!(Cookie::parse(raw), None, "{raw:?} harus ditolak");
+        }
+        // Lewat JSON (newline ter-escape) juga tetap ditolak.
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f","cookie":"a=b\nc=d"}"#),
+            request("https://cdn.test/f")
+        );
+    }
+
+    #[test]
+    fn oversized_cookie_is_rejected_at_the_boundary() {
+        assert!(Cookie::parse(&"s".repeat(MAX_COOKIE_LEN)).is_some());
+        assert_eq!(Cookie::parse(&"s".repeat(MAX_COOKIE_LEN + 1)), None);
+        let line = format!(
+            r#"{{"url":"https://cdn.test/f","cookie":"{}"}}"#,
+            "s".repeat(MAX_COOKIE_LEN + 1)
+        );
+        assert_eq!(parse_request(&line), request("https://cdn.test/f"));
+    }
+
+    #[test]
+    fn oversized_url_is_rejected() {
+        let plain = format!("https://cdn.test/{}", "a".repeat(MAX_URL));
+        assert_eq!(parse_request(&plain), ParsedLine::TooLarge);
+        let json = format!(
+            r#"{{"url":"{}"}}"#,
+            "https://cdn.test/x?".to_string() + &"a".repeat(MAX_URL)
+        );
+        assert_eq!(parse_request(&json), ParsedLine::TooLarge);
+        // Di bawah batas masih diterima.
+        assert!(matches!(
+            parse_request(&format!("https://cdn.test/{}", "a".repeat(64))),
+            ParsedLine::Valid(_)
+        ));
+    }
+
+    #[test]
+    fn cookie_debug_never_leaks_the_value() {
+        let cookie = Cookie::parse("sessionid=RAHASIA-USER").unwrap();
+        let rendered = format!("{cookie:?}");
+        assert!(!rendered.contains("RAHASIA"), "bocor lewat Debug: {rendered}");
+        assert!(rendered.contains("disensor"), "Debug: {rendered}");
+
+        // Request menurunkan Debug ke Cookie, jadi ikut tersensor.
+        let request = Request {
+            url: "https://cdn.test/f".into(),
+            referer: None,
+            cookie: Some(cookie),
+        };
+        assert!(!format!("{request:?}").contains("RAHASIA"));
+    }
+
+    #[test]
+    fn request_line_may_now_carry_a_large_cookie() {
+        // Dulu satu baris dibatasi 8192 byte total, jadi URL + cookie sesi yang
+        // wajar bisa membuat seluruh request ditolak. Sekarang batas barisnya
+        // longgar dan tiap field dijaga terpisah.
+        let line = format!(
+            r#"{{"url":"https://cdn.test/f","cookie":"{}"}}"#,
+            "k=v; ".repeat(4_000)
+        );
+        assert!(line.len() > 8_192, "test-nya harus lewat dari batas lama");
+        assert!(line.len() <= MAX_LINE);
+        assert!(matches!(parse_request(&line), ParsedLine::Valid(_)));
     }
 
     #[test]
@@ -397,7 +547,8 @@ mod tests {
             rx.recv().await.unwrap(),
             Request {
                 url: "https://example.com/file.iso".into(),
-                referer: None
+                referer: None,
+                cookie: None
             }
         );
 
@@ -412,7 +563,8 @@ mod tests {
             rx.recv().await.unwrap(),
             Request {
                 url: "https://example.com/f.zip".into(),
-                referer: Some("https://situs.test/page".into())
+                referer: Some("https://situs.test/page".into()),
+                cookie: None
             }
         );
 
@@ -422,14 +574,15 @@ mod tests {
         let no_url = ask(&path, r#"{"foo":"bar"}"#).await;
         assert!(no_url.contains("no url"), "respons: {no_url}");
 
-        // Baris melebihi batas 8192 byte ditolak dan TIDAK diteruskan.
+        // URL melebihi batas MAX_URL ditolak dan TIDAK diteruskan.
         let long_url = format!("https://example.com/{}", "a".repeat(9000));
         let too_long = ask(&path, &long_url).await;
         assert!(too_long.contains("url too long"), "respons: {too_long}");
 
         // Data raksasa TANPA newline juga harus ditolak, dan tidak boleh
-        // membuat server menggantung (batas alokasi lewat `take`).
-        let no_newline = "b".repeat(50_000);
+        // membuat server menggantung (batas alokasi lewat `take`). Harus lebih
+        // besar dari MAX_LINE supaya yang terpicu adalah batas barisnya.
+        let no_newline = "b".repeat(MAX_LINE + 4_096);
         let mut stream = UnixStream::connect(&path).await.unwrap();
         stream.write_all(no_newline.as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
@@ -447,7 +600,8 @@ mod tests {
             rx.recv().await.unwrap(),
             Request {
                 url: "https://example.com/plain.bin".into(),
-                referer: None
+                referer: None,
+                cookie: None
             }
         );
 

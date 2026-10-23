@@ -170,7 +170,7 @@ jobs:
   # `formatted-src`, lalu timpa file lokal. Tidak jalan pada push/PR.
   fmt-fix:
     name: Rapikan format & commit balik (manual)
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

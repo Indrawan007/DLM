@@ -26,6 +26,56 @@ pub struct FileInfo {
     /// Halaman asal link (dikirim ekstensi browser). Banyak situs menolak
     /// request tanpa `Referer` (hotlink protection) dengan 403.
     pub referer: Option<String>,
+    /// Header `Cookie` untuk situs yang baru melayani berkasnya setelah login.
+    /// HANYA hidup di memori — tidak pernah dipersisten ke SQLite.
+    pub cookie: Option<Cookie>,
+}
+
+/// Panjang maksimum header `Cookie` yang diterima, dalam byte.
+pub const MAX_COOKIE_LEN: usize = 32_768;
+
+/// Header `Cookie` milik satu unduhan.
+///
+/// Dibungkus tipe sendiri supaya isinya tidak mungkin ikut tercetak: `Debug`
+/// ditulis manual dan menyensor nilainya, jadi `{:?}` pada `Request` atau
+/// `FileInfo` — termasuk yang tidak sengaja masuk log diagnostik — tidak
+/// pernah membocorkan sesi login user.
+///
+/// Sengaja **tidak dipersisten**: cookie hanya hidup di memori selama aplikasi
+/// berjalan (lihat `App::cookies`). Konsekuensinya setelah restart unduhan yang
+/// butuh login harus dikirim ulang dari browser; sebagai gantinya tidak ada sesi
+/// user yang mengendap sebagai plaintext di `downloads.db`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cookie(String);
+
+impl Cookie {
+    /// Bangun dari header `Cookie` mentah (`nama=nilai; nama2=nilai2`).
+    ///
+    /// `None` kalau kosong, lebih dari `MAX_COOKIE_LEN` byte, atau mengandung
+    /// karakter kontrol. Yang terakhir itu penting: socket DLM memakai protokol
+    /// satu baris per request, jadi CR/LF di dalam cookie akan memecah satu
+    /// request menjadi dua dan membuka jalan untuk menyuntik request lain.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let value = raw.trim();
+        if value.is_empty() || value.len() > MAX_COOKIE_LEN {
+            return None;
+        }
+        if value.chars().any(|char| char.is_control()) {
+            return None;
+        }
+        Some(Self(value.to_string()))
+    }
+
+    /// Nilai yang dipasang di header `Cookie`.
+    pub fn header_value(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cookie(<{} byte, disensor>)", self.0.len())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,13 +152,18 @@ impl Downloader {
         })
     }
 
-    /// Probe metadata file. `referer` diteruskan sebagai header `Referer`
-    /// kalau link datang dari browser.
-    pub async fn probe(&self, url: &str, referer: Option<&str>) -> Result<FileInfo> {
+    /// Probe metadata file. `referer` dan `cookie` dipasang sebagai header
+    /// `Referer` / `Cookie` kalau link datang dari browser.
+    pub async fn probe(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+    ) -> Result<FileInfo> {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match with_referer(self.client.head(url), referer)
+            match with_context_headers(self.client.head(url), referer, cookie)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
@@ -119,6 +174,7 @@ impl Downloader {
                         &fallback_filename,
                         fallback_from_query,
                         referer,
+                        cookie,
                     );
                     let filename_is_authoritative = head_info.filename_from_content_disposition
                         || head_info.filename_from_url_query;
@@ -135,7 +191,13 @@ impl Downloader {
                     // single-stream. Read response headers only; the response
                     // body is dropped.
                     if let Ok(get_info) = self
-                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .probe_via_get(
+                            url,
+                            &fallback_filename,
+                            fallback_from_query,
+                            referer,
+                            cookie,
+                        )
                         .await
                     {
                         if get_info.filename_from_content_disposition {
@@ -155,7 +217,13 @@ impl Downloader {
                 }
                 Ok(_) => {
                     return self
-                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .probe_via_get(
+                            url,
+                            &fallback_filename,
+                            fallback_from_query,
+                            referer,
+                            cookie,
+                        )
                         .await
                 }
                 Err(_) if attempt < 3 => {
@@ -163,7 +231,13 @@ impl Downloader {
                 }
                 Err(_) => {
                     return self
-                        .probe_via_get(url, &fallback_filename, fallback_from_query, referer)
+                        .probe_via_get(
+                            url,
+                            &fallback_filename,
+                            fallback_from_query,
+                            referer,
+                            cookie,
+                        )
                         .await
                 }
             }
@@ -177,13 +251,18 @@ impl Downloader {
         fallback_filename: &str,
         fallback_from_query: bool,
         referer: Option<&str>,
+        cookie: Option<&Cookie>,
     ) -> Result<FileInfo> {
         // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
         // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
         // koneksi yang dibuang di tengah jalan tetap menyedot bandwidth user
         // sampai reqwest menutupnya.
-        let resp = with_referer(self.client.get(url).header("Range", "bytes=0-0"), referer)
-            .timeout(std::time::Duration::from_secs(30))
+        let resp = with_context_headers(
+            self.client.get(url).header("Range", "bytes=0-0"),
+            referer,
+            cookie,
+        )
+        .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| {
@@ -201,8 +280,13 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let mut info =
-            file_info_from_response(&resp, fallback_filename, fallback_from_query, referer);
+        let mut info = file_info_from_response(
+            &resp,
+            fallback_filename,
+            fallback_from_query,
+            referer,
+            cookie,
+        );
         if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
             // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
@@ -276,7 +360,11 @@ impl Downloader {
         }
 
         let requested_range = existing > 0 && info.accept_ranges;
-        let request = with_referer(self.client.get(&info.url), info.referer.as_deref());
+        let request = with_context_headers(
+            self.client.get(&info.url),
+            info.referer.as_deref(),
+            info.cookie.as_ref(),
+        );
         let resp = if requested_range {
             request
                 .header("Range", format!("bytes={}-", existing))
@@ -419,6 +507,7 @@ impl Downloader {
                 // bukan per-unduhan.
                 limiter: Arc::clone(&self.limiter),
                 referer: info.referer.clone(),
+                cookie: info.cookie.clone(),
             };
 
             handles.push(tokio::spawn(async move {
@@ -631,17 +720,24 @@ fn refill_and_spend(tokens: f64, elapsed_secs: f64, limit_bps: u64, bytes: u64) 
     }
 }
 
-/// Terapkan header `Referer` kalau ada.
+/// Terapkan header kontekstual dari browser: `Referer` dan `Cookie`.
 ///
 /// Link yang dikirim ekstensi browser sering dilindungi hotlink protection:
 /// tanpa `Referer` halaman asal, server membalas 403 walau URL-nya valid.
-fn with_referer(
+/// Banyak situs juga baru mau melayani berkasnya kalau request membawa sesi
+/// login user, jadi `Cookie` ikut dipasang di probe maupun di setiap chunk.
+fn with_context_headers(
     request: reqwest::RequestBuilder,
     referer: Option<&str>,
+    cookie: Option<&Cookie>,
 ) -> reqwest::RequestBuilder {
-    match referer {
+    let request = match referer {
         Some(value) if !value.trim().is_empty() => request.header("Referer", value),
         _ => request,
+    };
+    match cookie {
+        Some(value) => request.header("Cookie", value.header_value()),
+        None => request,
     }
 }
 
@@ -651,7 +747,7 @@ fn with_referer(
 
 /// Konteks yang dipakai bersama oleh semua worker chunk.
 ///
-/// Dibundel supaya `download_one_chunk` tidak punya sembilan argumen; tiap
+/// Dibundel supaya `download_one_chunk` tidak punya sepuluh argumen; tiap
 /// worker tetap memegang clone-nya sendiri.
 struct ChunkShared {
     progress: Arc<Mutex<Vec<u64>>>,
@@ -660,6 +756,7 @@ struct ChunkShared {
     task_id: String,
     limiter: Arc<RateLimiter>,
     referer: Option<String>,
+    cookie: Option<Cookie>,
 }
 
 async fn download_one_chunk(
@@ -676,6 +773,7 @@ async fn download_one_chunk(
         task_id,
         limiter,
         referer,
+        cookie,
     } = &shared;
     let mut existing = file_size(part_path).await;
     if existing > chunk.size {
@@ -698,11 +796,12 @@ async fn download_one_chunk(
         return Ok(());
     }
 
-    let resp = with_referer(
+    let resp = with_context_headers(
         client
             .get(url)
             .header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
         referer.as_deref(),
+        cookie.as_ref(),
     )
     .send()
     .await
@@ -1020,6 +1119,7 @@ fn file_info_from_response(
     fallback_filename: &str,
     fallback_from_query: bool,
     referer: Option<&str>,
+    cookie: Option<&Cookie>,
 ) -> FileInfo {
     let header_filename = response
         .headers()
@@ -1046,6 +1146,7 @@ fn file_info_from_response(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        cookie: cookie.cloned(),
     }
 }
 
@@ -1242,8 +1343,38 @@ mod tests {
     use super::{
         chunk_plan, content_disposition_filename, extract_filename, is_retryable_status,
         is_transient_error, parse_content_range_start, parse_content_range_total, refill_and_spend,
-        sanitize_filename, supports_ranges, transient, RateLimiter, BURST_SECS,
+        sanitize_filename, supports_ranges, transient, Cookie, FileInfo, RateLimiter, BURST_SECS,
     };
+
+    #[test]
+    fn file_info_debug_redacts_the_cookie() {
+        // `FileInfo` ikut tercetak lewat `{:?}` di beberapa jalur error, jadi
+        // cookie di dalamnya tidak boleh terbawa.
+        let info = FileInfo {
+            url: "https://cdn.test/f.zip".into(),
+            filename: "f.zip".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: 10,
+            accept_ranges: true,
+            referer: Some("https://situs.test/halaman".into()),
+            cookie: Cookie::parse("sessionid=RAHASIA-USER"),
+        };
+        let rendered = format!("{info:?}");
+        assert!(!rendered.contains("RAHASIA"), "bocor: {rendered}");
+        assert!(rendered.contains("f.zip"), "field lain harus tetap terlihat");
+        assert!(rendered.contains("disensor"), "Debug: {rendered}");
+    }
+
+    #[test]
+    fn cookie_parse_trims_and_rejects_the_obvious_junk() {
+        assert_eq!(
+            Cookie::parse("  sess=abc  ").map(|c| c.header_value().to_string()),
+            Some("sess=abc".to_string())
+        );
+        assert_eq!(Cookie::parse(""), None);
+        assert_eq!(Cookie::parse("   "), None);
+    }
 
     #[test]
     fn prefers_rfc5987_filename() {

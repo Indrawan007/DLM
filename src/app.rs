@@ -8,6 +8,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
-    is_transient_error, part_file_size_sync, DownloadEvent, Downloader, FileInfo, RateLimiter,
+    is_transient_error, part_file_size_sync, Cookie, DownloadEvent, Downloader, FileInfo,
+    RateLimiter,
 };
 use crate::notify;
 use crate::server;
@@ -177,6 +179,13 @@ pub struct App {
     /// supaya pergerakan kursor tidak pernah memutus karakter UTF-8.
     pub url_cursor: usize,
     pub output_dir: PathBuf,
+    /// Header `Cookie` per task id — HANYA di memori.
+    ///
+    /// Sengaja tidak dijadikan field `DownloadTask` (yang ikut dipersisten) dan
+    /// tidak punya kolom di SQLite: sesi login user tidak boleh mengendap
+    /// sebagai plaintext di `downloads.db`. Konsekuensinya, setelah restart
+    /// unduhan yang butuh login harus dikirim ulang dari browser.
+    cookies: HashMap<String, Cookie>,
     /// Satu limiter dibagi SEMUA unduhan: `bandwidth_limit_mbps` berlaku untuk
     /// total bandwidth aplikasi, bukan per-task.
     limiter: Arc<RateLimiter>,
@@ -239,6 +248,7 @@ impl App {
             show_log: false,
             stats: Stats::default(),
             url_cursor: 0,
+            cookies: HashMap::new(),
             limiter,
             config,
             theme,
@@ -373,13 +383,20 @@ impl App {
     }
 
     fn add_url(&mut self, url: String) {
-        self.add_url_with_referer(url, None);
+        self.add_url_with_context(url, None, None);
     }
 
     /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
     ///
-    /// `referer` = halaman asal link; hanya browser yang mengirimnya.
-    fn add_url_with_referer(&mut self, url: String, referer: Option<String>) {
+    /// `referer` = halaman asal link, `cookie` = sesi login user; keduanya
+    /// hanya dikirim oleh browser. Cookie dipetakan ke task id di
+    /// `self.cookies` dan tidak pernah menyentuh SQLite.
+    fn add_url_with_context(
+        &mut self,
+        url: String,
+        referer: Option<String>,
+        cookie: Option<Cookie>,
+    ) {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
         // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
         // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
@@ -398,6 +415,15 @@ impl App {
         let referer = referer
             .map(|value| value.trim().to_string())
             .filter(|value| value.starts_with("http://") || value.starts_with("https://"));
+        // Isi cookie TIDAK pernah dicatat — hanya panjangnya, supaya log
+        // diagnostik tidak jadi tempat bocornya sesi login user.
+        if let Some(value) = &cookie {
+            diag::log(format!(
+                "🔑 Cookie {} byte diterima untuk {} (hanya di memori)",
+                value.header_value().len(),
+                ui::truncate(&url, 40)
+            ));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
@@ -438,12 +464,23 @@ impl App {
                 last_time: Instant::now(),
             },
         );
+        // Cookie dipetakan ke task id di memori saja — tidak ada kolom cookie
+        // di SQLite, jadi tidak ada sesi user yang tertulis ke disk.
+        if let Some(cookie) = cookie {
+            self.cookies.insert(id.clone(), cookie);
+        }
         self.selected = 0;
 
         self.fill_probe_queue();
     }
 
-    fn spawn_probe(&self, task_id: String, url: String, referer: Option<String>) {
+    fn spawn_probe(
+        &self,
+        task_id: String,
+        url: String,
+        referer: Option<String>,
+        cookie: Option<Cookie>,
+    ) {
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
         let limiter = Arc::clone(&self.limiter);
@@ -462,7 +499,10 @@ impl App {
                     return;
                 }
             };
-            match dl.probe(&url, referer.as_deref()).await {
+            match dl
+                .probe(&url, referer.as_deref(), cookie.as_ref())
+                .await
+            {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }
@@ -493,7 +533,10 @@ impl App {
                 })
             };
             match next {
-                Some((id, url, referer)) => self.spawn_probe(id, url, referer),
+                Some((id, url, referer)) => {
+                    let cookie = self.cookies.get(&id).cloned();
+                    self.spawn_probe(id, url, referer, cookie)
+                }
                 None => break,
             }
         }
@@ -562,6 +605,7 @@ impl App {
             filename_from_content_disposition: false,
             filename_from_url_query: false,
             referer: task.referer.clone(),
+            cookie: self.cookies.get(task_id).cloned(),
         };
         let cancel = CancellationToken::new();
         task.cancel_token = Some(cancel.clone());
@@ -722,7 +766,7 @@ impl App {
             // ★ Socket (browser extension)
             while let Ok(request) = self.socket_rx.try_recv() {
                 notify::notify_browser_url(&request.url);
-                self.add_url_with_referer(request.url, request.referer);
+                self.add_url_with_context(request.url, request.referer, request.cookie);
             }
 
             // Download events
@@ -1010,6 +1054,7 @@ impl App {
             let _ = std::fs::remove_file(&output_path);
         }
         let _ = self.db.delete(&task.id);
+        self.cookies.remove(&task.id);
         self.tasks.remove(self.selected);
         if self.selected >= self.tasks.len() && self.selected > 0 {
             self.selected -= 1;
@@ -1047,6 +1092,7 @@ impl App {
             .count();
         for id in completed_ids {
             let _ = self.db.delete(&id);
+            self.cookies.remove(&id);
         }
 
         // Clear completed entries from the manager only. Keep the actual

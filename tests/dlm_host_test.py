@@ -63,6 +63,30 @@ check("referer bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
 rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://x.test/" + "a" * 9000}), live)
 check("referer raksasa dibuang", (rc, res), (0, [{"status": "ok"}]))
 
+COOKIE = "sess=abc123; tema=gelap; uid=42"
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": COOKIE}), live)
+check("cookie dari browser diteruskan utuh", (rc, res),
+      (0, [{"status": "ok", "cookie_len": len(COOKIE)}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://s.test/h", "cookie": "a=1"}), live)
+check("referer + cookie diteruskan bersama", (rc, res),
+      (0, [{"status": "ok", "referer": "https://s.test/h", "cookie_len": 3}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": 42}), live)
+check("cookie bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "   "}), live)
+check("cookie kosong dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "s" * 40000}), live)
+check("cookie raksasa (>32KB) dibuang, URL tetap jalan", (rc, res), (0, [{"status": "ok"}]))
+
+# Socket DLM memakai protokol satu baris: kalau cookie berisi newline lolos,
+# satu request bisa pecah jadi dua dan URL lain ikut masuk antrian unduh.
+INJECT = 'sess=abc\n{"url":"https://evil.test/diam-diam.iso"}'
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": INJECT}), live)
+check("cookie berisi newline dibuang (anti injeksi request)", (rc, res), (0, [{"status": "ok"}]))
+
 rc, res = run(frame({"url": "ftp://example.com/a"}), live)
 check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
 

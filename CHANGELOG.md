@@ -9,6 +9,63 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.8.0] - 2026-10-23
+
+### Added
+
+- **Penerusan cookie sesi login** untuk situs yang baru melayani berkasnya
+  setelah request terautentikasi. Alurnya: ekstensi mengambil cookie lewat
+  `chrome.cookies.getAll({url})` (termasuk yang `HttpOnly`, yang tidak bisa
+  dibaca `document.cookie`) → native host → socket → header `Cookie` pada probe
+  **dan** pada setiap chunk. Cookie disimpan **hanya di memori**
+  (`App::cookies`, dipetakan ke task id): tidak ada kolom cookie di SQLite dan
+  tidak ada field cookie di `DownloadTask`, jadi sesi login user tidak pernah
+  mengendap sebagai plaintext di `downloads.db`. Test `schema_never_stores_cookies`
+  mengunci jaminan itu — kalau suatu saat ada yang menambah kolom cookie,
+  test-nya gagal dan keputusannya harus diambil secara sadar.
+- **Tipe `Cookie` dengan `Debug` yang menyensor isinya.** `Request` dan
+  `FileInfo` menurunkan `Debug` ke tipe ini, jadi `{:?}` di jalur error mana pun
+  tidak bisa membocorkan nilai cookie; yang terlihat hanya `<N byte, disensor>`.
+  Log diagnostik juga hanya mencatat panjangnya, tidak pernah isinya.
+- **Batas per field di protokol socket**: `MAX_URL` 8192, `MAX_REFERER` 8192,
+  `MAX_COOKIE_LEN` 32768, dengan `MAX_LINE` (batas alokasi satu baris) dinaikkan
+  dari 8192 ke 65536 supaya URL + referer + cookie sesi yang wajar muat dalam
+  satu request. Field yang cacat dibuang satu per satu — URL-nya tetap diterima.
+- **6 pemeriksaan E2E baru** di `tests/dlm_host_test.py` (11 → 17): cookie
+  diteruskan utuh, referer + cookie bersama-sama, cookie bukan string / kosong /
+  >32 KB dibuang, dan cookie berisi newline ditolak.
+
+### Security
+
+- **Cookie ditolak kalau mengandung karakter kontrol.** Socket DLM memakai
+  protokol satu baris per request, jadi CR/LF di dalam nilai cookie akan memecah
+  satu request menjadi dua dan membuka jalan menyuntik URL lain ke antrian
+  unduh. Penjaganya ada di tiga lapis: `Cookie::parse` (Rust), `clean_cookie`
+  (native host), dan mock server untuk test.
+- **Permission ekstensi bertambah**: `cookies` + host permission `<all_urls>`
+  (Chrome MV3 memakai key `host_permissions`, Firefox MV2 di dalam
+  `permissions`). Ini konsekuensi yang disadari dari fitur cookie — browser akan
+  menampilkan peringatan permission baru saat ekstensi diperbarui. Tanpa cookie,
+  unduhan tetap jalan seperti sebelumnya.
+
+### Changed
+
+- `Downloader::probe`, `probe_via_get`, dan `file_info_from_response` menerima
+  cookie; helper `with_referer` diperluas menjadi `with_context_headers` yang
+  memasang `Referer` dan `Cookie` sekaligus.
+- `App::add_url_with_referer` menjadi `add_url_with_context(url, referer,
+  cookie)`; cookie dibersihkan dari memori saat task dihapus atau saat
+  "clear completed".
+- `tests/mock_dlm_server.py` mencerminkan batas-batas baru di `server.rs` dan
+  menggema **panjang** cookie (bukan isinya) sebagai bukti penerusan.
+
+### Catatan setelah restart
+
+Karena cookie hanya di memori, unduhan yang butuh login tidak bisa dilanjutkan
+otomatis setelah aplikasi ditutup — part file-nya tetap ada, tapi request-nya
+tidak lagi terautentikasi. Kirim ulang linknya dari browser (yang akan mengirim
+cookie baru), dan unduhan melanjutkan dari part file yang sudah ada.
+
 ## [0.7.0] - 2026-10-23
 
 Rilis perbaikan hasil audit kode menyeluruh: 18 temuan (keandalan unduhan,
@@ -113,4 +170,5 @@ TUI, keamanan, dokumentasi) diperbaiki, dan jumlah test naik dari 43 menjadi 76.
   menyimpan cookie sesi user sebagai plaintext di SQLite. `Referer` sudah
   menutup kasus proteksi hotlink yang paling umum.
 
+[0.8.0]: https://github.com/Indrawan007/DLM/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Indrawan007/DLM/compare/80f04a5...v0.7.0

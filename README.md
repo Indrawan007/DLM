@@ -102,6 +102,37 @@ Ekstensi juga mengirim halaman asal link (`pageUrl`), dan DLM meneruskannya
 sebagai header `Referer` pada probe maupun setiap request chunk — ini yang
 membuat link dari situs dengan hotlink protection tidak langsung kena `403`.
 
+### Cookie (situs yang butuh login)
+
+Banyak situs baru melayani berkasnya kalau request membawa sesi login user.
+Untuk itu ekstensi mengambil cookie lewat `chrome.cookies.getAll({url})` —
+termasuk cookie `HttpOnly` yang tidak bisa dibaca `document.cookie` — lalu
+mengirimnya ke DLM, yang memasangnya sebagai header `Cookie` pada probe dan
+pada setiap chunk.
+
+**Cookie hanya hidup di memori.** Tidak ada kolom cookie di SQLite dan tidak
+ada field cookie di `DownloadTask`, jadi sesi login Anda tidak pernah tertulis
+ke `downloads.db` (ada test `schema_never_stores_cookies` yang mengunci ini).
+Nilainya juga tidak pernah dicetak: tipe `Cookie` punya `Debug` yang menyensor
+isi, dan log `[l]` hanya menyebut jumlah byte-nya.
+
+Konsekuensinya: setelah DLM ditutup, unduhan yang butuh login tidak bisa
+dilanjutkan otomatis — part file-nya tetap ada, tapi request-nya tidak lagi
+terautentikasi. Kirim ulang linknya dari browser; cookie baru ikut terkirim dan
+unduhan melanjutkan dari part file yang sudah ada.
+
+**Permission yang dibutuhkan**: `cookies` + host permission `<all_urls>`
+(Chrome MV3 memakai key `host_permissions`, Firefox MV2 menaruhnya di
+`permissions`). Browser akan menampilkan peringatan permission baru saat
+ekstensi diperbarui — itu memang konsekuensi fitur ini. Kalau Anda tidak
+membutuhkannya, hapus `"cookies"` dan `"<all_urls>"` dari manifest: pengambilan
+cookie gagal dengan anggun dan unduhan tetap jalan seperti sebelumnya.
+
+Cookie yang cacat dibuang satu per satu, bukan membuat seluruh request ditolak:
+bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
+(CR/LF akan memecah protokol socket yang satu-baris-per-request, jadi itu
+ditolak sebagai pencegahan injeksi).
+
 Kalau DLM sudah berjalan di sesi yang sama, instance kedua tidak akan merebut
 socket-nya (socket yang masih hidup dideteksi dulu, instance kedua mengalah dan
 mencatatnya di log `[l]`).

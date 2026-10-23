@@ -227,8 +227,31 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Database, DbTask};
+    use super::{Database, DbTask, MIGRATIONS, SCHEMA};
     use rusqlite::Connection;
+
+    #[test]
+    fn schema_never_stores_cookies() {
+        // Jaminan "cookie hanya hidup di memori" dijaga di sini: tidak boleh
+        // ada kolom cookie di skema maupun di migrasi. Cookie sesi user yang
+        // tertulis ke downloads.db berarti plaintext di disk — persis yang
+        // sengaja dihindari. Kalau suatu hari kolom itu memang dibutuhkan,
+        // test ini akan gagal dan keputusannya harus diambil secara sadar.
+        assert!(
+            !SCHEMA.to_lowercase().contains("cookie"),
+            "skema downloads tidak boleh punya kolom cookie"
+        );
+        for (column, ddl) in MIGRATIONS {
+            assert!(
+                !column.to_lowercase().contains("cookie"),
+                "migrasi menambah kolom cookie"
+            );
+            assert!(
+                !ddl.to_lowercase().contains("cookie"),
+                "DDL migrasi menyebut cookie: {ddl}"
+            );
+        }
+    }
 
     fn db() -> Database {
         Database::with_connection(Connection::open_in_memory().unwrap()).unwrap()
