@@ -166,7 +166,6 @@ jobs:
   # `formatted-src`, lalu timpa file lokal. Tidak jalan pada push/PR.
   fmt-fix:
     name: Hasilkan src terformat (artifact, manual)
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
