@@ -53,7 +53,7 @@ notifications = true
 clipboard_monitor = true # pantau clipboard
 clipboard_auto_add = false # true = URL hasil copy langsung masuk antrian
 socket_server = true     # socket untuk ekstensi browser
-user_agent = "dlm/0.7.0" # default-nya mengikuti versi aplikasi
+user_agent = "dlm/<versi>" # default-nya mengikuti versi aplikasi
 
 [theme]
 header = "Cyan"          # nama warna, "#RRGGBB", atau "Rgb(255,87,51)"
@@ -110,6 +110,15 @@ termasuk cookie `HttpOnly` yang tidak bisa dibaca `document.cookie` — lalu
 mengirimnya ke DLM, yang memasangnya sebagai header `Cookie` pada probe dan
 pada setiap chunk.
 
+**Cookie hanya dikirim ke origin tempat ia diambil** (`skema + host + port`).
+Ini penting karena probe menyimpan URL *final* hasil redirect dan URL itulah
+yang dipakai semua request chunk — tanpa pengikat ini, unduhan yang berbelok ke
+CDN di host lain akan ikut menerima sesi login Anda. Pencocokannya sengaja lebih
+ketat daripada aturan domain cookie di browser: satu unduhan berasal dari satu
+halaman, jadi tidak ada alasan mengirim sesinya ke host lain. Kalau cookie
+ditahan karena origin berubah, alasannya dicatat sekali di log `[l]` (unduhan
+ber-login biasanya berakhir `403` di titik itu).
+
 **Cookie hanya hidup di memori.** Tidak ada kolom cookie di SQLite dan tidak
 ada field cookie di `DownloadTask`, jadi sesi login Anda tidak pernah tertulis
 ke `downloads.db` (ada test `schema_never_stores_cookies` yang mengunci ini).
@@ -123,7 +132,9 @@ unduhan melanjutkan dari part file yang sudah ada.
 
 **Permission yang dibutuhkan**: `cookies` + host permission `<all_urls>`
 (Chrome MV3 memakai key `host_permissions`, Firefox MV2 menaruhnya di
-`permissions`). Browser akan menampilkan peringatan permission baru saat
+`permissions`). Permission `downloads` **tidak** diminta: fitur "intercept
+semua download browser" di `background.js` masih berupa komentar, dan meminta
+hak yang tidak dipakai hanya memperbesar permukaan serangan. Browser akan menampilkan peringatan permission baru saat
 ekstensi diperbarui — itu memang konsekuensi fitur ini. Kalau Anda tidak
 membutuhkannya, hapus `"cookies"` dan `"<all_urls>"` dari manifest: pengambilan
 cookie gagal dengan anggun dan unduhan tetap jalan seperti sebelumnya.
@@ -137,17 +148,68 @@ Kalau DLM sudah berjalan di sesi yang sama, instance kedua tidak akan merebut
 socket-nya (socket yang masih hidup dideteksi dulu, instance kedua mengalah dan
 mencatatnya di log `[l]`).
 
-## Hyprland
+## Arch Linux + Hyprland
+
+DLM tidak punya kode khusus distro: ia program Rust yang memanggil `hyprctl`,
+`wl-paste`, dan daemon notifikasi sebagai proses eksternal. Di Arch + Hyprland
+semuanya jalan apa adanya; yang perlu diperhatikan hanya daftar paketnya.
 
 ```sh
+sudo pacman -S --needed rust base-devel python wl-clipboard hyprland kitty mako
+```
+
+**Untuk build**
+
+| Paket | Kenapa dibutuhkan |
+| --- | --- |
+| `rust` | `cargo build --release` |
+| `base-devel` | C compiler + `make`: `rusqlite` memakai fitur `bundled`, jadi SQLite ikut di-compile dari sumber saat build |
+
+TLS memakai **rustls** (`reqwest` dimatikan fitur default-nya), jadi **tidak**
+perlu `openssl` atau `pkg-config`. Tidak ada dependensi C di luar SQLite.
+
+**Untuk runtime**
+
+| Paket | Untuk apa | Wajib? |
+| --- | --- | --- |
+| `python` | `dlm-host.py` (native messaging host) | hanya untuk integrasi browser |
+| `hyprland` | `hyprctl`: window rule + scratchpad | tidak — tanpa `hyprctl`, DLM jalan sebagai TUI biasa dan bagian `[hyprland]` dilewati |
+| `kitty` | terminal yang dipanggil `hyprland/dlm.sh` | tidak — ganti lewat `DLM_TERMINAL` |
+| `wl-clipboard` | `wl-paste --watch`, monitor clipboard Wayland | tidak — tanpa ini monitor clipboard nonaktif dan alasannya dicatat di log `[l]` |
+| `mako` / `dunst` / `swaync` | daemon notifikasi | tidak — **Hyprland tidak membawa daemon notifikasi sendiri**; tanpa salah satunya notifikasi gagal dan penyebabnya dicatat di log `[l]` |
+
+Setiap dependensi opsional yang hilang dicatat ke log diagnostik, bukan membuat
+aplikasi mogok: yang berkurang hanya fiturnya.
+
+### Memasang launcher di Hyprland
+
+```sh
+cargo install --path .   # atau: sudo install target/release/dlm /usr/local/bin/
 cp hyprland/dlm.sh ~/.config/dlm/
 chmod +x ~/.config/dlm/dlm.sh
 # hyprland.conf
 bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
 ```
 
-DLM terbuka sebagai scratchpad (`special:dlm`). Terminal default `kitty`, bisa
-diganti lewat variabel `DLM_TERMINAL`.
+`dlm` harus ada di `PATH`, karena skrip memanggilnya lewat nama (bukan path ke
+repo). DLM lalu terbuka sebagai scratchpad (`special:dlm`).
+
+Terminal default `kitty`, bisa diganti lewat variabel `DLM_TERMINAL`:
+
+```sh
+DLM_TERMINAL=alacritty ~/.config/dlm/dlm.sh
+```
+
+Skripnya menjalankan `<terminal> --class dlm -e dlm`, jadi terminal pengganti
+harus menerima `--class` — kitty, alacritty, dan wezterm bisa. `foot` memakai
+`--app-id`, bukan `--class`; kalau itu terminal Anda, salin `dlm.sh` lalu ganti
+argumennya agar window rule `class:^(dlm)$` tetap cocok.
+
+Aturan window juga bisa diterapkan oleh aplikasinya sendiri: isi
+`[hyprland] enabled = true` di `~/.config/dlm/config.toml` dan DLM mengirim
+`hyprctl keyword windowrulev2 ...` saat start (satu perintah per opsi: float,
+workspace, size, center). Kalau `hyprctl` menolak salah satunya, penolakannya
+dicatat di log `[l]` dan DLM tetap jalan.
 
 ## Pengembangan
 

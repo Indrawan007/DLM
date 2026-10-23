@@ -33,7 +33,7 @@ pub struct Request {
     pub referer: Option<String>,
     /// Header `Cookie` (sesi login user) untuk situs yang menolak request
     /// tanpa autentikasi. `None` kalau browser tidak mengirimnya atau isinya
-    /// ditolak `Cookie::parse`. Tidak pernah dipersisten ke SQLite.
+    /// ditolak `Cookie::for_url`. Tidak pernah dipersisten ke SQLite.
     pub cookie: Option<Cookie>,
 }
 
@@ -253,13 +253,15 @@ fn parse_request(line: &str) -> ParsedLine {
             .filter(|value| value.len() <= MAX_REFERER)
             .map(str::to_string);
         // Cookie diperlakukan sama: kalau cacat, dibuang — unduhannya tetap
-        // jalan, hanya saja tanpa sesi login. `Cookie::parse` juga menolak
+        // jalan, hanya saja tanpa sesi login. `Cookie::for_url` menolak
         // karakter kontrol supaya protokol satu-baris ini tidak bisa dipecah
-        // menjadi dua request (injeksi).
+        // menjadi dua request (injeksi), sekaligus mengikat cookie ke origin
+        // URL pada request ini. Pengikat itu yang membuatnya tidak ikut
+        // terkirim ke host lain setelah redirect.
         let cookie = value
             .get("cookie")
             .and_then(|field| field.as_str())
-            .and_then(Cookie::parse);
+            .and_then(|raw| Cookie::for_url(raw, url));
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
@@ -410,7 +412,7 @@ mod tests {
             ParsedLine::Valid(Request {
                 url: "https://cdn.test/f.iso".into(),
                 referer: None,
-                cookie: Cookie::parse("sess=abc; tema=gelap"),
+                cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
             })
         );
     }
@@ -442,7 +444,11 @@ mod tests {
             "sess=abc\u{0}",
             "sess=abc\u{7f}",
         ] {
-            assert_eq!(Cookie::parse(raw), None, "{raw:?} harus ditolak");
+            assert_eq!(
+                Cookie::for_url(raw, "https://cdn.test/f"),
+                None,
+                "{raw:?} harus ditolak"
+            );
         }
         // Lewat JSON (newline ter-escape) juga tetap ditolak.
         assert_eq!(
@@ -453,8 +459,11 @@ mod tests {
 
     #[test]
     fn oversized_cookie_is_rejected_at_the_boundary() {
-        assert!(Cookie::parse(&"s".repeat(MAX_COOKIE_LEN)).is_some());
-        assert_eq!(Cookie::parse(&"s".repeat(MAX_COOKIE_LEN + 1)), None);
+        assert!(Cookie::for_url(&"s".repeat(MAX_COOKIE_LEN), "https://cdn.test/f").is_some());
+        assert_eq!(
+            Cookie::for_url(&"s".repeat(MAX_COOKIE_LEN + 1), "https://cdn.test/f"),
+            None
+        );
         let line = format!(
             r#"{{"url":"https://cdn.test/f","cookie":"{}"}}"#,
             "s".repeat(MAX_COOKIE_LEN + 1)
@@ -480,7 +489,7 @@ mod tests {
 
     #[test]
     fn cookie_debug_never_leaks_the_value() {
-        let cookie = Cookie::parse("sessionid=RAHASIA-USER").unwrap();
+        let cookie = Cookie::for_url("sessionid=RAHASIA-USER", "https://cdn.test/f").unwrap();
         let rendered = format!("{cookie:?}");
         assert!(
             !rendered.contains("RAHASIA"),

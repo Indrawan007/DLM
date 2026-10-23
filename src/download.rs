@@ -45,17 +45,30 @@ pub const MAX_COOKIE_LEN: usize = 32_768;
 /// berjalan (lihat `App::cookies`). Konsekuensinya setelah restart unduhan yang
 /// butuh login harus dikirim ulang dari browser; sebagai gantinya tidak ada sesi
 /// user yang mengendap sebagai plaintext di `downloads.db`.
+///
+/// Selain itu cookie **terikat pada origin tempat ia dikumpulkan** dan hanya
+/// dipasang pada request ke origin yang sama. Unduhan sering ter-redirect ke
+/// CDN di host lain, dan URL final itulah yang dipakai semua request chunk —
+/// tanpa pengikat ini, sesi login user untuk `situs.com` ikut terkirim ke
+/// `cdn.pihak-ketiga.com`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Cookie(String);
+pub struct Cookie {
+    value: String,
+    /// Origin (`https://host[:port]`) tempat cookie ini dikumpulkan browser.
+    origin: String,
+}
 
 impl Cookie {
-    /// Bangun dari header `Cookie` mentah (`nama=nilai; nama2=nilai2`).
+    /// Bangun dari header `Cookie` mentah (`nama=nilai; nama2=nilai2`) untuk
+    /// `origin_url` — URL yang cookie-nya diambil oleh browser.
     ///
-    /// `None` kalau kosong, lebih dari `MAX_COOKIE_LEN` byte, atau mengandung
-    /// karakter kontrol. Yang terakhir itu penting: socket DLM memakai protokol
-    /// satu baris per request, jadi CR/LF di dalam cookie akan memecah satu
-    /// request menjadi dua dan membuka jalan untuk menyuntik request lain.
-    pub fn parse(raw: &str) -> Option<Self> {
+    /// `None` kalau kosong, lebih dari `MAX_COOKIE_LEN` byte, mengandung
+    /// karakter kontrol, atau `origin_url` bukan http(s) yang bisa diparse.
+    ///
+    /// Karakter kontrol penting ditolak: socket DLM memakai protokol satu baris
+    /// per request, jadi CR/LF di dalam cookie akan memecah satu request menjadi
+    /// dua dan membuka jalan untuk menyuntik request lain.
+    pub fn for_url(raw: &str, origin_url: &str) -> Option<Self> {
         // Karakter kontrol diperiksa SEBELUM trim. Kalau trim() dijalankan
         // lebih dulu, "sess=abc\r" akan "dirapikan" menjadi nilai yang tampak
         // sah — padahal pengirimnya jelas mengirim sesuatu yang tidak wajar,
@@ -67,18 +80,54 @@ impl Cookie {
         if value.is_empty() || value.len() > MAX_COOKIE_LEN {
             return None;
         }
-        Some(Self(value.to_string()))
+        let parsed = url::Url::parse(origin_url).ok()?;
+        // Hanya http(s): skema lain tidak punya origin yang bisa dicocokkan
+        // dengan request unduhan, dan memang tidak pernah sampai ke sini
+        // (server menolak skema non-http lebih dulu).
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if origin == "null" {
+            return None;
+        }
+        Some(Self {
+            value: value.to_string(),
+            origin,
+        })
+    }
+
+    /// Apakah cookie ini boleh dipasang pada request ke `request_url`?
+    ///
+    /// Hanya kalau origin-nya identik (skema + host + port). URL rusak atau
+    /// origin yang berbeda berarti cookie TIDAK dikirim — gagal aman.
+    pub fn applies_to(&self, request_url: &str) -> bool {
+        match url::Url::parse(request_url) {
+            Ok(parsed) => parsed.origin().ascii_serialization() == self.origin,
+            Err(_) => false,
+        }
     }
 
     /// Nilai yang dipasang di header `Cookie`.
     pub fn header_value(&self) -> &str {
-        &self.0
+        &self.value
+    }
+
+    /// Origin tempat cookie ini dikumpulkan. Bukan rahasia (hanya skema+host),
+    /// dan berguna untuk mendiagnosis "kenapa cookie saya tidak dikirim".
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 }
 
 impl std::fmt::Debug for Cookie {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Cookie(<{} byte, disensor>)", self.0.len())
+        write!(
+            f,
+            "Cookie(<{} byte ke {}, disensor>)",
+            self.value.len(),
+            self.origin
+        )
     }
 }
 
@@ -167,7 +216,7 @@ impl Downloader {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match with_context_headers(self.client.head(url), referer, cookie)
+            match with_context_headers(self.client.head(url), url, referer, cookie)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
@@ -263,6 +312,7 @@ impl Downloader {
         // sampai reqwest menutupnya.
         let resp = with_context_headers(
             self.client.get(url).header("Range", "bytes=0-0"),
+            url,
             referer,
             cookie,
         )
@@ -366,6 +416,7 @@ impl Downloader {
         let requested_range = existing > 0 && info.accept_ranges;
         let request = with_context_headers(
             self.client.get(&info.url),
+            &info.url,
             info.referer.as_deref(),
             info.cookie.as_ref(),
         );
@@ -732,6 +783,7 @@ fn refill_and_spend(tokens: f64, elapsed_secs: f64, limit_bps: u64, bytes: u64) 
 /// login user, jadi `Cookie` ikut dipasang di probe maupun di setiap chunk.
 fn with_context_headers(
     request: reqwest::RequestBuilder,
+    url: &str,
     referer: Option<&str>,
     cookie: Option<&Cookie>,
 ) -> reqwest::RequestBuilder {
@@ -739,9 +791,12 @@ fn with_context_headers(
         Some(value) if !value.trim().is_empty() => request.header("Referer", value),
         _ => request,
     };
+    // Cookie HANYA untuk origin asalnya. `url` di sini adalah URL yang
+    // benar-benar diminta (untuk chunk: URL final hasil redirect), jadi kalau
+    // unduhan berbelok ke host lain, sesi login user tidak ikut terkirim.
     match cookie {
-        Some(value) => request.header("Cookie", value.header_value()),
-        None => request,
+        Some(value) if value.applies_to(url) => request.header("Cookie", value.header_value()),
+        _ => request,
     }
 }
 
@@ -804,6 +859,7 @@ async fn download_one_chunk(
         client
             .get(url)
             .header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
+        url,
         referer.as_deref(),
         cookie.as_ref(),
     )
@@ -1133,11 +1189,25 @@ fn file_info_from_response(
     let filename_from_content_disposition = header_filename.is_some();
     let filename = header_filename.unwrap_or_else(|| fallback_filename.to_string());
 
+    // URL FINAL setelah semua redirect diikuti. Request berikutnya (satu
+    // per chunk!) memakai URL ini, jadi redirect tidak diulang berkali-kali
+    // dan URL bertoken sekali-pakai tidak diminta ulang.
+    let resolved_url = response.url().to_string();
+    // Konsekuensinya: cookie milik origin asal bisa jadi tidak berlaku lagi
+    // untuk host hasil redirect, dan `with_context_headers` akan menahannya.
+    // Catat sekali di sini (bukan per chunk) — unduhan yang butuh login
+    // biasanya berakhir 403 di titik ini, dan tanpa catatan tersebut
+    // penyebabnya tidak terlihat dari TUI.
+    if let Some(cookie) = cookie.filter(|value| !value.applies_to(&resolved_url)) {
+        crate::diag::log(format!(
+            "🔒 Cookie origin {} TIDAK dikirim ke {} (berbeda setelah redirect)",
+            cookie.origin(),
+            crate::ui::truncate(&resolved_url, 60)
+        ));
+    }
+
     FileInfo {
-        // URL FINAL setelah semua redirect diikuti. Request berikutnya (satu
-        // per chunk!) memakai URL ini, jadi redirect tidak diulang berkali-
-        // kali dan URL bertoken sekali-pakai tidak diminta ulang.
-        url: response.url().to_string(),
+        url: resolved_url,
         filename,
         filename_from_content_disposition,
         filename_from_url_query: !filename_from_content_disposition && fallback_from_query,
@@ -1362,7 +1432,7 @@ mod tests {
             total_size: 10,
             accept_ranges: true,
             referer: Some("https://situs.test/halaman".into()),
-            cookie: Cookie::parse("sessionid=RAHASIA-USER"),
+            cookie: Cookie::for_url("sessionid=RAHASIA-USER", "https://cdn.test/f.zip"),
         };
         let rendered = format!("{info:?}");
         assert!(!rendered.contains("RAHASIA"), "bocor: {rendered}");
@@ -1374,13 +1444,46 @@ mod tests {
     }
 
     #[test]
-    fn cookie_parse_trims_and_rejects_the_obvious_junk() {
+    fn cookie_for_url_trims_and_rejects_the_obvious_junk() {
         assert_eq!(
-            Cookie::parse("  sess=abc  ").map(|c| c.header_value().to_string()),
+            Cookie::for_url("  sess=abc  ", "https://situs.test/f.zip")
+                .map(|c| c.header_value().to_string()),
             Some("sess=abc".to_string())
         );
-        assert_eq!(Cookie::parse(""), None);
-        assert_eq!(Cookie::parse("   "), None);
+        assert_eq!(Cookie::for_url("", "https://situs.test/f"), None);
+        assert_eq!(Cookie::for_url("   ", "https://situs.test/f"), None);
+        // Origin yang tidak bisa dipakai: cookie ditolak, bukan diterima tanpa
+        // pengikat (tanpa pengikat ia akan ikut ke host mana pun).
+        assert_eq!(Cookie::for_url("sess=abc", "bukan url"), None);
+        assert_eq!(Cookie::for_url("sess=abc", "data:text/html,x"), None);
+        assert_eq!(Cookie::for_url("sess=abc", "file:///etc/passwd"), None);
+        assert_eq!(Cookie::for_url("sess=abc", "ftp://situs.test/f"), None);
+    }
+
+    #[test]
+    fn cookie_hanya_dikirim_ke_origin_asalnya() {
+        // Ini yang mencegah kebocoran: probe menyimpan URL FINAL hasil redirect,
+        // dan URL itulah yang dipakai semua request chunk. Tanpa pengikat
+        // origin, sesi login user untuk satu host terkirim ke host lain.
+        let cookie = Cookie::for_url("sess=abc", "https://situs.test/unduh/f.zip").unwrap();
+        assert_eq!(cookie.origin(), "https://situs.test");
+
+        assert!(cookie.applies_to("https://situs.test/cdn/berkas.bin"));
+        assert!(cookie.applies_to("https://situs.test"));
+
+        assert!(!cookie.applies_to("https://cdn.pihak-ketiga.test/f.zip"));
+        assert!(!cookie.applies_to("https://sub.situs.test/f.zip"));
+        assert!(!cookie.applies_to("http://situs.test/f.zip"));
+        assert!(!cookie.applies_to("https://situs.test:8443/f.zip"));
+        assert!(!cookie.applies_to("bukan url"));
+    }
+
+    #[test]
+    fn port_non_default_adalah_bagian_dari_origin() {
+        let cookie = Cookie::for_url("sess=abc", "https://situs.test:8443/f.zip").unwrap();
+        assert_eq!(cookie.origin(), "https://situs.test:8443");
+        assert!(cookie.applies_to("https://situs.test:8443/lain.bin"));
+        assert!(!cookie.applies_to("https://situs.test/f.zip"));
     }
 
     #[test]

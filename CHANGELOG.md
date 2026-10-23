@@ -9,6 +9,39 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.8.1] - 2026-10-23
+
+Rilis perbaikan (PATCH) untuk perilaku yang sudah ada sejak sebelum 0.8.0.
+Tidak ada perubahan antarmuka, format config, skema DB, argumen CLI, maupun
+protokol socket.
+
+### Security
+
+- **Permission `downloads` dibuang dari kedua manifest ekstensi.** Hak itu
+  hanya dipakai oleh blok kode yang dikomentari (fitur opsional "intercept
+  semua download browser"), jadi selama ini ekstensi meminta hak yang tidak
+  pernah digunakan. Meminta permission berlebih memperbesar permukaan serangan
+  dan menyulitkan review toko ekstensi. Cara memasangnya kembali dicatat di
+  `background.js` tepat di atas blok tersebut.
+
+### Fixed
+
+- **Gagalnya notifikasi desktop tidak lagi ditelan diam-diam.** Hyprland — dan
+  banyak compositor Wayland minimal lainnya — **tidak membawa daemon notifikasi
+  sendiri**, jadi tanpa `mako`/`dunst`/`swaync` keempat pemanggil `show()`
+  selalu gagal. Versi lama memakai `let _ = ...show()` sehingga yang terlihat
+  user hanyalah "tidak ada notifikasi" tanpa petunjuk sebabnya; sekarang
+  penyebabnya masuk log diagnostik (ticker footer dan overlay `[l] Log`) beserta
+  nama daemon yang perlu dipasang.
+
+### Added
+
+- **Dokumentasi dependensi Arch Linux + Hyprland** di README: paket apa yang
+  dibutuhkan untuk build (`base-devel` untuk C compiler karena `rusqlite`
+  memakai fitur `bundled`; tidak perlu OpenSSL karena TLS memakai `rustls`) dan
+  untuk runtime (`wl-clipboard`, daemon notifikasi, terminal, `hyprctl`), plus
+  mana yang wajib dan mana yang opsional beserta perilaku degrade-nya.
+
 ## [0.8.0] - 2026-10-23
 
 ### Added
@@ -17,7 +50,8 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   setelah request terautentikasi. Alurnya: ekstensi mengambil cookie lewat
   `chrome.cookies.getAll({url})` (termasuk yang `HttpOnly`, yang tidak bisa
   dibaca `document.cookie`) → native host → socket → header `Cookie` pada probe
-  **dan** pada setiap chunk. Cookie disimpan **hanya di memori**
+  **dan** pada setiap chunk — selama host tujuannya masih origin yang sama
+  (lihat bagian Security di bawah). Cookie disimpan **hanya di memori**
   (`App::cookies`, dipetakan ke task id): tidak ada kolom cookie di SQLite dan
   tidak ada field cookie di `DownloadTask`, jadi sesi login user tidak pernah
   mengendap sebagai plaintext di `downloads.db`. Test `schema_never_stores_cookies`
@@ -40,8 +74,22 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 - **Cookie ditolak kalau mengandung karakter kontrol.** Socket DLM memakai
   protokol satu baris per request, jadi CR/LF di dalam nilai cookie akan memecah
   satu request menjadi dua dan membuka jalan menyuntik URL lain ke antrian
-  unduh. Penjaganya ada di tiga lapis: `Cookie::parse` (Rust), `clean_cookie`
+  unduh. Penjaganya ada di tiga lapis: `Cookie::for_url` (Rust), `clean_cookie`
   (native host), dan mock server untuk test.
+- **Cookie terikat pada origin tempat ia dikumpulkan** dan hanya dipasang pada
+  request ke origin yang sama (`skema + host + port`). Ini penting karena probe
+  menyimpan **URL final hasil redirect** dan URL itulah yang dipakai semua
+  request chunk: tanpa pengikat, unduhan yang berbelok ke CDN di host lain akan
+  menerima sesi login user untuk situs asal — kebocoran kredensial ke pihak
+  ketiga. `Cookie::for_url(raw, url)` menolak URL non-http(s) dan origin `null`;
+  `Cookie::applies_to(url)` yang memutuskan apakah header dipasang. Pencocokan
+  origin sengaja lebih ketat daripada aturan domain cookie browser: satu
+  unduhan berasal dari satu halaman, jadi tidak ada alasan mengirim sesinya ke
+  host lain. Kalau cookie ditahan, alasannya dicatat **sekali** ke log
+  diagnostik (bukan per chunk), karena unduhan ber-login biasanya berakhir 403
+  di titik itu dan tanpa catatan tersebut penyebabnya tak terlihat dari TUI.
+  *(Diperbaiki sebelum 0.8.0 dirilis, jadi tidak ada versi terkirim yang
+  membocorkan cookie lintas origin.)*
 - **Permission ekstensi bertambah**: `cookies` + host permission `<all_urls>`
   (Chrome MV3 memakai key `host_permissions`, Firefox MV2 di dalam
   `permissions`). Ini konsekuensi yang disadari dari fitur cookie — browser akan
@@ -51,8 +99,9 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 ### Changed
 
 - `Downloader::probe`, `probe_via_get`, dan `file_info_from_response` menerima
-  cookie; helper `with_referer` diperluas menjadi `with_context_headers` yang
-  memasang `Referer` dan `Cookie` sekaligus.
+  cookie; helper `with_referer` diperluas menjadi `with_context_headers(request,
+  url, referer, cookie)` yang memasang `Referer` dan — hanya kalau
+  `cookie.applies_to(url)` — `Cookie` sekaligus.
 - `App::add_url_with_referer` menjadi `add_url_with_context(url, referer,
   cookie)`; cookie dibersihkan dari memori saat task dihapus atau saat
   "clear completed".

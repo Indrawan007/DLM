@@ -467,6 +467,12 @@ impl App {
         // Cookie dipetakan ke task id di memori saja — tidak ada kolom cookie
         // di SQLite, jadi tidak ada sesi user yang tertulis ke disk.
         if let Some(cookie) = cookie {
+            // Yang dicatat hanya panjang dan origin; nilainya tidak pernah.
+            diag::log(format!(
+                "🔑 Cookie {} byte untuk origin {} diterima (hanya di memori)",
+                cookie.header_value().len(),
+                cookie.origin()
+            ));
             self.cookies.insert(id.clone(), cookie);
         }
         self.selected = 0;
