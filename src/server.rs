@@ -482,7 +482,10 @@ mod tests {
     fn cookie_debug_never_leaks_the_value() {
         let cookie = Cookie::parse("sessionid=RAHASIA-USER").unwrap();
         let rendered = format!("{cookie:?}");
-        assert!(!rendered.contains("RAHASIA"), "bocor lewat Debug: {rendered}");
+        assert!(
+            !rendered.contains("RAHASIA"),
+            "bocor lewat Debug: {rendered}"
+        );
         assert!(rendered.contains("disensor"), "Debug: {rendered}");
 
         // Request menurunkan Debug ke Cookie, jadi ikut tersensor.

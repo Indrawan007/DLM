@@ -499,10 +499,7 @@ impl App {
                     return;
                 }
             };
-            match dl
-                .probe(&url, referer.as_deref(), cookie.as_ref())
-                .await
-            {
+            match dl.probe(&url, referer.as_deref(), cookie.as_ref()).await {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }

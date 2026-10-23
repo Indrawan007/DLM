@@ -263,16 +263,16 @@ impl Downloader {
             cookie,
         )
         .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| {
-                let m = e.to_string();
-                if m.contains("dns") {
-                    anyhow::anyhow!("DNS gagal: cek koneksi internet")
-                } else {
-                    anyhow::anyhow!("Probe gagal: {}", m)
-                }
-            })?;
+        .send()
+        .await
+        .map_err(|e| {
+            let m = e.to_string();
+            if m.contains("dns") {
+                anyhow::anyhow!("DNS gagal: cek koneksi internet")
+            } else {
+                anyhow::anyhow!("Probe gagal: {}", m)
+            }
+        })?;
 
         // 200 = server mengabaikan Range (body penuh, di-drop di sini),
         // 206 = server mengirim 1 byte sesuai permintaan.
@@ -1362,7 +1362,10 @@ mod tests {
         };
         let rendered = format!("{info:?}");
         assert!(!rendered.contains("RAHASIA"), "bocor: {rendered}");
-        assert!(rendered.contains("f.zip"), "field lain harus tetap terlihat");
+        assert!(
+            rendered.contains("f.zip"),
+            "field lain harus tetap terlihat"
+        );
         assert!(rendered.contains("disensor"), "Debug: {rendered}");
     }
 
