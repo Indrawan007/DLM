@@ -56,11 +56,15 @@ impl Cookie {
     /// satu baris per request, jadi CR/LF di dalam cookie akan memecah satu
     /// request menjadi dua dan membuka jalan untuk menyuntik request lain.
     pub fn parse(raw: &str) -> Option<Self> {
-        let value = raw.trim();
-        if value.is_empty() || value.len() > MAX_COOKIE_LEN {
+        // Karakter kontrol diperiksa SEBELUM trim. Kalau trim() dijalankan
+        // lebih dulu, "sess=abc\r" akan "dirapikan" menjadi nilai yang tampak
+        // sah — padahal pengirimnya jelas mengirim sesuatu yang tidak wajar,
+        // dan menormalkan input mencurigakan bukan tugas lapisan ini.
+        if raw.chars().any(|char| char.is_control()) {
             return None;
         }
-        if value.chars().any(|char| char.is_control()) {
+        let value = raw.trim();
+        if value.is_empty() || value.len() > MAX_COOKIE_LEN {
             return None;
         }
         Some(Self(value.to_string()))

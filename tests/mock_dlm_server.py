@@ -20,10 +20,10 @@ def clean_cookie(value):
     """Meniru `Cookie::parse` di src/download.rs."""
     if not isinstance(value, str):
         return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
     value = value.strip()
     if not value or len(value) > MAX_COOKIE:
-        return None
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
         return None
     return value
 

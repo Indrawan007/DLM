@@ -87,6 +87,9 @@ INJECT = 'sess=abc\n{"url":"https://evil.test/diam-diam.iso"}'
 rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": INJECT}), live)
 check("cookie berisi newline dibuang (anti injeksi request)", (rc, res), (0, [{"status": "ok"}]))
 
+rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": "sess=abc\r"}), live)
+check("cookie ber-CR di ekor ditolak, bukan dirapikan", (rc, res), (0, [{"status": "ok"}]))
+
 rc, res = run(frame({"url": "ftp://example.com/a"}), live)
 check("skema non-http ditolak host", (rc, res), (0, [{"status": "error", "msg": "url tidak valid"}]))
 

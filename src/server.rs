@@ -4,7 +4,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use crate::diag;
-use crate::download::{Cookie, MAX_COOKIE_LEN};
+use crate::download::Cookie;
 
 /// Batas panjang satu baris request, dalam byte.
 ///
