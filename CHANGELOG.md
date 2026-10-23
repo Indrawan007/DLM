@@ -9,6 +9,68 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.9.0] - 2026-10-23
+
+### Added
+
+- **Jalur instalasi resmi.** Sebelumnya repo hanya punya `browser/install.sh`
+  (integrasi browser), dan README cuma menunjukkan `cargo build --release` lalu
+  menjalankan binary dari `target/release/` — tidak ada cara memasang DLM ke
+  sistem, jadi binary lama gampang tertinggal (misalnya masih versi lama
+  sementara kodenya sudah jauh di depan) tanpa ada yang memberi tahu.
+  - **`install.sh`** di root: memeriksa dependensi build (`cargo`, dan sebuah C
+    compiler karena `rusqlite` memakai fitur `bundled`), **melaporkan**
+    dependensi runtime yang hilang beserta efeknya alih-alih gagal diam-diam,
+    build dengan `--release --locked`, lalu memasang binary, `dlm-launcher`,
+    entri `.desktop`, dan ikon hicolor ke `~/.local` (default, tanpa sudo) atau
+    `/usr/local` (`--system`). Skripnya memverifikasi hasil lewat
+    `dlm --version` dan **memperingatkan kalau ada `dlm` lain yang membayangi di
+    `PATH`** — penyebab umum "kok versinya tidak naik-naik". Ada `--uninstall`
+    yang hanya menghapus berkas pasangannya, bukan data di `~/.config/dlm`.
+  - **`packaging/PKGBUILD`** (`dlm-git`), siap `makepkg -si`: `pkgver()`
+    menurunkan versi dari `Cargo.toml` + git sehingga tidak ada nomor versi
+    hardcode yang bisa basi; build `--locked --offline`; `check()` menjalankan
+    test secara serial; `depends` hanya `gcc-libs`, `glibc`, dan
+    `hicolor-icon-theme` (TLS memakai rustls, jadi **tidak** ada dependensi
+    OpenSSL), sementara `python`, `wl-clipboard`, `hyprland`, `kitty`, dan
+    daemon notifikasi masuk `optdepends` karena semuanya opsional. Repo dan
+    branch sumber bisa diganti lewat `DLM_REPO` / `DLM_BRANCH`.
+  - **`packaging/dlm.desktop`** + **`packaging/dlm.install`**: DLM muncul di app
+    launcher lewat `dlm-launcher` (yang membuka terminal sendiri dan, di luar
+    Hyprland, jatuh ke terminal biasa), dan pacman mencetak langkah integrasi
+    browser saat install **maupun saat upgrade** — persis langkah yang terlewat
+    waktu lokasi socket berpindah dari `/tmp` ke `$XDG_RUNTIME_DIR`.
+- **Lisensi MIT.** `LICENSE` baru, field `license` + `description` +
+  `repository` di `Cargo.toml`, `license=('MIT')` di PKGBUILD, dan bagian
+  *Lisensi* di README. Sebelumnya repo tidak menyatakan lisensi sama sekali —
+  secara hukum itu berarti semua hak dilindungi, dan membuat paketnya tidak
+  bisa diajukan ke AUR.
+- **README**: bagian *Instalasi* (tiga jalur: skrip, paket Arch, manual) dan
+  *Upgrade dari versi lama* (kenapa `browser/install.sh` wajib diulang setiap
+  upgrade, dan jaminan bahwa `config.toml` + `dlm.db` di-upgrade otomatis).
+
+### Fixed
+
+- **Bit executable skrip diperbaiki di git.** `browser/install.sh`,
+  `hyprland/dlm.sh`, dan `tests/version_check.sh` selama ini tersimpan dengan
+  mode `100644`, jadi perintah yang didokumentasikan README —
+  `./browser/install.sh` — gagal dengan *Permission denied* di clone baru
+  (README sampai perlu menyuruh `chmod +x` manual sesudah menyalin launcher).
+  Ketiganya kini `100755`, dan CI menolak regresi: setiap skrip ber-shebang
+  harus executable, sementara `PKGBUILD`/`dlm.install`/`dlm.desktop` justru
+  tidak boleh.
+
+### Changed
+
+- CI memvalidasi berkas pengemasan: `bash -n` untuk `install.sh`,
+  `packaging/PKGBUILD`, dan `packaging/dlm.install`; kelengkapan field & fungsi
+  wajib PKGBUILD; kunci wajib `.desktop`; binary yang dirujuk `Exec=` harus
+  benar-benar dipasang oleh PKGBUILD; dan `pkgver()` harus membaca
+  `Cargo.toml`.
+- `tests/version_check.sh` menambah satu penjaga: tidak boleh ada literal versi
+  (`x.y.z`) di `install.sh` maupun `packaging/` — versi paket harus selalu
+  diturunkan dari `Cargo.toml`, sama seperti aturan untuk `src/*.rs`.
+
 ## [0.8.1] - 2026-10-23
 
 Rilis perbaikan (PATCH) untuk perilaku yang sudah ada sejak sebelum 0.8.0.

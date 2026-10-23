@@ -12,13 +12,98 @@ Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 - Monitor clipboard (Wayland, `wl-paste --watch`).
 - Notifikasi desktop, statistik, tema yang bisa dikonfigurasi, dan log diagnostik in-app (`l`).
 
-## Build & jalankan
+## Instalasi
+
+Tiga jalur, pilih salah satu. Semuanya menghasilkan binary yang sama; bedanya
+hanya di mana berkasnya ditaruh dan siapa yang mengurus dependensi.
+
+### 1. Skrip pemasang (disarankan)
+
+```sh
+git clone https://github.com/Indrawan007/DLM.git
+cd DLM
+./install.sh              # build + pasang ke ~/.local/bin (tanpa sudo)
+./install.sh --system     # atau ke /usr/local/bin (memakai sudo)
+```
+
+Skripnya memeriksa dependensi build (`cargo` + sebuah C compiler, karena
+`rusqlite` memakai fitur `bundled`), **melaporkan** dependensi runtime yang
+hilang beserta efeknya alih-alih gagal diam-diam, memasang binary +
+`dlm-launcher` + entri `.desktop` + ikon hicolor, menjalankan integrasi
+browser, lalu memverifikasi hasilnya lewat `dlm --version`.
+
+Kalau ada `dlm` lain yang lebih dulu ketemu di `PATH`, Anda akan diberi tahu —
+itu penyebab umum "kok versinya tidak naik-naik" sesudah build ulang.
+
+Opsi lain: `--prefix DIR`, `--no-browser`, `--no-launcher`, `--uninstall`
+(menghapus berkas pasangannya saja, **bukan** data di `~/.config/dlm`), dan
+`--help`.
+
+### 2. Paket Arch (makepkg)
+
+```sh
+cd packaging
+makepkg -si                                     # branch default PKGBUILD
+DLM_BRANCH=arena/63207614-dlm makepkg -si       # branch lain, untuk mencoba
+```
+
+Nama paketnya `dlm-git`: `pkgver()` menurunkan versi dari `Cargo.toml` + git,
+jadi tidak pernah basi. Binary ke `/usr/bin/dlm`, launcher ke
+`/usr/bin/dlm-launcher`, ikon + `.desktop` ke `/usr/share`, dan berkas
+integrasi browser ke `/usr/share/dlm/browser/`.
+
+Sesudah memasang — dan **sesudah setiap upgrade** — pacman mencetak satu
+langkah yang tidak bisa dilakukannya sendiri karena menulis ke `$HOME` Anda:
+
+```sh
+/usr/share/dlm/browser/install.sh
+```
+
+Dependensi runtime (`python`, `wl-clipboard`, `hyprland`, `kitty`, daemon
+notifikasi) masuk `optdepends`, jadi `makepkg -si` tidak memaksa Anda memasang
+semuanya.
+
+### 3. Manual
+
+```sh
+cargo build --release --locked
+sudo install -Dm755 target/release/dlm /usr/local/bin/dlm
+sudo install -Dm755 hyprland/dlm.sh /usr/local/bin/dlm-launcher
+sudo install -Dm644 packaging/dlm.desktop /usr/local/share/applications/dlm.desktop
+bash browser/install.sh
+```
+
+`--locked` memakai `Cargo.lock` yang persis diuji CI. Jalur
+`cargo install --path . --locked --force` (binary ke `~/.cargo/bin/dlm`) juga
+sah; pastikan saja `~/.cargo/bin` ada di `PATH`.
+
+### Build tanpa memasang (untuk pengembangan)
 
 ```sh
 cargo build --release
 ./target/release/dlm
 ./target/release/dlm --version   # cetak versi, tanpa membuka TUI
+cargo test -- --test-threads=1   # beberapa test memakai socket/env sementara
 ```
+
+### Upgrade dari versi lama
+
+Dua hal yang perlu diperhatikan:
+
+1. **Jalankan ulang `browser/install.sh` setiap upgrade.** Native host
+   (`~/.config/dlm/dlm-host.py`) adalah *salinan* berkas dari repo, dan lokasi
+   socket pernah berpindah dari `/tmp/dlm.sock` ke `$XDG_RUNTIME_DIR/dlm.sock`
+   (+ file penemuan `~/.config/dlm/socket.path`). Host lama yang tertinggal
+   tidak akan bisa menghubungi DLM yang baru: gejalanya ekstensi tampak "tidak
+   merespons" padahal aplikasinya jalan. Reload juga ekstensinya di browser
+   (`chrome://extensions` → ↻) karena manifest-nya ikut berubah.
+2. **Config dan riwayat tidak perlu dihapus.** `~/.config/dlm/config.toml`
+   diisi default untuk kunci yang belum ada lalu disimpan balik, dan skema
+   `dlm.db` yang lama di-upgrade otomatis lewat `ALTER TABLE`, jadi riwayat
+   unduhan tetap ada sesudah upgrade.
+
+Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`) supaya tidak
+ada dua instance yang memperebutkan clipboard.
 
 ## Tombol
 
@@ -183,10 +268,18 @@ aplikasi mogok: yang berkurang hanya fiturnya.
 
 ### Memasang launcher di Hyprland
 
+`./install.sh` dan `makepkg -si` sudah memasang launcher-nya, jadi tinggal
+buat keybind-nya:
+
 ```sh
-cargo install --path .   # atau: sudo install target/release/dlm /usr/local/bin/
-cp hyprland/dlm.sh ~/.config/dlm/
-chmod +x ~/.config/dlm/dlm.sh
+# hyprland.conf
+bind = SUPER, D, exec, dlm-launcher
+```
+
+Kalau Anda memasang manual tanpa skrip, salin sendiri launcher-nya:
+
+```sh
+cp hyprland/dlm.sh ~/.config/dlm/ && chmod +x ~/.config/dlm/dlm.sh
 # hyprland.conf
 bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
 ```
@@ -267,6 +360,9 @@ Checklist-nya:
    [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/): `Added`,
    `Changed`, `Fixed`, `Security`).
 5. Jalankan `bash tests/version_check.sh` — CI menjalankan skrip yang sama.
+   Skrip itu juga menolak literal versi (`x.y.z`) di `install.sh` dan
+   `packaging/`: `pkgver()` PKGBUILD menurunkannya dari `Cargo.toml`, jadi
+   tidak boleh ada nomor versi kedua yang bisa basi.
 
 Kode Rust tidak boleh menulis nomor versi secara hardcode. Header TUI, komentar
 file config yang dibuat aplikasi, dan User-Agent default (`dlm/<versi>`) semuanya
@@ -274,3 +370,7 @@ memakai `crate::VERSION` (`env!("CARGO_PKG_VERSION")`), jadi langkah 1 sudah
 otomatis mengubah ketiganya; `version_check.sh` menolak literal seperti
 `"DLM v0.6"` atau `"dlm/0.6"` di `src/*.rs` supaya tidak muncul versi yang
 berbeda-beda di dalam satu build.
+
+## Lisensi
+
+MIT — lihat [LICENSE](LICENSE).

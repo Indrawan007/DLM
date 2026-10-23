@@ -150,6 +150,63 @@ jobs:
           bash -n browser/install.sh
           bash -n hyprland/dlm.sh
           bash -n tests/version_check.sh
+          bash -n install.sh
+          bash -n packaging/PKGBUILD
+          bash -n packaging/dlm.install
+
+      # Berkas pengemasan tidak punya "compiler" yang menolaknya, jadi
+      # konsistensinya dijaga di sini: field PKGBUILD yang membuat makepkg
+      # gagal, kunci .desktop yang membuat entri tidak muncul di launcher, dan
+      # berkas yang dirujuk tapi tidak pernah dipasang.
+      - name: Paket Arch (PKGBUILD, .desktop, .install) konsisten
+        run: |
+          set -euo pipefail
+          for field in pkgname pkgver pkgrel pkgdesc arch url license depends \
+                       makedepends source sha256sums install; do
+            grep -qE "^${field}=" packaging/PKGBUILD \
+              || { echo "PKGBUILD: field '${field}' tidak ada"; exit 1; }
+          done
+          for fn in pkgver prepare build package; do
+            grep -qE "^${fn}\(\)" packaging/PKGBUILD \
+              || { echo "PKGBUILD: fungsi ${fn}() tidak ada"; exit 1; }
+          done
+          grep -q 'Cargo.toml' packaging/PKGBUILD \
+            || { echo "PKGBUILD: pkgver() harus menurunkan versi dari Cargo.toml"; exit 1; }
+          grep -qF "license=('MIT')" packaging/PKGBUILD \
+            || { echo "PKGBUILD: license harus MIT, sama seperti LICENSE"; exit 1; }
+          for key in Type Name Exec Icon Categories; do
+            grep -qE "^${key}=" packaging/dlm.desktop \
+              || { echo "dlm.desktop: kunci '${key}' tidak ada"; exit 1; }
+          done
+          exec_bin="$(sed -nE 's/^Exec=([^ ]+).*/\1/p' packaging/dlm.desktop)"
+          [ -n "$exec_bin" ] || { echo "dlm.desktop: Exec= kosong"; exit 1; }
+          grep -qF "usr/bin/${exec_bin}\"" packaging/PKGBUILD \
+            || { echo "dlm.desktop merujuk '${exec_bin}' tapi PKGBUILD tidak memasangnya"; exit 1; }
+          # dlm.install menyuruh user menjalankan /usr/share/dlm/browser/install.sh
+          grep -qF 'usr/share/dlm/browser' packaging/dlm.install \
+            || { echo "dlm.install tidak merujuk jalur integrasi browser"; exit 1; }
+          grep -qF 'usr/share/dlm/browser' packaging/PKGBUILD \
+            || { echo "PKGBUILD tidak memasang /usr/share/dlm/browser"; exit 1; }
+          # Berkas yang di-install PKGBUILD harus benar-benar ada di repo
+          for f in LICENSE README.md CHANGELOG.md packaging/dlm.desktop \
+                   hyprland/dlm.sh browser/install.sh browser/dlm-host.py \
+                   browser/extension/icons/icon-48.png \
+                   browser/extension/icons/icon-96.png \
+                   browser/extension/icons/icon-128.png; do
+            [ -f "$f" ] || { echo "PKGBUILD merujuk '$f' tapi berkasnya tidak ada"; exit 1; }
+          done
+          # Skrip ber-shebang harus executable DI GIT. Kalau bit-nya hilang
+          # (mode 100644), perintah yang didokumentasikan README —
+          # ./browser/install.sh — gagal "Permission denied" di clone baru.
+          for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh; do
+            head -1 "$f" | grep -q '^#!' || { echo "$f: tidak punya shebang"; exit 1; }
+            [ -x "$f" ] || { echo "$f: tidak executable — git harus menyimpan mode 100755"; exit 1; }
+          done
+          # Berkas yang di-source/dibaca tool lain justru tidak boleh executable
+          for f in packaging/PKGBUILD packaging/dlm.install packaging/dlm.desktop; do
+            [ ! -x "$f" ] || { echo "$f: seharusnya tidak executable (mode 644)"; exit 1; }
+          done
+          echo "PKGBUILD + dlm.desktop + dlm.install konsisten"
 
   version:
     name: Konsistensi versi (SemVer)

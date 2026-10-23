@@ -84,6 +84,27 @@ else
     err "CHANGELOG.md belum punya entri '## [$cargo_version]' — tiap rilis wajib dicatat"
 fi
 
+# ── 6. berkas pengemasan tidak boleh menulis versi hardcode ───────────────
+# install.sh dan packaging/ menurunkan versi dari Cargo.toml: install.sh lewat
+# `dlm --version`, PKGBUILD lewat pkgver(). Literal x.y.z di situ akan basi
+# setiap kali versi naik — persis masalah yang dijaga pada src/*.rs di atas.
+pkg_files="install.sh packaging/PKGBUILD packaging/dlm.desktop packaging/dlm.install"
+pkg_missing=""
+for f in $pkg_files; do
+    [ -f "$f" ] || pkg_missing="$pkg_missing $f"
+done
+if [ -n "$pkg_missing" ]; then
+    err "berkas pengemasan tidak ada:$pkg_missing"
+else
+    pkg_hardcode=$(grep -nE '[0-9]+\.[0-9]+\.[0-9]+' $pkg_files || true)
+    if [ -z "$pkg_hardcode" ]; then
+        ok "install.sh + packaging/: tidak ada versi hardcode (diturunkan dari Cargo.toml)"
+    else
+        err "berkas pengemasan menulis versi hardcode:"
+        echo "$pkg_hardcode" | sed 's/^/      /'
+    fi
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "SEMUA LULUS (versi $cargo_version konsisten)"

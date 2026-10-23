@@ -1,7 +1,11 @@
 [package]
 name = "dlm"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
+license = "MIT"
+description = "Download manager TUI berbasis Rust dengan antrian, multi-chunk, resume, dan integrasi browser"
+repository = "https://github.com/Indrawan007/DLM"
+readme = "README.md"
 
 [dependencies]
 tokio        = { version = "1", features = ["full"] }

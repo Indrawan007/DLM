@@ -1,0 +1,75 @@
+# Pesan yang dicetak pacman sesudah pasang/upgrade.
+# Berkas ini di-source pacman sebagai shell script — jangan menaruh nomor
+# versi di sini (tests/version_check.sh menjaganya), supaya tidak ada teks
+# yang basi setiap kali versi naik.
+
+post_install() {
+    cat <<'EOF'
+
+DLM terpasang. Dua langkah lagi:
+
+  1. Integrasi browser. Bagian ini menulis ke $HOME Anda, jadi tidak bisa
+     dilakukan pacman. Jalankan sekali:
+
+         /usr/share/dlm/browser/install.sh
+
+     lalu muat ekstensinya:
+       Chrome/Chromium/Brave/Edge : chrome://extensions -> Developer mode
+                                    -> Load unpacked
+                                    -> /usr/share/dlm/browser/extension
+       Firefox                    : about:debugging -> Load Temporary Add-on
+                                    -> /usr/share/dlm/browser/extension/manifest.firefox.json
+
+  2. Notifikasi desktop butuh daemon, dan Hyprland TIDAK membawanya sendiri.
+     Pasang salah satu: mako, dunst, atau swaync. Tanpa daemon, notifikasi
+     gagal dan penyebabnya dicatat di log [l] dalam aplikasi.
+
+Menjalankan:
+  dlm              di terminal yang sudah terbuka
+  dlm-launcher     membuka terminal sendiri — ini yang dipakai entri .desktop
+                   dan yang paling cocok untuk keybind compositor
+
+  # hyprland.conf
+  bind = SUPER, D, exec, dlm-launcher
+
+Config dan riwayat ada di ~/.config/dlm/ (config.toml, dlm.db). Keduanya
+di-upgrade otomatis saat start, jadi tidak perlu dihapus ketika naik versi.
+Di dalam aplikasi: [a] tambah URL, [l] log diagnostik, [i] info konfigurasi.
+
+EOF
+}
+
+post_upgrade() {
+    cat <<'EOF'
+
+DLM diperbarui. Jalankan ulang integrasi browser-nya:
+
+    /usr/share/dlm/browser/install.sh
+
+lalu reload ekstensi di browser. Native host dan lokasi socket pernah
+berpindah antar versi, jadi host lama yang tertinggal di ~/.config/dlm tidak
+akan bisa menghubungi DLM yang baru — inilah sebabnya langkah di atas wajib
+diulang setiap upgrade, bukan cuma saat pertama kali pasang.
+
+Config (~/.config/dlm/config.toml) dan riwayat (dlm.db) di-upgrade otomatis,
+termasuk skema database lama lewat ALTER TABLE. Riwayat unduhan Anda tidak
+hilang. Kalau ada permission ekstensi yang bertambah/berkurang, browser akan
+menampilkannya saat ekstensi di-reload.
+
+EOF
+}
+
+post_remove() {
+    cat <<'EOF'
+
+DLM dihapus. Data Anda TIDAK ikut dihapus:
+
+  ~/.config/dlm/     config.toml, dlm.db (riwayat), dlm-host.py, dlm.sh
+
+Buang manual kalau memang mau bersih total:  rm -rf ~/.config/dlm
+Integrasi browser juga manual: hapus com.dlm.downloader.json dari folder
+NativeMessagingHosts (Chromium-family) dan native-messaging-hosts (Firefox)
+tiap browser, lalu lepas ekstensinya.
+
+EOF
+}
