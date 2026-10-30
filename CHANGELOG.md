@@ -9,6 +9,58 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.10.0] - 2026-10-31
+
+### Added
+
+- **Mode "ambil alih unduhan browser" (one-click, seperti IDM).** Sebelumnya
+  setiap berkas butuh klik kanan → *Download with DLM*. Sekarang unduhan
+  browser otomatis diteruskan ke DLM, jadi satu klik pada link sudah cukup.
+  - Ekstensi mendengarkan `chrome.downloads.onCreated` (Chrome **dan**
+    Firefox), lalu menahan unduhan itu dengan `downloads.pause(id)` —
+    **bukan** membatalkannya — mengirim URL + `Referer` + cookie ke DLM,
+    dan baru memanggil `downloads.cancel()` setelah DLM menjawab
+    `{"status":"ok"}`. Kalau DLM tidak berjalan atau tidak menjawab dalam
+    1,5 detik, unduhan cukup di-`resume` sehingga **browser yang
+    melanjutkannya**: tidak ada berkas yang hilang dan tidak ada byte yang
+    diunduh ulang.
+  - Filter yang menjaga takeover tidak memangsa aset web: hanya `http(s)`,
+    bukan unduhan yang dibuat ekstensi lain (`byExtensionId`), bukan
+    `blob:`/`data:`/`filesystem:`, dan bukan manifest streaming
+    (`.m3u8`/`.mpd`) yang butuh parser segmen HLS/DASH yang belum ada.
+    Id yang sudah ditangani diingat supaya `onCreated` yang terpanggil dua
+    kali tidak menghasilkan dua task.
+  - **Popup setelan** (klik ikon ekstensi): sakelar *Ambil alih unduhan
+    browser* (default aktif, disimpan di `chrome.storage.local`) dan
+    indikator status DLM yang diambil lewat pesan `{"ping":true}`.
+- **`dlm-host.py`: pesan `ping`.** Native host menjawab `{"status":"ok"}`
+  kalau socket DLM bisa dihubungi, tanpa menambahkan unduhan apa pun — server
+  membalas setiap baris yang masuk, termasuk request tanpa `url`, jadi adanya
+  balasan sudah membuktikan TUI-nya hidup. Ada test E2E untuk kasus DLM hidup,
+  DLM mati, dan ping yang tidak mengganggu request berikutnya.
+- **Filter duplikat URL di `App::add_url_with_context`.** Takeover mengirim URL
+  **sebelum** browser membatalkan unduhannya, jadi satu klik bisa tiba dua
+  kali. URL yang sudah ada di antrian dan masih berjalan (`Probing`, `Queued`,
+  `Downloading`, `Paused`, `Merging`) kini ditolak sebelum menyentuh SQLite,
+  dan alasannya dicatat di log `[l]` — tanpa itu dua task akan berebut nama
+  berkas dan menulis ke `.part.N` yang sama. Status `Completed` dan `Error`
+  sengaja **tidak** menahan, supaya mengunduh ulang berkas yang sudah selesai
+  atau mencoba lagi URL yang tadi gagal tetap mungkin.
+
+### Changed
+
+- **Permission ekstensi bertambah:** `downloads` (untuk memantau dan
+  menahan unduhan) dan `storage` (untuk menyimpan sakelar popup). Chrome akan
+  menampilkan peringatan permission baru saat ekstensi diperbarui. Matikan
+  sakelar di popup kalau tidak menginginkan perilaku ini — tanpa itu ekstensi
+  hanya meneruskan URL, tidak pernah membatalkan unduhan.
+- `minimum_chrome_version: 96` di manifest Chrome, karena
+  `downloads.pause()`/`downloads.resume()` baru tersedia sejak versi itu.
+- `browser/extension/manifest.json` dan `manifest.firefox.json` kini memakai
+  `popup.html` sebagai `default_popup`.
+- CI memeriksa `popup.js` dengan `node --check` dan memastikan berkas yang
+  dirujuk manifest (`background.js`, `popup.html`, ikon) benar-benar ada.
+
 ## [0.9.0] - 2026-10-23
 
 ### Added

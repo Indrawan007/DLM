@@ -134,7 +134,9 @@ jobs:
         run: python3 tests/dlm_host_test.py
 
       - name: JavaScript syntax check
-        run: node --check browser/extension/background.js
+        run: |
+          node --check browser/extension/background.js
+          node --check browser/extension/popup.js
 
       - name: Manifest & native host JSON valid
         run: |
@@ -144,6 +146,38 @@ jobs:
                    browser/native-host.firefox.json; do
             python3 -c "import json,sys; json.load(open('$f'))" && echo "OK  $f"
           done
+
+      # Manifest yang merujuk berkas tidak ada baru ketahuan saat user memuat
+      # ekstensinya ("Could not load popup"). Cek di sini, termasuk ikon di
+      # dalam blok "icons"/"action".
+      - name: Berkas yang dirujuk manifest benar-benar ada
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          EXT = "browser/extension"
+          failed = False
+          for name in ("manifest.json", "manifest.firefox.json"):
+              path = os.path.join(EXT, name)
+              with open(path) as fh:
+                  m = json.load(fh)
+              refs = [m["background"].get("service_worker"), m["background"].get("scripts", [])]
+              flat = []
+              for ref in refs:
+                  flat.extend(ref if isinstance(ref, list) else [ref])
+              for key in ("action", "browser_action"):
+                  block = m.get(key) or {}
+                  flat.append(block.get("default_popup"))
+                  flat.extend((block.get("default_icon") or {}).values())
+              flat.extend((m.get("icons") or {}).values())
+              for ref in filter(None, flat):
+                  full = os.path.join(EXT, ref)
+                  if not os.path.isfile(full):
+                      print(f"FAIL  {name} merujuk '{ref}' tetapi {full} tidak ada")
+                      failed = True
+              print(f"OK    {name} ({len([r for r in flat if r])} rujukan berkas)")
+          sys.exit(1 if failed else 0)
+          PY
 
       - name: Shell script syntax check
         run: |

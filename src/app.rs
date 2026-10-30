@@ -134,6 +134,22 @@ impl DownloadTask {
         matches!(self.status, Status::Downloading | Status::Merging)
             || (self.status == Status::Probing && self.probing_started)
     }
+
+    /// Apakah task ini menahan URL-nya dari dikirim ulang?
+    ///
+    /// Dipakai filter duplikat (mode "ambil alih unduhan browser" mengirim URL
+    /// dari beberapa jalur sekaligus). Status yang menahan: apa pun yang masih
+    /// dalam perjalanan atau sengaja dijeda. `Completed` dan `Error` TIDAK
+    /// menahan — mengunduh ulang berkas yang sudah selesai, atau mencoba lagi
+    /// URL yang tadi gagal, adalah hal yang wajar dan bukan duplikat.
+    pub fn blocks_duplicate(&self) -> bool {
+        status_blocks_duplicate(&self.status)
+    }
+
+    /// Apakah task ini mewakili URL yang sama?
+    pub fn matches_url(&self, url: &str) -> bool {
+        url_is_same(&self.url, self.resolved_url.as_deref(), url)
+    }
     pub fn progress(&self) -> f64 {
         if self.total_size == 0 {
             return 0.0;
@@ -156,6 +172,28 @@ impl DownloadTask {
             self.last_time = now;
         }
     }
+}
+
+/// Status yang membuat sebuah URL dianggap duplikat (lihat
+/// `DownloadTask::blocks_duplicate`).
+///
+/// Dipisah dari `DownloadTask` supaya bisa diuji tanpa membangun task lengkap
+/// (yang butuh `PathBuf`, `Instant`, dan `CancellationToken`).
+fn status_blocks_duplicate(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Probing | Status::Queued | Status::Downloading | Status::Paused | Status::Merging
+    )
+}
+
+/// Apakah sebuah task mewakili URL tertentu?
+///
+/// Dicocokkan dengan URL **asli** DAN URL final hasil redirect. Browser selalu
+/// mengirim URL asli, sementara task yang sudah selesai probe menyimpan URL
+/// final — tanpa mencocokkan keduanya, unduhan yang berbelok ke CDN akan lolos
+/// dari filter duplikat setelah probe-nya selesai.
+fn url_is_same(task_url: &str, resolved_url: Option<&str>, url: &str) -> bool {
+    task_url == url || resolved_url == Some(url)
 }
 
 // ═══════════════════════════════════════════
@@ -386,11 +424,29 @@ impl App {
         self.add_url_with_context(url, None, None);
     }
 
+    /// URL yang sudah ada di antrian dan masih berjalan, beserta alasannya.
+    ///
+    /// Mode "ambil alih unduhan browser" (ekstensi) mengirim URL **sebelum**
+    /// browser membatalkan unduhannya, dan `chrome.downloads.onCreated` bisa
+    /// terpanggil lebih dari sekali untuk unduhan yang sama. Tanpa filter ini
+    /// satu klik menghasilkan dua task yang berebut nama berkas dan menulis ke
+    /// `.part.N` yang sama.
+    fn duplicate_reason(&self, url: &str) -> Option<&'static str> {
+        let already_queued = self
+            .tasks
+            .iter()
+            .any(|task| task.blocks_duplicate() && task.matches_url(url));
+        already_queued.then_some("URL ini sudah ada di antrian")
+    }
+
     /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
     ///
     /// `referer` = halaman asal link, `cookie` = sesi login user; keduanya
     /// hanya dikirim oleh browser. Cookie dipetakan ke task id di
     /// `self.cookies` dan tidak pernah menyentuh SQLite.
+    ///
+    /// URL yang sudah ada di antrian yang masih berjalan dilewati (lihat
+    /// `duplicate_reason`) — jalur browser bisa mengirim URL yang sama dua kali.
     fn add_url_with_context(
         &mut self,
         url: String,
@@ -410,6 +466,14 @@ impl App {
                 "URL ditolak (skema bukan http/https atau lebih dari 8192 byte): {}",
                 ui::truncate(&url, 60)
             ));
+            return;
+        }
+        // Ditolak sebelum menyentuh DB: duplikat tidak boleh meninggalkan baris
+        // 'probing' yatim, dan alasannya WAJIB tercatat — di mode "ambil alih
+        // unduhan browser" tidak ada dialog yang bisa menjelaskan kenapa URL
+        // yang diklik tidak muncul di daftar.
+        if let Some(reason) = self.duplicate_reason(&url) {
+            diag::log(format!("↩ {reason}: {}", ui::truncate(&url, 60)));
             return;
         }
         let referer = referer
@@ -1441,7 +1505,7 @@ pub fn format_speed(bps: f64) -> String {
 mod tests {
     use super::{
         cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
-        unique_filename, Status,
+        status_blocks_duplicate, unique_filename, url_is_same, Status,
     };
     use std::fs;
     use std::path::Path;
@@ -1577,6 +1641,33 @@ mod tests {
             Status::Error(msg) => assert!(!msg.trim().is_empty(), "pesan tidak boleh kosong"),
             other => panic!("status salah: {other:?}"),
         }
+    }
+
+    // ── Filter duplikat (mode ambil alih unduhan browser) ──
+
+    #[test]
+    fn hanya_status_berjalan_yang_menahan_url_duplikat() {
+        // Task yang masih berjalan / dijeda menahan URL-nya: mengirim ulang
+        // berarti dua task menulis ke part file yang sama.
+        assert!(status_blocks_duplicate(&Status::Probing));
+        assert!(status_blocks_duplicate(&Status::Queued));
+        assert!(status_blocks_duplicate(&Status::Downloading));
+        assert!(status_blocks_duplicate(&Status::Paused));
+        assert!(status_blocks_duplicate(&Status::Merging));
+        // Selesai dan gagal TIDAK menahan: mengunduh ulang berkas yang sudah
+        // selesai, atau mencoba lagi URL yang tadi gagal, adalah hal wajar.
+        assert!(!status_blocks_duplicate(&Status::Completed));
+        assert!(!status_blocks_duplicate(&Status::Error("HTTP 403".into())));
+    }
+
+    #[test]
+    fn cocok_dengan_url_asli_maupun_url_hasil_redirect() {
+        let asli = "https://situs.test/unduh?id=1";
+        let akhir = "https://cdn.test/berkas.iso";
+        assert!(url_is_same(asli, None, asli));
+        assert!(url_is_same(asli, Some(akhir), akhir));
+        assert!(url_is_same(asli, Some(akhir), asli));
+        assert!(!url_is_same(asli, Some(akhir), "https://cdn.test/lain.iso"));
     }
 
     #[test]

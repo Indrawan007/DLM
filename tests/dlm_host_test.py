@@ -104,6 +104,22 @@ rc, res = run(frame({"url": "https://a.test/x"}), {})
 check("DLM mati -> pesan jelas", (rc, res),
       (0, [{"status": "error", "msg": "aplikasi DLM tidak berjalan (socket tidak ditemukan)"}]))
 
+# Popup ekstensi memakai {"ping":true} untuk menampilkan status. Server DLM
+# membalas error untuk request tanpa url, tapi ADANYA balasan sudah membuktikan
+# socket-nya hidup — jadi host menerjemahkannya menjadi "ok".
+rc, res = run(frame({"ping": True}), live)
+check("ping saat DLM hidup dibalas ok", (rc, res), (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"ping": True}), {})
+check("ping saat DLM mati dibalas error", (rc, res),
+      (0, [{"status": "error", "msg": "aplikasi DLM tidak berjalan"}]))
+
+# ping tidak boleh menghasilkan unduhan: mock hanya akan membalas {"status":"ok"}
+# kalau ada url, jadi balasan di atas sudah membuktikan tidak ada task dibuat.
+rc, res = run(frame({"ping": True}) + frame({"url": "https://a.test/after-ping.iso"}), live)
+check("ping tidak mengganggu request berikutnya", (rc, res),
+      (0, [{"status": "ok"}, {"status": "ok"}]))
+
 rc, res = run(b"", live)
 check("EOF browser -> exit bersih", (rc, res), (0, []))
 
