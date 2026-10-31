@@ -208,6 +208,33 @@ def forward_to_dlm(url, referer=None, cookie=None):
     return {"status": "error", "msg": str(last_error) if last_error else "socket tidak ditemukan"}
 
 
+def ping_dlm():
+    """Cek apakah DLM hidup, tanpa menambah unduhan apa pun.
+
+    Server DLM menjawab SETIAP baris yang masuk — termasuk request tanpa url,
+    yang dibalas {"status":"error","msg":"no url"} — jadi adanya balasan sudah
+    cukup membuktikan TUI-nya berjalan dan socket-nya hidup. Popup ekstensi
+    memakai ini untuk menampilkan status "DLM aktif" tanpa mengotori antrian.
+    """
+    for path in candidate_socket_paths():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(TIMEOUT)
+        try:
+            sock.connect(path)
+            sock.sendall(b'{"ping":true}\n')
+            reader = sock.makefile("rb")
+            if reader.readline(64 * 1024):
+                return {"status": "ok"}
+        except Exception:
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return {"status": "error", "msg": "aplikasi DLM tidak berjalan"}
+
+
 def describe_os_error(e):
     if isinstance(e, FileNotFoundError):
         return "aplikasi DLM tidak berjalan (socket tidak ditemukan)"
@@ -231,6 +258,12 @@ def main():
 
         if message is None:
             break  # browser menutup koneksi
+
+        # Pesan "ping" dari popup ekstensi: hanya menanyakan apakah DLM hidup,
+        # jadi tidak boleh menghasilkan task unduhan.
+        if isinstance(message, dict) and message.get("ping"):
+            send_message(ping_dlm())
+            continue
 
         url = message.get("url", "") if isinstance(message, dict) else ""
         referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None

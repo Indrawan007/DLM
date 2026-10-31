@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::theme::ThemeConfig;
 
@@ -118,23 +118,74 @@ impl Config {
     pub const MAX_CHUNKS: usize = 32;
 
     pub fn load() -> Result<Self> {
-        let config_path = Self::config_path()?;
-        if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)?;
-            let mut config: Config = toml::from_str(&content)?;
-            let before = toml::to_string(&config).unwrap_or_default();
-            config.sanitize();
-            let after = toml::to_string(&config).unwrap_or_default();
-            // Persist koreksi agar file tidak terus salah tiap restart (S-01)
-            if before != after {
-                let _ = config.save();
-            }
-            Ok(config)
-        } else {
+        Self::load_from(Self::config_path()?)
+    }
+
+    /// Versi `load()` yang memakai path eksplisit, supaya perilaku pemulihan
+    /// config bisa diuji tanpa menyentuh `~/.config/dlm` milik user.
+    pub(crate) fn load_from(config_path: PathBuf) -> Result<Self> {
+        if !config_path.exists() {
             let config = Config::default();
-            config.save()?;
-            Ok(config)
+            config.save_to(&config_path)?;
+            return Ok(config);
         }
+
+        let content = std::fs::read_to_string(&config_path)?;
+        let mut config: Config = match toml::from_str(&content) {
+            Ok(config) => config,
+            Err(error) => return Ok(Self::recover_from_broken(&config_path, &content, &error)),
+        };
+
+        // Salah ketik nama kunci diabaikan diam-diam oleh serde, dan gejalanya
+        // membingungkan: user mengubah nilai, tapi yang berlaku tetap default.
+        // Tidak dijadikan error (config lama tetap harus jalan), cukup dicatat.
+        let unknown = unknown_keys(&content);
+        if !unknown.is_empty() {
+            crate::diag::log(format!(
+                "⚠ config.toml: kunci tidak dikenal diabaikan: {}",
+                unknown.join(", ")
+            ));
+        }
+
+        let before = toml::to_string(&config).unwrap_or_default();
+        config.sanitize();
+        let after = toml::to_string(&config).unwrap_or_default();
+        // Persist koreksi agar file tidak terus salah tiap restart (S-01)
+        if before != after {
+            let _ = config.save_to(&config_path);
+        }
+        Ok(config)
+    }
+
+    /// Config yang tidak bisa diparse **tidak boleh** membuat aplikasi tidak
+    /// bisa dijalankan sama sekali (dulu `?` di sini membuat DLM langsung
+    /// keluar, dan di launcher window-nya menutup sebelum pesan error sempat
+    /// terbaca). Isi yang rusak disalin ke `config.toml.invalid` — tidak ada
+    /// pengaturan user yang hilang — lalu default dipakai dan ditulis ulang
+    /// supaya start berikutnya normal.
+    fn recover_from_broken(config_path: &Path, content: &str, error: &toml::de::Error) -> Self {
+        let mut backup = config_path.as_os_str().to_os_string();
+        backup.push(".invalid");
+        let backup = PathBuf::from(backup);
+        let saved = std::fs::write(&backup, content).is_ok();
+
+        let where_saved = if saved {
+            format!("disalin ke {}", backup.display())
+        } else {
+            "tidak bisa disalin".to_string()
+        };
+        let message = format!(
+            "⚠ config.toml tidak bisa dibaca ({}) — {where_saved}. Memakai nilai default.",
+            error.to_string().lines().next().unwrap_or("syntax error")
+        );
+        // Sebelum TUI masuk alternate screen, jadi eprintln masih aman dan
+        // terlihat di terminal — penting untuk peluncuran lewat keybind.
+        eprintln!("{message}");
+        crate::diag::log(message);
+
+        let config = Config::default();
+        let _ = config.save_to(config_path);
+        config
     }
 
     /// Kunci nilai config ke rentang yang aman.
@@ -168,7 +219,10 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<()> {
-        let config_path = Self::config_path()?;
+        self.save_to(&Self::config_path()?)
+    }
+
+    fn save_to(&self, config_path: &Path) -> Result<()> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -177,7 +231,7 @@ impl Config {
             crate::VERSION,
             toml::to_string_pretty(self)?
         );
-        std::fs::write(&config_path, content)?;
+        std::fs::write(config_path, content)?;
         Ok(())
     }
 
@@ -212,12 +266,94 @@ impl Config {
     }
 }
 
+/// Nama kunci di `content` yang tidak dikenal oleh `Config`.
+///
+/// Perbandingannya dilakukan terhadap hasil serialisasi `Config::default()`,
+/// jadi daftar "kunci yang sah" selalu ikut berubah saat struct-nya berubah —
+/// tidak ada daftar kedua yang bisa basi.
+fn unknown_keys(content: &str) -> Vec<String> {
+    // Perbandingan lewat teks TOML, bukan `Value::try_from`: `to_string` +
+    // `from_str` sudah dipakai di seluruh berkas ini, jadi tidak ada API baru
+    // yang perlu diasumsikan ada.
+    let Ok(defaults_text) = toml::to_string(&Config::default()) else {
+        return Vec::new();
+    };
+    let (Ok(actual), Ok(known)) = (
+        toml::from_str::<toml::Value>(content),
+        toml::from_str::<toml::Value>(&defaults_text),
+    ) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    collect_unknown_keys("", &actual, &known, &mut unknown);
+    unknown.sort();
+    unknown
+}
+
+fn collect_unknown_keys(
+    prefix: &str,
+    actual: &toml::Value,
+    known: &toml::Value,
+    out: &mut Vec<String>,
+) {
+    let (Some(actual_table), Some(known_table)) = (actual.as_table(), known.as_table()) else {
+        return;
+    };
+    for (key, value) in actual_table {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match known_table.get(key) {
+            None => out.push(path),
+            Some(known_value) => collect_unknown_keys(&path, value, known_value, out),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{unknown_keys, Config};
 
     fn cfg() -> Config {
         Config::default()
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dlm-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_and_replaced_with_defaults() {
+        let dir = temp_dir("rusak");
+        let path = dir.join("config.toml");
+        // Sintaks rusak (bukan sekadar nilai aneh): dulu ini membuat DLM tidak
+        // bisa dijalankan sama sekali.
+        std::fs::write(&path, "max_concurrent = = 2\nini bukan toml\n").unwrap();
+
+        let config = Config::load_from(path.clone()).expect("tidak boleh gagal total");
+
+        // Default dipakai, file rusak disimpan sebagai .invalid (tidak hilang),
+        // dan config.toml baru sudah sah sehingga start berikutnya normal.
+        assert_eq!(config.max_concurrent, Config::default().max_concurrent);
+        assert!(dir.join("config.toml.invalid").exists());
+        let ulang = Config::load_from(path).expect("config hasil pemulihan harus bisa dibaca");
+        assert_eq!(ulang.max_concurrent, Config::default().max_concurrent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_including_nested_sections() {
+        assert!(unknown_keys("max_concurrent = 2\n").is_empty());
+        // Salah ketik di akar dan di dalam [theme] sama-sama terdeteksi.
+        let found = unknown_keys("max_concurent = 2\n\n[theme]\nhedaer = \"Red\"\n");
+        assert_eq!(found, vec!["max_concurent", "theme.hedaer"]);
+        // Nilai yang sah tidak dilaporkan sebagai asing.
+        assert!(unknown_keys("download_dir = \"/tmp\"\n[hyprland]\nenabled = true\n").is_empty());
     }
 
     #[test]

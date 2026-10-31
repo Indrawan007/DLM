@@ -9,6 +9,165 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.12.0] - 2026-10-31
+
+> **Catatan penomoran.** Garis `main` sudah memakai `0.11.0` untuk pekerjaan
+> paket AUR (PR #4), dengan isi yang berbeda dari rilis ini. Supaya tidak ada
+> dua rilis berbeda bernomor sama, seluruh perubahan ambil alih unduhan browser
+> + audit di bawah ini dirilis sebagai `0.12.0`.
+
+### Fixed
+
+- **Filter duplikat URL terlalu luas.** Sejak mode ambil alih (0.10.0) URL yang
+  sudah ada di antrian ditolak untuk **semua** sumber, termasuk ketika user
+  sendiri mengetik/paste URL di dialog `[a]`. Akibatnya permintaan yang sah —
+  mengunduh berkas yang sama dua kali dengan nama berbeda — diabaikan tanpa
+  penjelasan selain satu baris di log. Sekarang sumbernya dibedakan lewat
+  `UrlSource`: duplikat ditolak untuk sumber **otomatis** (`Browser`,
+  `Clipboard` — keduanya bisa terpicu berulang tanpa user bermaksud begitu),
+  sementara input `Manual` selalu diterima dan hanya dicatat di log.
+  Pencocokan URL juga mengenali URL asli **dan** URL final hasil redirect
+  (`DownloadTask::matches_url`), jadi unduhan yang berbelok ke CDN tidak lolos
+  dari filter setelah probe selesai.
+- **Dialog `[a]` menghapus teks yang sudah diketik saat URL ditolak.** Menekan
+  Enter dengan skema salah (mis. `htp://…`) menutup dialog dan mengosongkan
+  input, sehingga semuanya harus diketik ulang. Dialog sekarang hanya ditutup
+  kalau task benar-benar masuk antrian (`add_url` mengembalikan `bool`).
+- **`config.toml` dengan sintaks rusak membuat DLM tidak bisa dijalankan sama
+  sekali.** `Config::load()` memakai `?`, jadi satu salah ketik TOML membuat
+  aplikasi keluar seketika — dan kalau diluncurkan lewat keybind, jendelanya
+  menutup sebelum pesan error sempat terbaca. Sekarang isi yang rusak disalin
+  ke `config.toml.invalid` (tidak ada pengaturan user yang hilang), alasannya
+  dicetak ke terminal **dan** log `[l]`, lalu default dipakai dan config baru
+  ditulis sehingga start berikutnya normal.
+- **Nama kunci config yang salah ketik diabaikan diam-diam.** (`max_concurent`,
+  `theme.hedaer`, …) Nilai yang tampak sudah diubah tapi yang berlaku tetap
+  default, tanpa petunjuk apa pun. `unknown_keys()` sekarang membandingkan isi
+  file dengan hasil serialisasi `Config::default()` — rekursif, jadi `[theme]`
+  dan `[hyprland]` ikut diperiksa — dan melaporkannya di log `[l]`.
+- **Dialog `[a]` tidak memberi tahu kenapa URL ditolak.** Setelah dialog
+  dibiarkan terbuka (lihat di atas), menekan Enter dengan URL cacat tampak tidak
+  melakukan apa-apa karena alasannya hanya masuk log `[l]`. Baris bantuan di
+  dialog sekarang diganti pesan alasannya (warna `theme.error`), dan pesan itu
+  hilang begitu user mulai mengetik lagi.
+- **Notifikasi "link diterima" muncul untuk URL yang justru ditolak.** Jalur
+  socket memberi notifikasi sebelum `add_url_with_context` memutuskan, jadi
+  duplikat dan URL cacat tetap memunculkan notifikasi padahal tidak ada yang
+  masuk antrian. Notifikasi sekarang hanya dikirim kalau task benar-benar
+  ditambahkan (alasannya tetap tercatat di log `[l]`).
+- **Menghapus unduhan yang sedang berjalan meninggalkan `.part.N` yatim.**
+  `[d]` membatalkan token, langsung menghapus task, lalu menyapu part file —
+  tetapi worker hanya melihat token itu saat chunk berikutnya tiba, dan chunk
+  yang belum sempat mulai (di-stagger 100 ms per indeks) membuat part file
+  **baru sesudah** penyapuan itu. Hasilnya berkas sampah di direktori unduhan
+  tanpa jejak di daftar. Task yang dihapus kini dicatat di
+  `App::removed_paths`, dan event terminal dari worker-nya
+  (`Paused`/`Completed`/`Error`) memicu pembersihan kedua. Daftarnya dibatasi
+  64 entri supaya tidak tumbuh sepanjang sesi, dan file final tidak pernah
+  disentuh kalau ternyata unduhannya sempat selesai.
+- **Overlay di terminal pendek kehilangan petunjuk penutupnya.** `centered_rect`
+  tidak meng-clamp tinggi dialog, jadi pada terminal rendah isi overlay
+  digambar keluar area dan baris `[any key] Close` yang terpotong. Tinggi kini
+  di-clamp ke area, dan `fit_lines()` memastikan baris terakhir (petunjuk)
+  selalu ikut tampil dengan memangkas isi dari tengah.
+
+### Added
+
+- **`tests/preflight.sh`** — menjalankan semua pemeriksaan CI dalam satu
+  perintah: konsistensi versi, `bash -n` seluruh skrip, native host (compile +
+  E2E), ekstensi (`node --check` + uji perilaku), validasi manifest beserta
+  berkas yang dirujuk, konsistensi paket Arch, lalu `cargo fmt`/`clippy`/
+  `test`/`build --locked` bila `cargo` tersedia (`--tanpa-rust` untuk
+  melewatinya). Exit non-zero kalau ada yang gagal. Ini jalur verifikasi
+  mandiri ketika GitHub Actions tidak bisa dipakai (mis. billing akun), yang
+  membuat seluruh job CI berhenti sebelum sempat berjalan.
+
+## [0.10.1] - 2026-10-31
+
+### Fixed
+
+- **`centered_rect` bisa overflow `u16`.** `r.width * pct` dihitung pada `u16`,
+  jadi terminal yang sangat lebar (>910 kolom) membuat build debug panic dan
+  build release menghitung lebar dialog yang salah. Perkaliannya kini memakai
+  `u32`, dan `pct` dibatasi 100.
+- **Cookie tidak lagi menumpuk di memori setelah unduhan selesai.** Entri
+  `App::cookies` hanya dibuang saat task dihapus atau daftar dibersihkan,
+  sehingga sesi login situs tetap tersimpan di RAM setelah berkasnya utuh
+  (dan setelah task selesai dibiarkan di daftar berhari-hari). Sekarang entri
+  dibuang begitu status menjadi `Completed`. Task `Error` sengaja **tidak**
+  dibuang: `[r]` memerlukan cookie yang sama untuk mencoba ulang situs
+  ber-login.
+- **Entri unduhan browser tidak dihapus kalau pembatalannya gagal.** Sebelumnya
+  `downloads.erase()` dipanggil tanpa memeriksa hasil `downloads.cancel()`.
+  Kalau cancel ditolak, entri yang masih "paused" itu satu-satunya jejak
+  unduhan di browser — menghapusnya membuat unduhan menghilang dari daftar
+  tanpa bisa dipulihkan user.
+- Pesan penutup `browser/install.sh` masih menjelaskan cara pakai lama
+  (hanya klik kanan). Sekarang menyebut mode ambil alih, popup, dan permintaan
+  persetujuan permission `downloads` + `storage`.
+
+### Added
+
+- **`tests/extension_test.js`** — uji perilaku `background.js` dengan objek
+  `chrome` tiruan: urutan `pause → kirim → cancel → erase`, fallback
+  `resume` saat host mati atau tidak menjawab, sakelar ambil alih, filter
+  `blob:`/`data:`/`.m3u8`, deduplikasi id, `cancel` yang gagal, serta
+  penanganan `referer`/cookie pada jalur klik kanan. Dijalankan CI di job
+  *integration* (`node tests/extension_test.js`) karena bagian ini tidak
+  tersentuh `cargo test`.
+
+## [0.10.0] - 2026-10-31
+
+### Added
+
+- **Mode "ambil alih unduhan browser" (one-click, seperti IDM).** Sebelumnya
+  setiap berkas butuh klik kanan → *Download with DLM*. Sekarang unduhan
+  browser otomatis diteruskan ke DLM, jadi satu klik pada link sudah cukup.
+  - Ekstensi mendengarkan `chrome.downloads.onCreated` (Chrome **dan**
+    Firefox), lalu menahan unduhan itu dengan `downloads.pause(id)` —
+    **bukan** membatalkannya — mengirim URL + `Referer` + cookie ke DLM,
+    dan baru memanggil `downloads.cancel()` setelah DLM menjawab
+    `{"status":"ok"}`. Kalau DLM tidak berjalan atau tidak menjawab dalam
+    1,5 detik, unduhan cukup di-`resume` sehingga **browser yang
+    melanjutkannya**: tidak ada berkas yang hilang dan tidak ada byte yang
+    diunduh ulang.
+  - Filter yang menjaga takeover tidak memangsa aset web: hanya `http(s)`,
+    bukan unduhan yang dibuat ekstensi lain (`byExtensionId`), bukan
+    `blob:`/`data:`/`filesystem:`, dan bukan manifest streaming
+    (`.m3u8`/`.mpd`) yang butuh parser segmen HLS/DASH yang belum ada.
+    Id yang sudah ditangani diingat supaya `onCreated` yang terpanggil dua
+    kali tidak menghasilkan dua task.
+  - **Popup setelan** (klik ikon ekstensi): sakelar *Ambil alih unduhan
+    browser* (default aktif, disimpan di `chrome.storage.local`) dan
+    indikator status DLM yang diambil lewat pesan `{"ping":true}`.
+- **`dlm-host.py`: pesan `ping`.** Native host menjawab `{"status":"ok"}`
+  kalau socket DLM bisa dihubungi, tanpa menambahkan unduhan apa pun — server
+  membalas setiap baris yang masuk, termasuk request tanpa `url`, jadi adanya
+  balasan sudah membuktikan TUI-nya hidup. Ada test E2E untuk kasus DLM hidup,
+  DLM mati, dan ping yang tidak mengganggu request berikutnya.
+- **Filter duplikat URL di `App::add_url_with_context`.** Takeover mengirim URL
+  **sebelum** browser membatalkan unduhannya, jadi satu klik bisa tiba dua
+  kali. URL yang sudah ada di antrian dan masih berjalan (`Probing`, `Queued`,
+  `Downloading`, `Paused`, `Merging`) kini ditolak sebelum menyentuh SQLite,
+  dan alasannya dicatat di log `[l]` — tanpa itu dua task akan berebut nama
+  berkas dan menulis ke `.part.N` yang sama. Status `Completed` dan `Error`
+  sengaja **tidak** menahan, supaya mengunduh ulang berkas yang sudah selesai
+  atau mencoba lagi URL yang tadi gagal tetap mungkin.
+
+### Changed
+
+- **Permission ekstensi bertambah:** `downloads` (untuk memantau dan
+  menahan unduhan) dan `storage` (untuk menyimpan sakelar popup). Chrome akan
+  menampilkan peringatan permission baru saat ekstensi diperbarui. Matikan
+  sakelar di popup kalau tidak menginginkan perilaku ini — tanpa itu ekstensi
+  hanya meneruskan URL, tidak pernah membatalkan unduhan.
+- `minimum_chrome_version: 96` di manifest Chrome, karena
+  `downloads.pause()`/`downloads.resume()` baru tersedia sejak versi itu.
+- `browser/extension/manifest.json` dan `manifest.firefox.json` kini memakai
+  `popup.html` sebagai `default_popup`.
+- CI memeriksa `popup.js` dengan `node --check` dan memastikan berkas yang
+  dirujuk manifest (`background.js`, `popup.html`, ikon) benar-benar ada.
+
 ## [0.9.0] - 2026-10-23
 
 ### Added

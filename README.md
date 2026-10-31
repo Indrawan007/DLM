@@ -8,7 +8,7 @@ Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
 - Persisten di SQLite — riwayat unduhan (termasuk alasan kegagalan) tetap ada setelah aplikasi ditutup.
-- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging, lengkap dengan `Referer` halaman asal link.
+- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging, lengkap dengan `Referer` halaman asal link. Mode **ambil alih**: sekali klik pada unduhan di browser, berkasnya langsung dikelola DLM (dengan fallback aman ke browser kalau DLM tidak berjalan).
 - Monitor clipboard (Wayland, `wl-paste --watch`).
 - Notifikasi desktop, statistik, tema yang bisa dikonfigurasi, dan log diagnostik in-app (`l`).
 
@@ -88,7 +88,7 @@ cargo test -- --test-threads=1   # beberapa test memakai socket/env sementara
 
 ### Upgrade dari versi lama
 
-Dua hal yang perlu diperhatikan:
+Tiga hal yang perlu diperhatikan:
 
 1. **Jalankan ulang `browser/install.sh` setiap upgrade.** Native host
    (`~/.config/dlm/dlm-host.py`) adalah *salinan* berkas dari repo, dan lokasi
@@ -101,6 +101,13 @@ Dua hal yang perlu diperhatikan:
    diisi default untuk kunci yang belum ada lalu disimpan balik, dan skema
    `dlm.db` yang lama di-upgrade otomatis lewat `ALTER TABLE`, jadi riwayat
    unduhan tetap ada sesudah upgrade.
+3. **Setujui permission baru (sejak 0.10.0).** Ekstensi kini meminta `downloads`
+   dan `storage` untuk fitur *ambil alih unduhan browser*. Chrome akan
+   menonaktifkan ekstensi sampai Anda menyetujuinya di
+   `chrome://extensions` (Firefox: `about:addons` → *Permissions*). Kalau tidak
+   ingin perilaku itu, cukup matikan sakelar **Ambil alih unduhan browser** di
+   popup setelah menyetujui — tanpa itu ekstensi tidak pernah menahan atau
+   membatalkan unduhan, hanya meneruskan URL lewat klik kanan.
 
 Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`) supaya tidak
 ada dua instance yang memperebutkan clipboard.
@@ -123,7 +130,9 @@ ada dua instance yang memperebutkan clipboard.
 Di dalam dialog **Add URL**: `←` `→` `Home` `End` memindahkan kursor, `Delete`
 menghapus char di kanan kursor, `Ctrl+U` mengosongkan input, dan paste dari
 clipboard didukung (bracketed paste — URL panjang masuk sebagai satu event,
-bukan rentetan ketikan).
+bukan rentetan ketikan). Kalau URL-nya ditolak (skema bukan `http(s)://` atau
+terlalu panjang), dialog **tetap terbuka** dengan alasannya di baris bantuan,
+jadi teks yang sudah diketik tidak hilang.
 
 ## Konfigurasi
 
@@ -157,6 +166,19 @@ Nilai yang tidak masuk akal (mis. `max_concurrent = 0`, atau `workspace`
 kosong) dikoreksi otomatis saat load lalu koreksinya disimpan kembali, supaya
 antrian tidak pernah macet dan file config tidak terus salah tiap restart.
 
+Dua hal lain yang sengaja dibuat memaafkan:
+
+- **Salah ketik nama kunci** (mis. `max_concurent`) diabaikan oleh TOML, dan
+  dulu gejalanya membingungkan: nilainya diubah, tapi yang berlaku tetap
+  default. Sekarang setiap kunci yang tidak dikenal dicatat di log `[l]`
+  (`⚠ config.toml: kunci tidak dikenal diabaikan: max_concurent`).
+- **Config yang sintaksnya rusak** tidak lagi membuat aplikasi tidak bisa
+  dijalankan. Isinya disalin ke `config.toml.invalid` (tidak ada pengaturan
+  yang hilang), pesannya dicetak ke terminal *dan* log `[l]`, lalu default
+  dipakai sehingga start berikutnya normal. Dulu `dlm` langsung keluar — dan
+  kalau dijalankan lewat keybind, jendelanya menutup sebelum Anda sempat
+  membaca apa pun.
+
 Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`. Skema lama di-upgrade
 otomatis saat start (kolom baru ditambahkan lewat `ALTER TABLE`), jadi riwayat
 tidak hilang setelah upgrade.
@@ -174,7 +196,16 @@ Setelah itu load ekstensinya:
 - **Chrome/Chromium/Brave/Edge**: `chrome://extensions` → Developer mode → *Load unpacked* → pilih `browser/extension`.
 - **Firefox**: `about:debugging` → *Load Temporary Add-on* → pilih `browser/extension/manifest.firefox.json`.
 
-Cara pakai: jalankan DLM, lalu klik kanan link di browser → **Download with DLM**.
+Ada dua cara pakai, keduanya berakhir di antrian yang sama:
+
+- **Sekali klik (default)** — jalankan DLM, lalu klik unduhan apa pun di browser
+  seperti biasa. Unduhan itu **diambil alih** DLM secara otomatis; browser tidak
+  lagi menyimpan berkasnya sendiri. Lihat *Ambil alih unduhan browser* di bawah.
+- **Klik kanan** — klik kanan sebuah link → **Download with DLM**. Berguna untuk
+  tautan yang tidak langsung memicu unduhan (mis. untuk disimpan nanti).
+
+Klik ikon ekstensi untuk membuka popup: ada sakelar *Ambil alih unduhan browser*
+dan indikator apakah DLM sedang berjalan.
 
 Alurnya: ekstensi → native messaging (stdio) → `dlm-host.py` → Unix socket →
 TUI DLM. Lokasi socket-nya `$XDG_RUNTIME_DIR/dlm.sock` (mis.
@@ -215,14 +246,77 @@ dilanjutkan otomatis — part file-nya tetap ada, tapi request-nya tidak lagi
 terautentikasi. Kirim ulang linknya dari browser; cookie baru ikut terkirim dan
 unduhan melanjutkan dari part file yang sudah ada.
 
-**Permission yang dibutuhkan**: `cookies` + host permission `<all_urls>`
-(Chrome MV3 memakai key `host_permissions`, Firefox MV2 menaruhnya di
-`permissions`). Permission `downloads` **tidak** diminta: fitur "intercept
-semua download browser" di `background.js` masih berupa komentar, dan meminta
-hak yang tidak dipakai hanya memperbesar permukaan serangan. Browser akan menampilkan peringatan permission baru saat
-ekstensi diperbarui — itu memang konsekuensi fitur ini. Kalau Anda tidak
-membutuhkannya, hapus `"cookies"` dan `"<all_urls>"` dari manifest: pengambilan
-cookie gagal dengan anggun dan unduhan tetap jalan seperti sebelumnya.
+**Permission yang dibutuhkan**: `cookies`, `downloads`, `storage`, dan host
+permission `<all_urls>` (Chrome MV3 memakai key `host_permissions`, Firefox MV2
+menaruhnya di `permissions`).
+
+- `cookies` + `<all_urls>` — mengambil sesi login untuk situs yang menolak
+  request tanpa autentikasi (lihat bagian *Cookie* di atas).
+- `downloads` — **fitur ambil alih**: memantau unduhan browser, menahannya, lalu
+  membatalkannya hanya setelah DLM menerimanya. Tanpa permission ini ekstensi
+  hanya bisa meneruskan URL, jadi satu-satunya jalan adalah klik kanan.
+- `storage` — menyimpan sakelar popup.
+
+Semuanya bisa dimatikan/dikurangi: matikan sakelar *Ambil alih* di popup untuk
+berhenti memakai `downloads` sama sekali (ekstensi tidak akan pernah menahan
+atau membatalkan unduhan, hanya meneruskan URL), atau hapus `"cookies"` dan
+`"<all_urls>"` dari manifest agar pengambilan cookie gagal dengan anggun dan
+unduhan tetap jalan seperti sebelumnya.
+
+Browser menampilkan peringatan permission baru saat ekstensi diperbarui — itu
+konsekuensi dari fitur ini, bukan sesuatu yang bisa dihindari. Catatan Chrome:
+`downloads.pause()`/`resume()` baru ada sejak Chrome 96, karena itu manifest
+memasang `minimum_chrome_version: 96`.
+
+### Ambil alih unduhan browser (one-click)
+
+Supaya terasa seperti IDM — klik sekali, sisanya DLM — ekstensi mendengarkan
+`chrome.downloads.onCreated` (Chrome **dan** Firefox). Urutannya sengaja
+dirancang agar tidak pernah menghilangkan berkas user:
+
+1. Unduhan yang baru muncul **ditahan** dengan `downloads.pause(id)` — bukan
+   dibatalkan.
+2. URL, `Referer` (halaman asal), dan cookie dikirim ke DLM.
+3. Baru setelah DLM menjawab `{"status":"ok"}` (±1,5 detik), unduhan browser
+   dibatalkan dan entrinya dihapus dari daftar unduhan browser.
+4. Kalau DLM tidak berjalan atau tidak menjawab, unduhan di-`resume` dan
+   **browser yang menyelesaikannya** — tanpa peringatan, tanpa berkas hilang,
+   tanpa byte yang terunduh ulang.
+
+Yang sengaja dilewati (tetap diunduh browser seperti biasa):
+
+- Bukan `http(s)` — mis. `blob:`, `data:`, `filesystem:`. Isinya dibuat di
+  memori browser dan tidak punya URL yang bisa di-`GET` ulang.
+- Manifest streaming (`.m3u8`/`.mpd`). DLM mengunduh satu berkas per URL; HLS
+  dan DASH butuh parser segmen yang belum ada.
+- Unduhan yang dibuat ekstensi lain (`byExtensionId`) — supaya tidak ada loop.
+- Berkas yang selesai sebelum sempat ditahan (biasanya sangat kecil).
+
+**Filter duplikat di sisi DLM.** Karena URL dikirim *sebelum* browser
+membatalkan unduhannya, satu klik bisa tiba dua kali (event `onCreated` yang
+terpicu ulang). `App::add_url_with_context` menolak URL yang sudah ada di
+antrian dan masih berjalan — `Probing`, `Queued`, `Downloading`, `Paused`, atau
+`Merging` — dan mencatat alasannya di log `[l]`. Status `Completed` dan `Error`
+tidak menahan, jadi mengunduh ulang berkas yang sudah selesai atau mencoba lagi
+URL yang tadi gagal tetap bisa.
+
+Filter itu berlaku untuk sumber **otomatis** saja (browser dan clipboard
+auto-add), karena keduanya bisa mengirim URL yang sama tanpa user bermaksud
+begitu. URL yang Anda ketik/paste sendiri di dialog `[a]` selalu diterima —
+cukup dicatat di log kalau ternyata sudah ada di antrian, karena menambah
+salinan kedua dengan nama berkas berbeda adalah permintaan yang sah.
+
+**Catatan keamanan.** Karena berkasnya kini diunduh DLM, pemeriksaan yang
+biasanya dilakukan browser saat mengunduh — Safe Browsing di Chrome, *Download
+Protection* di Firefox — **tidak ikut berlaku** untuk unduhan yang diambil alih.
+DLM adalah klien HTTP biasa: ia tidak memindai berkas dan tidak mengenal daftar
+situs berbahaya. Kalau Anda mengunduh berkas yang tidak dikenal, matikan dulu
+sakelar ambil alih di popup, atau periksa berkasnya sendiri sebelum dijalankan.
+
+**Batasan yang tidak bisa dihilangkan** (sama seperti IDM): unduhan yang
+dihasilkan lewat `POST` atau yang dibuat JavaScript sebagai `blob:` tidak bisa
+diambil alih, karena DLM hanya bisa melakukan `GET` atas sebuah URL.
+
 
 Cookie yang cacat dibuang satu per satu, bukan membuat seluruh request ditolak:
 bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
@@ -307,9 +401,18 @@ dicatat di log `[l]` dan DLM tetap jalan.
 ## Pengembangan
 
 ```sh
+bash tests/preflight.sh          # SEMUA pemeriksaan di bawah sekaligus
+bash tests/preflight.sh --tanpa-rust   # kalau belum ada toolchain Rust
+
 cargo test -- --test-threads=1   # unit test Rust
 python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
+node tests/extension_test.js     # perilaku takeover ekstensi (chrome tiruan)
 ```
+
+`tests/preflight.sh` menjalankan pemeriksaan yang sama dengan CI (versi, `bash
+-n`, native host, ekstensi, manifest, paket Arch, lalu `cargo fmt`/`clippy`/
+`test`/build kalau `cargo` tersedia) dan exit non-zero kalau ada yang gagal.
+Berguna kalau ingin memastikan sendiri sebelum commit, tanpa menunggu CI.
 
 `--test-threads=1` dipakai karena beberapa test menyentuh proses global
 (environment `DLM_SOCKET_PATH` dan buffer log diagnostik).
