@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DLM Download Manager",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Kirim link download ke DLM (aplikasi desktop) via native messaging.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjrQx6Y5J6ovrJN2+qOxvneqg7blFshwuX5cS6WdGAGmesgiu1jLeaNCaVvCHuVl8BTkjKuhQhQ5vMqqjE4JJjXf3dTxzxidS0PMeLsSIui/1FWuwNAf2c4ed0TvELV1eAnLitgUiNHZTYwUeo5/9kJLkFW8ywfqfTm2OAtbx+WmPLaj2FgzWYV9MCULkgcy0F4Wl9X10AFyBaFZEIpcQ7Y9op6n25z+TS9iCpLva90B8qz249fTnncIdXvjtizkSBBDvU4EAX/ywwvRRJczS+iuF6o1A54Er650qF//emsKYbcQdduYhkQN+1h6+ov7bgufqxHbfowpL0/mPgqdK3QIDAQAB",
   "permissions": [

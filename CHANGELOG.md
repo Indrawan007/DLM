@@ -9,7 +9,12 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
-## [0.11.0] - 2026-10-31
+## [0.12.0] - 2026-10-31
+
+> **Catatan penomoran.** Garis `main` sudah memakai `0.11.0` untuk pekerjaan
+> paket AUR (PR #4), dengan isi yang berbeda dari rilis ini. Supaya tidak ada
+> dua rilis berbeda bernomor sama, seluruh perubahan ambil alih unduhan browser
+> + audit di bawah ini dirilis sebagai `0.12.0`.
 
 ### Fixed
 
