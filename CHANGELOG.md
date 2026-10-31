@@ -40,6 +40,16 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   default, tanpa petunjuk apa pun. `unknown_keys()` sekarang membandingkan isi
   file dengan hasil serialisasi `Config::default()` — rekursif, jadi `[theme]`
   dan `[hyprland]` ikut diperiksa — dan melaporkannya di log `[l]`.
+- **Dialog `[a]` tidak memberi tahu kenapa URL ditolak.** Setelah dialog
+  dibiarkan terbuka (lihat di atas), menekan Enter dengan URL cacat tampak tidak
+  melakukan apa-apa karena alasannya hanya masuk log `[l]`. Baris bantuan di
+  dialog sekarang diganti pesan alasannya (warna `theme.error`), dan pesan itu
+  hilang begitu user mulai mengetik lagi.
+- **Notifikasi "link diterima" muncul untuk URL yang justru ditolak.** Jalur
+  socket memberi notifikasi sebelum `add_url_with_context` memutuskan, jadi
+  duplikat dan URL cacat tetap memunculkan notifikasi padahal tidak ada yang
+  masuk antrian. Notifikasi sekarang hanya dikirim kalau task benar-benar
+  ditambahkan (alasannya tetap tercatat di log `[l]`).
 - **Menghapus unduhan yang sedang berjalan meninggalkan `.part.N` yatim.**
   `[d]` membatalkan token, langsung menghapus task, lalu menyapu part file —
   tetapi worker hanya melihat token itu saat chunk berikutnya tiba, dan chunk

@@ -130,7 +130,9 @@ ada dua instance yang memperebutkan clipboard.
 Di dalam dialog **Add URL**: `←` `→` `Home` `End` memindahkan kursor, `Delete`
 menghapus char di kanan kursor, `Ctrl+U` mengosongkan input, dan paste dari
 clipboard didukung (bracketed paste — URL panjang masuk sebagai satu event,
-bukan rentetan ketikan).
+bukan rentetan ketikan). Kalau URL-nya ditolak (skema bukan `http(s)://` atau
+terlalu panjang), dialog **tetap terbuka** dengan alasannya di baris bantuan,
+jadi teks yang sudah diketik tidak hilang.
 
 ## Konfigurasi
 

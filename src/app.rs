@@ -228,6 +228,12 @@ pub struct App {
     pub selected: usize,
     pub show_add_dialog: bool,
     pub url_input: String,
+    /// Alasan penolakan terakhir di dialog `[a]` (mis. skema bukan http).
+    ///
+    /// Dialog sengaja TIDAK menutup saat URL ditolak, jadi tanpa pesan ini
+    /// menekan Enter tampak tidak melakukan apa-apa. Dikosongkan begitu user
+    /// mengetik lagi.
+    pub add_error: Option<String>,
     pub show_delete_confirm: bool,
     pub show_clear_completed_confirm: bool,
     pub show_config_info: bool,
@@ -321,6 +327,7 @@ impl App {
             selected: 0,
             show_add_dialog: false,
             url_input: String::new(),
+            add_error: None,
             show_delete_confirm: false,
             show_clear_completed_confirm: false,
             show_config_info: false,
@@ -519,6 +526,13 @@ impl App {
                 "URL ditolak (skema bukan http/https atau lebih dari 8192 byte): {}",
                 ui::truncate(&url, 60)
             ));
+            // Hanya untuk input manual: dialog hanya ada di jalur itu, dan
+            // sumber otomatis tidak boleh meninggalkan pesan basi di dialog
+            // saat user membukanya nanti.
+            if source == UrlSource::Manual {
+                self.add_error =
+                    Some("URL harus diawali http:// atau https:// (maks. 8192 byte)".to_string());
+            }
             return false;
         }
         // Dicek sebelum menyentuh DB: duplikat tidak boleh meninggalkan baris
@@ -603,6 +617,7 @@ impl App {
             self.cookies.insert(id.clone(), cookie);
         }
         self.selected = 0;
+        self.add_error = None;
 
         self.fill_probe_queue();
         true
@@ -896,13 +911,19 @@ impl App {
 
             // ★ Socket (browser extension)
             while let Ok(request) = self.socket_rx.try_recv() {
-                notify::notify_browser_url(&request.url);
-                self.add_url_with_context(
+                // Notifikasi hanya kalau URL-nya benar-benar masuk antrian.
+                // Duplikat dan URL cacat ditolak di dalam add_url_with_context,
+                // dan memberi tahu "link diterima" untuk keduanya hanya bikin
+                // bingung (alasannya tetap tercatat di log [l]).
+                let url = request.url.clone();
+                if self.add_url_with_context(
                     request.url,
                     request.referer,
                     request.cookie,
                     UrlSource::Browser,
-                );
+                ) {
+                    notify::notify_browser_url(&url);
+                }
             }
 
             // Download events
@@ -1015,6 +1036,7 @@ impl App {
                 self.show_add_dialog = true;
                 self.url_input.clear();
                 self.url_cursor = 0;
+                self.add_error = None;
             }
             KeyCode::Char('p') => {
                 let mut paused_now = false;
@@ -1084,6 +1106,11 @@ impl App {
     }
 
     fn handle_add_dialog_key(&mut self, key: KeyEvent) {
+        // Pesan penolakan hanya berlaku untuk isi input saat itu; begitu user
+        // mengubah teksnya, pesan lama menyesatkan.
+        if !matches!(key.code, KeyCode::Enter) {
+            self.add_error = None;
+        }
         match key.code {
             KeyCode::Esc => self.close_add_dialog(),
             KeyCode::Enter => {
@@ -1139,6 +1166,7 @@ impl App {
         self.show_add_dialog = false;
         self.url_input.clear();
         self.url_cursor = 0;
+        self.add_error = None;
     }
 
     /// Sisipkan teks hasil paste pada posisi kursor.
@@ -1151,6 +1179,7 @@ impl App {
         if !self.show_add_dialog {
             return;
         }
+        self.add_error = None;
         let candidate = text
             .split_whitespace()
             .find(|part| part.starts_with("http://") || part.starts_with("https://"))

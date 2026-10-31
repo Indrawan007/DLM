@@ -358,11 +358,20 @@ fn draw_add_dialog(frame: &mut Frame, app: &App) {
         Paragraph::new(render_url_input(app, inner.width as usize)),
         rows[1],
     );
-    frame.render_widget(
-        Paragraph::new(" [Enter] Confirm  [Esc] Cancel  [←→] Kursor")
-            .style(Style::default().fg(t.muted)),
-        rows[2],
-    );
+    // Kalau URL terakhir ditolak, dialog tetap terbuka dan baris bantuan
+    // diganti alasannya — tanpa itu menekan Enter tampak tidak berefek.
+    match &app.add_error {
+        Some(error) => frame.render_widget(
+            Paragraph::new(format!(" {}", fit_width(error, inner.width as usize)))
+                .style(Style::default().fg(t.error).add_modifier(Modifier::BOLD)),
+            rows[2],
+        ),
+        None => frame.render_widget(
+            Paragraph::new(" [Enter] Confirm  [Esc] Cancel  [←→] Kursor")
+                .style(Style::default().fg(t.muted)),
+            rows[2],
+        ),
+    }
 }
 
 /// Render baris input URL beserta kursor `█`.
