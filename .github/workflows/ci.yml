@@ -190,6 +190,7 @@ jobs:
           bash -n hyprland/dlm.sh
           bash -n tests/version_check.sh
           bash -n install.sh
+          bash -n tests/preflight.sh
           bash -n packaging/PKGBUILD
           bash -n packaging/dlm.install
 

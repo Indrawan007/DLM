@@ -9,6 +9,64 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.11.0] - 2026-10-31
+
+### Fixed
+
+- **Filter duplikat URL terlalu luas.** Sejak mode ambil alih (0.10.0) URL yang
+  sudah ada di antrian ditolak untuk **semua** sumber, termasuk ketika user
+  sendiri mengetik/paste URL di dialog `[a]`. Akibatnya permintaan yang sah —
+  mengunduh berkas yang sama dua kali dengan nama berbeda — diabaikan tanpa
+  penjelasan selain satu baris di log. Sekarang sumbernya dibedakan lewat
+  `UrlSource`: duplikat ditolak untuk sumber **otomatis** (`Browser`,
+  `Clipboard` — keduanya bisa terpicu berulang tanpa user bermaksud begitu),
+  sementara input `Manual` selalu diterima dan hanya dicatat di log.
+  Pencocokan URL juga mengenali URL asli **dan** URL final hasil redirect
+  (`DownloadTask::matches_url`), jadi unduhan yang berbelok ke CDN tidak lolos
+  dari filter setelah probe selesai.
+- **Dialog `[a]` menghapus teks yang sudah diketik saat URL ditolak.** Menekan
+  Enter dengan skema salah (mis. `htp://…`) menutup dialog dan mengosongkan
+  input, sehingga semuanya harus diketik ulang. Dialog sekarang hanya ditutup
+  kalau task benar-benar masuk antrian (`add_url` mengembalikan `bool`).
+- **`config.toml` dengan sintaks rusak membuat DLM tidak bisa dijalankan sama
+  sekali.** `Config::load()` memakai `?`, jadi satu salah ketik TOML membuat
+  aplikasi keluar seketika — dan kalau diluncurkan lewat keybind, jendelanya
+  menutup sebelum pesan error sempat terbaca. Sekarang isi yang rusak disalin
+  ke `config.toml.invalid` (tidak ada pengaturan user yang hilang), alasannya
+  dicetak ke terminal **dan** log `[l]`, lalu default dipakai dan config baru
+  ditulis sehingga start berikutnya normal.
+- **Nama kunci config yang salah ketik diabaikan diam-diam.** (`max_concurent`,
+  `theme.hedaer`, …) Nilai yang tampak sudah diubah tapi yang berlaku tetap
+  default, tanpa petunjuk apa pun. `unknown_keys()` sekarang membandingkan isi
+  file dengan hasil serialisasi `Config::default()` — rekursif, jadi `[theme]`
+  dan `[hyprland]` ikut diperiksa — dan melaporkannya di log `[l]`.
+- **Menghapus unduhan yang sedang berjalan meninggalkan `.part.N` yatim.**
+  `[d]` membatalkan token, langsung menghapus task, lalu menyapu part file —
+  tetapi worker hanya melihat token itu saat chunk berikutnya tiba, dan chunk
+  yang belum sempat mulai (di-stagger 100 ms per indeks) membuat part file
+  **baru sesudah** penyapuan itu. Hasilnya berkas sampah di direktori unduhan
+  tanpa jejak di daftar. Task yang dihapus kini dicatat di
+  `App::removed_paths`, dan event terminal dari worker-nya
+  (`Paused`/`Completed`/`Error`) memicu pembersihan kedua. Daftarnya dibatasi
+  64 entri supaya tidak tumbuh sepanjang sesi, dan file final tidak pernah
+  disentuh kalau ternyata unduhannya sempat selesai.
+- **Overlay di terminal pendek kehilangan petunjuk penutupnya.** `centered_rect`
+  tidak meng-clamp tinggi dialog, jadi pada terminal rendah isi overlay
+  digambar keluar area dan baris `[any key] Close` yang terpotong. Tinggi kini
+  di-clamp ke area, dan `fit_lines()` memastikan baris terakhir (petunjuk)
+  selalu ikut tampil dengan memangkas isi dari tengah.
+
+### Added
+
+- **`tests/preflight.sh`** — menjalankan semua pemeriksaan CI dalam satu
+  perintah: konsistensi versi, `bash -n` seluruh skrip, native host (compile +
+  E2E), ekstensi (`node --check` + uji perilaku), validasi manifest beserta
+  berkas yang dirujuk, konsistensi paket Arch, lalu `cargo fmt`/`clippy`/
+  `test`/`build --locked` bila `cargo` tersedia (`--tanpa-rust` untuk
+  melewatinya). Exit non-zero kalau ada yang gagal. Ini jalur verifikasi
+  mandiri ketika GitHub Actions tidak bisa dipakai (mis. billing akun), yang
+  membuat seluruh job CI berhenti sebelum sempat berjalan.
+
 ## [0.10.1] - 2026-10-31
 
 ### Fixed

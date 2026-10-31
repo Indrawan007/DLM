@@ -164,6 +164,19 @@ Nilai yang tidak masuk akal (mis. `max_concurrent = 0`, atau `workspace`
 kosong) dikoreksi otomatis saat load lalu koreksinya disimpan kembali, supaya
 antrian tidak pernah macet dan file config tidak terus salah tiap restart.
 
+Dua hal lain yang sengaja dibuat memaafkan:
+
+- **Salah ketik nama kunci** (mis. `max_concurent`) diabaikan oleh TOML, dan
+  dulu gejalanya membingungkan: nilainya diubah, tapi yang berlaku tetap
+  default. Sekarang setiap kunci yang tidak dikenal dicatat di log `[l]`
+  (`⚠ config.toml: kunci tidak dikenal diabaikan: max_concurent`).
+- **Config yang sintaksnya rusak** tidak lagi membuat aplikasi tidak bisa
+  dijalankan. Isinya disalin ke `config.toml.invalid` (tidak ada pengaturan
+  yang hilang), pesannya dicetak ke terminal *dan* log `[l]`, lalu default
+  dipakai sehingga start berikutnya normal. Dulu `dlm` langsung keluar — dan
+  kalau dijalankan lewat keybind, jendelanya menutup sebelum Anda sempat
+  membaca apa pun.
+
 Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`. Skema lama di-upgrade
 otomatis saat start (kolom baru ditambahkan lewat `ALTER TABLE`), jadi riwayat
 tidak hilang setelah upgrade.
@@ -285,6 +298,12 @@ antrian dan masih berjalan — `Probing`, `Queued`, `Downloading`, `Paused`, ata
 tidak menahan, jadi mengunduh ulang berkas yang sudah selesai atau mencoba lagi
 URL yang tadi gagal tetap bisa.
 
+Filter itu berlaku untuk sumber **otomatis** saja (browser dan clipboard
+auto-add), karena keduanya bisa mengirim URL yang sama tanpa user bermaksud
+begitu. URL yang Anda ketik/paste sendiri di dialog `[a]` selalu diterima —
+cukup dicatat di log kalau ternyata sudah ada di antrian, karena menambah
+salinan kedua dengan nama berkas berbeda adalah permintaan yang sah.
+
 **Catatan keamanan.** Karena berkasnya kini diunduh DLM, pemeriksaan yang
 biasanya dilakukan browser saat mengunduh — Safe Browsing di Chrome, *Download
 Protection* di Firefox — **tidak ikut berlaku** untuk unduhan yang diambil alih.
@@ -380,10 +399,18 @@ dicatat di log `[l]` dan DLM tetap jalan.
 ## Pengembangan
 
 ```sh
+bash tests/preflight.sh          # SEMUA pemeriksaan di bawah sekaligus
+bash tests/preflight.sh --tanpa-rust   # kalau belum ada toolchain Rust
+
 cargo test -- --test-threads=1   # unit test Rust
 python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
 node tests/extension_test.js     # perilaku takeover ekstensi (chrome tiruan)
 ```
+
+`tests/preflight.sh` menjalankan pemeriksaan yang sama dengan CI (versi, `bash
+-n`, native host, ekstensi, manifest, paket Arch, lalu `cargo fmt`/`clippy`/
+`test`/build kalau `cargo` tersedia) dan exit non-zero kalau ada yang gagal.
+Berguna kalau ingin memastikan sendiri sebelum commit, tanpa menunggu CI.
 
 `--test-threads=1` dipakai karena beberapa test menyentuh proses global
 (environment `DLM_SOCKET_PATH` dan buffer log diagnostik).

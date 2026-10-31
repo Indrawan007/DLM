@@ -196,6 +196,29 @@ fn url_is_same(task_url: &str, resolved_url: Option<&str>, url: &str) -> bool {
     task_url == url || resolved_url == Some(url)
 }
 
+/// Dari mana sebuah URL masuk ke antrian.
+///
+/// Menentukan apakah filter duplikat berlaku. Sumber **otomatis** (browser,
+/// clipboard) bisa mengirim URL yang sama berkali-kali tanpa user menyadarinya
+/// — takeover mengirim URL sebelum browser membatalkan unduhannya, dan
+/// `chrome.downloads.onCreated` bisa terpicu dua kali — jadi duplikatnya
+/// ditolak. Ketikan manual user di dialog `[a]` adalah keputusan sadar, jadi
+/// selalu diterima (dengan catatan di log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSource {
+    Manual,
+    Clipboard,
+    Browser,
+}
+
+/// Apakah sumber ini menolak URL yang sudah ada di antrian?
+///
+/// Dipisah dari `App` supaya kebijakannya bisa diuji tanpa membangun satu
+/// aplikasi penuh.
+fn source_rejects_duplicates(source: UrlSource) -> bool {
+    matches!(source, UrlSource::Clipboard | UrlSource::Browser)
+}
+
 // ═══════════════════════════════════════════
 //  APP
 // ═══════════════════════════════════════════
@@ -234,7 +257,26 @@ pub struct App {
     socket_rx: mpsc::Receiver<server::Request>,
     /// `Some` hanya kalau instance INI yang berhasil bind socket-nya.
     socket_path: Option<PathBuf>,
+    /// Task yang sudah dihapus user tapi worker-nya mungkin masih hidup,
+    /// beserta path tujuan unduhannya.
+    ///
+    /// `[d]` membatalkan token lalu langsung menghapus task dari daftar dan
+    /// membuang part file-nya. Worker hanya melihat token itu di chunk
+    /// berikutnya — dan chunk yang belum sempat mulai (di-stagger 100 ms)
+    /// masih membuat `.part.N` baru SESUDAH pembersihan tadi, sehingga file
+    /// yatim tertinggal di disk tanpa jejak di daftar. Event terminal dari
+    /// worker itulah yang memicu pembersihan kedua (lihat `handle_event`).
+    /// Dibatasi jumlahnya: kalau event-nya tidak pernah datang, isinya tidak
+    /// boleh tumbuh sepanjang sesi.
+    removed_paths: Vec<RemovedTask>,
     should_quit: bool,
+}
+
+/// Task yang sudah dihapus dari daftar tapi worker-nya mungkin masih hidup.
+#[derive(Debug)]
+struct RemovedTask {
+    id: String,
+    path: PathBuf,
 }
 
 impl App {
@@ -297,6 +339,7 @@ impl App {
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
             socket_path,
+            removed_paths: Vec::new(),
             should_quit: false,
         };
 
@@ -420,8 +463,13 @@ impl App {
             .count()
     }
 
-    fn add_url(&mut self, url: String) {
-        self.add_url_with_context(url, None, None);
+    /// Tambah unduhan yang diketik user sendiri di dialog `[a]`.
+    ///
+    /// Mengembalikan `false` kalau URL-nya ditolak (skema salah / kepanjangan),
+    /// supaya pemanggil bisa membiarkan dialog tetap terbuka dan teks yang
+    /// sudah diketik tidak hilang.
+    fn add_url(&mut self, url: String) -> bool {
+        self.add_url_with_context(url, None, None, UrlSource::Manual)
     }
 
     /// URL yang sudah ada di antrian dan masih berjalan, beserta alasannya.
@@ -445,14 +493,19 @@ impl App {
     /// hanya dikirim oleh browser. Cookie dipetakan ke task id di
     /// `self.cookies` dan tidak pernah menyentuh SQLite.
     ///
-    /// URL yang sudah ada di antrian yang masih berjalan dilewati (lihat
-    /// `duplicate_reason`) — jalur browser bisa mengirim URL yang sama dua kali.
+    /// URL yang sudah ada di antrian yang masih berjalan dilewati **hanya
+    /// untuk sumber otomatis** (lihat `UrlSource` / `source_rejects_duplicates`)
+    /// — jalur browser dan clipboard bisa mengirim URL yang sama dua kali tanpa
+    /// user bermaksud begitu, sedangkan ketikan manual adalah keputusan sadar.
+    ///
+    /// Mengembalikan `true` kalau task benar-benar masuk antrian.
     fn add_url_with_context(
         &mut self,
         url: String,
         referer: Option<String>,
         cookie: Option<Cookie>,
-    ) {
+        source: UrlSource,
+    ) -> bool {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
         // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
         // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
@@ -466,15 +519,25 @@ impl App {
                 "URL ditolak (skema bukan http/https atau lebih dari 8192 byte): {}",
                 ui::truncate(&url, 60)
             ));
-            return;
+            return false;
         }
-        // Ditolak sebelum menyentuh DB: duplikat tidak boleh meninggalkan baris
+        // Dicek sebelum menyentuh DB: duplikat tidak boleh meninggalkan baris
         // 'probing' yatim, dan alasannya WAJIB tercatat — di mode "ambil alih
         // unduhan browser" tidak ada dialog yang bisa menjelaskan kenapa URL
         // yang diklik tidak muncul di daftar.
+        //
+        // Untuk sumber otomatis duplikat DITOLAK. Untuk input manual, user
+        // memang memintanya (mis. ingin salinan kedua dengan nama berbeda),
+        // jadi diterima — cukup dicatat supaya perilakunya tidak membingungkan.
         if let Some(reason) = self.duplicate_reason(&url) {
-            diag::log(format!("↩ {reason}: {}", ui::truncate(&url, 60)));
-            return;
+            if source_rejects_duplicates(source) {
+                diag::log(format!("↩ {reason}: {}", ui::truncate(&url, 60)));
+                return false;
+            }
+            diag::log(format!(
+                "↩ {reason}, tetap ditambahkan (diminta manual) — pakai nama berkas berbeda: {}",
+                ui::truncate(&url, 60)
+            ));
         }
         let referer = referer
             .map(|value| value.trim().to_string())
@@ -542,6 +605,7 @@ impl App {
         self.selected = 0;
 
         self.fill_probe_queue();
+        true
     }
 
     fn spawn_probe(
@@ -825,7 +889,7 @@ impl App {
                     // memicu download. Tanpa flag ini, user cukup tekan [a]
                     // lalu paste.
                     if self.config.clipboard_auto_add {
-                        self.add_url(url);
+                        self.add_url_with_context(url, None, None, UrlSource::Clipboard);
                     }
                 }
             }
@@ -833,7 +897,12 @@ impl App {
             // ★ Socket (browser extension)
             while let Ok(request) = self.socket_rx.try_recv() {
                 notify::notify_browser_url(&request.url);
-                self.add_url_with_context(request.url, request.referer, request.cookie);
+                self.add_url_with_context(
+                    request.url,
+                    request.referer,
+                    request.cookie,
+                    UrlSource::Browser,
+                );
             }
 
             // Download events
@@ -1021,8 +1090,13 @@ impl App {
                 let url = self.url_input.trim().to_string();
                 // Validasi (dan pencatatan penolakan) dilakukan add_url, jadi
                 // dialog tidak perlu menduplikasi aturan skema/panjang.
-                self.add_url(url);
-                self.close_add_dialog();
+                //
+                // Dialog hanya ditutup kalau URL-nya benar-benar masuk antrian:
+                // salah ketik skema dulu menutup dialog dan menghapus teks yang
+                // sudah diketik, jadi user harus mengetik ulang dari nol.
+                if self.add_url(url) {
+                    self.close_add_dialog();
+                }
             }
             KeyCode::Backspace => {
                 if self.url_cursor > 0 {
@@ -1122,6 +1196,16 @@ impl App {
         }
         let _ = self.db.delete(&task.id);
         self.cookies.remove(&task.id);
+        // Worker mungkin masih hidup sesaat; catat pathnya supaya event
+        // terminalnya bisa membersihkan part file yang dibuat ulang.
+        const MAX_PENDING_CLEANUP: usize = 64;
+        self.removed_paths.push(RemovedTask {
+            id: task.id.clone(),
+            path: output_path,
+        });
+        if self.removed_paths.len() > MAX_PENDING_CLEANUP {
+            self.removed_paths.remove(0);
+        }
         self.tasks.remove(self.selected);
         if self.selected >= self.tasks.len() && self.selected > 0 {
             self.selected -= 1;
@@ -1173,7 +1257,40 @@ impl App {
 
     // ── Events (same logic as v0.5, abbreviated) ──
 
+    /// Bersihkan part file milik task yang sudah dihapus user, ketika event
+    /// terminal dari worker-nya akhirnya datang.
+    ///
+    /// Tanpa ini, menghapus unduhan yang sedang berjalan bisa meninggalkan
+    /// `.part.N` yatim: chunk yang belum sempat mulai membuat file baru
+    /// sesudah `delete_selected` menyapu yang lama.
+    fn cleanup_removed_task(&mut self, event: &DownloadEvent) {
+        let task_id = match event {
+            DownloadEvent::Paused { task_id }
+            | DownloadEvent::Completed { task_id }
+            | DownloadEvent::Error { task_id, .. } => task_id,
+            _ => return,
+        };
+        if self.tasks.iter().any(|task| task.id == task_id.as_str()) {
+            return;
+        }
+        if let Some(index) = self
+            .removed_paths
+            .iter()
+            .position(|removed| removed.id == task_id.as_str())
+        {
+            let removed = self.removed_paths.remove(index);
+            remove_part_files(&removed.path);
+            // File final TIDAK disentuh: kalau task sempat selesai sebelum
+            // pembatalan terbaca, berkasnya utuh dan user tetap memilikinya.
+            diag::log(format!(
+                "🧹 Sisa part file dibersihkan untuk task yang dihapus: {}",
+                ui::truncate(&removed.path.display().to_string(), 60)
+            ));
+        }
+    }
+
     fn handle_event(&mut self, event: DownloadEvent) {
+        self.cleanup_removed_task(&event);
         match event {
             DownloadEvent::Probed { task_id, info } => {
                 if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
@@ -1510,7 +1627,8 @@ pub fn format_speed(bps: f64) -> String {
 mod tests {
     use super::{
         cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
-        status_blocks_duplicate, unique_filename, url_is_same, Status,
+        source_rejects_duplicates, status_blocks_duplicate, unique_filename, url_is_same, Status,
+        UrlSource,
     };
     use std::fs;
     use std::path::Path;
@@ -1663,6 +1781,17 @@ mod tests {
         // selesai, atau mencoba lagi URL yang tadi gagal, adalah hal wajar.
         assert!(!status_blocks_duplicate(&Status::Completed));
         assert!(!status_blocks_duplicate(&Status::Error("HTTP 403".into())));
+    }
+
+    #[test]
+    fn hanya_sumber_otomatis_yang_menolak_duplikat() {
+        // Browser dan clipboard bisa mengirim URL yang sama berkali-kali tanpa
+        // user bermaksud begitu (takeover + onCreated yang terpicu dua kali).
+        assert!(source_rejects_duplicates(UrlSource::Browser));
+        assert!(source_rejects_duplicates(UrlSource::Clipboard));
+        // Ketikan manual adalah keputusan sadar: user boleh menambah salinan
+        // kedua (mis. ingin dua nama berkas berbeda).
+        assert!(!source_rejects_duplicates(UrlSource::Manual));
     }
 
     #[test]

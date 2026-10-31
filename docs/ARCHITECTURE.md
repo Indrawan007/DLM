@@ -264,6 +264,19 @@ per field, jadi file lama tetap valid saat ada kunci baru. Nilai yang tidak masu
 load lalu disimpan kembali**, supaya antrian tidak pernah macet permanen dan file tidak
 terus salah setiap start.
 
+Dua jalur "memaafkan" yang disengaja, keduanya supaya satu kesalahan ketik tidak
+membuat aplikasi tidak bisa dipakai:
+
+- **Kunci tidak dikenal** — `unknown_keys()` membandingkan isi file dengan hasil
+  serialisasi `Config::default()` (rekursif ke `[theme]` dan `[hyprland]`), jadi daftar
+  "kunci sah" tidak pernah basi. Hasilnya dicatat di `[l]`, bukan dijadikan error.
+- **Sintaks rusak** — `load_from()` menyalin isi file ke `config.toml.invalid`, mencetak
+  pesannya ke terminal (sebelum alternate screen) **dan** `[l]`, lalu memakai default dan
+  menulis ulang config yang sah. Sebelumnya `?` di sini membuat `dlm` keluar seketika —
+  dan lewat keybind jendelanya menutup sebelum pesannya terbaca.
+  `load_from()` menerima path eksplisit supaya pemulihan ini bisa diuji tanpa menyentuh
+  `~/.config/dlm` milik user.
+
 ---
 
 ## 6. Integrasi browser: rantai empat lapis
@@ -342,6 +355,18 @@ menolak URL yang sudah ada di antrian **dan masih berjalan**
 Status `Completed` dan `Error` tidak menahan, supaya unduh-ulang dan retry tetap mungkin.
 Penolakan dicatat di log `[l]` — tanpa itu URL yang diklik user menghilang tanpa penjelasan.
 
+Cakupannya ditentukan `UrlSource` (`source_rejects_duplicates()`):
+
+| Sumber | Duplikat | Alasan |
+| --- | --- | --- |
+| `Browser` (socket) | ditolak | takeover mengirim URL sebelum browser membatalkan unduhannya, dan `onCreated` bisa terpicu dua kali — user tidak pernah bermaksud menduplikat |
+| `Clipboard` (auto-add) | ditolak | isi clipboard yang sama bisa terbaca berkali-kali |
+| `Manual` (dialog `[a]`) | **diterima**, dicatat | menambah salinan kedua dengan nama berkas berbeda adalah permintaan yang sah |
+
+Pencocokan URL memakai `DownloadTask::matches_url()`: URL **asli** dan URL final
+hasil redirect sama-sama cocok, karena browser selalu mengirim URL asli sementara
+task yang sudah selesai probe menyimpan URL final.
+
 ---
 
 ## 7. Integrasi platform (semua opsional, gagal dengan anggun)
@@ -379,7 +404,8 @@ menjatuhkan aplikasi.
 | Kebocoran sesi login | Cookie hanya di memori, tidak ada kolom DB, `Debug` disensor, tidak pernah dicetak |
 | Kebocoran sesi ke host lain | Cookie terikat origin dan hanya dipasang pada request ke origin yang sama |
 | File korup yang lolos | Verifikasi ukuran chunk, verifikasi panjang total, validasi `Content-Range`, verifikasi semua part sebelum merge, merge ke file sementara |
-| Satu klik menghasilkan dua task | Filter duplikat di `add_url_with_context` (status berjalan menahan URL) |
+| Satu klik menghasilkan dua task | Filter duplikat di `add_url_with_context` (hanya untuk sumber otomatis; status berjalan menahan URL) |
+| Part file yatim setelah `[d]` pada unduhan aktif | Task yang dihapus dicatat di `App::removed_paths`; event terminal worker-nya memicu `remove_part_files` sekali lagi |
 | Unduhan user hilang karena takeover | Ekstensi hanya `pause`; `cancel` dilakukan setelah DLM menjawab `ok`, dan `resume` dipakai saat gagal |
 | Nama file berbahaya dari server | `sanitize_filename()` (buang path/traversal), `truncate_filename()` untuk batas filesystem, `unique_filename()` anti-tabrakan |
 
@@ -388,7 +414,7 @@ menjatuhkan aplikasi.
 ## 9. Alur data ringkas untuk satu unduhan
 
 ```
-1  URL masuk (dialog/clipboard/browser)
+1  URL masuk (dialog/clipboard/browser) → UrlSource menentukan apakah duplikat ditolak
 2  add_url_with_context → validasi → INSERT 'probing' → fill_probe_queue
 3  spawn Downloader::probe → HEAD → (GET Range 0-0) → FileInfo
 4  event Probed → nama unik → db.update_info → try_start_download
@@ -411,9 +437,12 @@ menjatuhkan aplikasi.
 | Field persisten baru | `db.rs`: `SCHEMA` + `MIGRATIONS` (+ `DbTask`, `App::load_from_db`, `handle_event`) |
 | Kunci konfigurasi baru | `config.rs` (`Config` + `Default` + koreksi di `load`) |
 | Protokol socket / validasi request | `server.rs` + `browser/dlm-host.py` (batasannya harus selaras) |
-| Tombol / overlay | `app.rs::handle_key` + `ui.rs` |
+| Tombol / overlay | `app.rs::handle_key` + `ui.rs` (`centered_rect` meng-clamp dialog ke area, `fit_lines` menjaga baris "[any key] Close" tetap terlihat di terminal pendek) |
 | Perilaku takeover / popup ekstensi | `browser/extension/background.js`, `popup.js`, manifest (permission) |
 | Pesan baru dari browser ke DLM | `browser/dlm-host.py` + `src/server.rs` (`parse_request`) — batasannya harus selaras |
+
+Semua pemeriksaan itu bisa dijalankan lokal sekaligus lewat `bash tests/preflight.sh`
+(atau `--tanpa-rust` bila belum ada toolchain) — penting karena CI butuh Actions yang aktif.
 
 Aturan yang dijaga CI (`tests/version_check.sh` + `.github/workflows/ci.yml`):
 `cargo fmt --check` memblokir, `clippy -D warnings`, `cargo test -- --test-threads=1`
