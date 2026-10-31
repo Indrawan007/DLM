@@ -9,6 +9,40 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.10.1] - 2026-10-31
+
+### Fixed
+
+- **`centered_rect` bisa overflow `u16`.** `r.width * pct` dihitung pada `u16`,
+  jadi terminal yang sangat lebar (>910 kolom) membuat build debug panic dan
+  build release menghitung lebar dialog yang salah. Perkaliannya kini memakai
+  `u32`, dan `pct` dibatasi 100.
+- **Cookie tidak lagi menumpuk di memori setelah unduhan selesai.** Entri
+  `App::cookies` hanya dibuang saat task dihapus atau daftar dibersihkan,
+  sehingga sesi login situs tetap tersimpan di RAM setelah berkasnya utuh
+  (dan setelah task selesai dibiarkan di daftar berhari-hari). Sekarang entri
+  dibuang begitu status menjadi `Completed`. Task `Error` sengaja **tidak**
+  dibuang: `[r]` memerlukan cookie yang sama untuk mencoba ulang situs
+  ber-login.
+- **Entri unduhan browser tidak dihapus kalau pembatalannya gagal.** Sebelumnya
+  `downloads.erase()` dipanggil tanpa memeriksa hasil `downloads.cancel()`.
+  Kalau cancel ditolak, entri yang masih "paused" itu satu-satunya jejak
+  unduhan di browser — menghapusnya membuat unduhan menghilang dari daftar
+  tanpa bisa dipulihkan user.
+- Pesan penutup `browser/install.sh` masih menjelaskan cara pakai lama
+  (hanya klik kanan). Sekarang menyebut mode ambil alih, popup, dan permintaan
+  persetujuan permission `downloads` + `storage`.
+
+### Added
+
+- **`tests/extension_test.js`** — uji perilaku `background.js` dengan objek
+  `chrome` tiruan: urutan `pause → kirim → cancel → erase`, fallback
+  `resume` saat host mati atau tidak menjawab, sakelar ambil alih, filter
+  `blob:`/`data:`/`.m3u8`, deduplikasi id, `cancel` yang gagal, serta
+  penanganan `referer`/cookie pada jalur klik kanan. Dijalankan CI di job
+  *integration* (`node tests/extension_test.js`) karena bagian ini tidak
+  tersentuh `cargo test`.
+
 ## [0.10.0] - 2026-10-31
 
 ### Added

@@ -285,6 +285,13 @@ antrian dan masih berjalan — `Probing`, `Queued`, `Downloading`, `Paused`, ata
 tidak menahan, jadi mengunduh ulang berkas yang sudah selesai atau mencoba lagi
 URL yang tadi gagal tetap bisa.
 
+**Catatan keamanan.** Karena berkasnya kini diunduh DLM, pemeriksaan yang
+biasanya dilakukan browser saat mengunduh — Safe Browsing di Chrome, *Download
+Protection* di Firefox — **tidak ikut berlaku** untuk unduhan yang diambil alih.
+DLM adalah klien HTTP biasa: ia tidak memindai berkas dan tidak mengenal daftar
+situs berbahaya. Kalau Anda mengunduh berkas yang tidak dikenal, matikan dulu
+sakelar ambil alih di popup, atau periksa berkasnya sendiri sebelum dijalankan.
+
 **Batasan yang tidak bisa dihilangkan** (sama seperti IDM): unduhan yang
 dihasilkan lewat `POST` atau yang dibuat JavaScript sebagai `blob:` tidak bisa
 diambil alih, karena DLM hanya bisa melakukan `GET` atas sebuah URL.
@@ -375,6 +382,7 @@ dicatat di log `[l]` dan DLM tetap jalan.
 ```sh
 cargo test -- --test-threads=1   # unit test Rust
 python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
+node tests/extension_test.js     # perilaku takeover ekstensi (chrome tiruan)
 ```
 
 `--test-threads=1` dipakai karena beberapa test menyentuh proses global

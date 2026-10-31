@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "DLM Download Manager",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Kirim link download ke DLM (aplikasi desktop) via native messaging.",
   "permissions": [
     "nativeMessaging",

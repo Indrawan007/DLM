@@ -511,7 +511,10 @@ fn draw_stats(frame: &mut Frame, app: &App) {
 }
 
 fn centered_rect(pct: u16, h: u16, r: Rect) -> Rect {
-    let w = r.width * pct / 100;
+    // Perkalian dilakukan dalam u32: `r.width * pct` pada u16 bisa melewati
+    // 65535 di terminal yang sangat lebar (>910 kolom) — panic di build debug,
+    // nilai salah di build release.
+    let w = (u32::from(r.width) * u32::from(pct.min(100)) / 100).min(u32::from(r.width)) as u16;
     Rect::new(
         r.x + (r.width.saturating_sub(w)) / 2,
         r.y + (r.height.saturating_sub(h)) / 2,

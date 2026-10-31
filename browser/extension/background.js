@@ -304,8 +304,13 @@ async function interceptDownload(item) {
 
     const response = await sendNative(message);
     if (response && response.status === "ok") {
-        await cancelDownload(item.id);
-        eraseDownload(item.id);
+        // Hapus entri browser HANYA kalau pembatalannya benar-benar berhasil.
+        // Kalau `cancel` gagal, entri yang masih "paused" itu satu-satunya
+        // jejak unduhan ini di browser — membiarkannya membuat user masih
+        // bisa melihat/membatalkannya sendiri, alih-alih menghilang diam-diam.
+        if (await cancelDownload(item.id)) {
+            eraseDownload(item.id);
+        }
         return;
     }
 

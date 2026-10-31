@@ -138,6 +138,11 @@ jobs:
           node --check browser/extension/background.js
           node --check browser/extension/popup.js
 
+      # Perilaku takeover (pause → kirim → cancel, fallback ke browser) tidak
+      # tersentuh `cargo test`; diuji di sini dengan objek `chrome` tiruan.
+      - name: Uji perilaku takeover ekstensi
+        run: node tests/extension_test.js
+
       - name: Manifest & native host JSON valid
         run: |
           for f in browser/extension/manifest.json \

@@ -1346,6 +1346,11 @@ impl App {
                         .db
                         .update_progress(&task_id, task.downloaded, task.total_size);
                 }
+                // Sesi login tidak dibutuhkan lagi setelah berkasnya utuh.
+                // Membuangnya di sini membatasi berapa lama cookie hidup di
+                // memori. (Task `Error` sengaja TIDAK dibuang: [r] perlu
+                // cookie yang sama untuk mencoba ulang situs ber-login.)
+                self.cookies.remove(&task_id);
                 if self.config.notifications && !fn_.is_empty() {
                     notify::notify_download_complete(&fn_, &sz);
                 }
