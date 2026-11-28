@@ -1229,6 +1229,22 @@ impl Downloader {
         let mut cache: Vec<(String, [u8; aes::KEY_SIZE])> = Vec::new();
         let mut terenkripsi = 0usize;
         for pending in todo.iter_mut() {
+            // Pause harus berhenti DI SINI, bukan sesudah seluruh URI selesai.
+            // Playlist dengan rotasi kunci bisa menyebut puluhan URI, dan satu
+            // permintaan boleh memakan 30 detik dikali empat percobaan: tanpa
+            // pemeriksaan ini, menekan [p] saat fase kunci berjalan berarti
+            // menunggu semuanya lebih dulu, baru unduhannya benar-benar diam.
+            // Jalur keluarnya sama dengan jendela paralel di bawah — `Paused`,
+            // dan resume nanti mengambil kunci hanya untuk segmen yang belum
+            // ada di disk.
+            if cancel.is_cancelled() {
+                tx.send(DownloadEvent::Paused {
+                    task_id: tid.clone(),
+                })
+                .await
+                .ok();
+                return Ok(());
+            }
             let Some(request) = &pending_keys[pending.position] else {
                 continue;
             };
@@ -1614,10 +1630,28 @@ impl Downloader {
                  {MAX_KEY_BYTES} byte; kemungkinan halaman HTML, bukan kunci"
             );
         }
-        let bytes = resp.bytes().await.context("gagal membaca kunci")?;
-        // Kunci ikut dihitung ke batas bandwidth: byte yang benar-benar lewat
-        // jaringan harus selalu terlihat oleh limiter, sekecil apa pun.
-        self.limiter.acquire(bytes.len() as u64).await;
+        // `Content-Length` tidak selalu ada — jawaban `Transfer-Encoding:
+        // chunked` tidak menyebutkannya — jadi pagar di atas tidak selalu bisa
+        // dibaca sebelum body. Batas yang sama ditegakkan lagi sambil body
+        // diterima, persis pola `fetch_text` untuk manifest. Tanpa ini, URI
+        // kunci yang dibelokkan ke halaman error berukuran ratusan megabyte
+        // ditelan seluruhnya lebih dulu, dan memori itu tidak membeli apa pun:
+        // jawabannya tetap ditolak karena panjangnya bukan 16 byte.
+        let mut bytes: Vec<u8> = Vec::with_capacity(aes::KEY_SIZE);
+        let mut chunks = resp.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let data = chunk.context("gagal membaca kunci")?;
+            // Kunci ikut dihitung ke batas bandwidth: byte yang benar-benar
+            // lewat jaringan harus selalu terlihat oleh limiter, sekecil apa pun.
+            self.limiter.acquire(data.len() as u64).await;
+            bytes.extend_from_slice(&data);
+            if bytes.len() as u64 > MAX_KEY_BYTES {
+                anyhow::bail!(
+                    "jawaban server kunci sudah melewati {MAX_KEY_BYTES} byte dan \
+                     masih berlanjut; kemungkinan halaman HTML, bukan kunci"
+                );
+            }
+        }
         if bytes.len() != aes::KEY_SIZE {
             // Pesan ini menyebut ukuran apa adanya karena penyebabnya hampir
             // selalu terlihat dari angkanya: 0 byte = kunci kosong, belasan
@@ -2279,7 +2313,14 @@ impl SegmentDecryptor {
         // 16: jawaban server terpotong, atau segmennya bukan AES-128-CBC.
         if self.carry.len() != aes::BLOCK_SIZE {
             let total = self.emitted + self.carry.len() as u64;
-            anyhow::bail!("ciphertext {total} byte bukan kelipatan 16, bukan AES-128-CBC");
+            // Pesannya menyebut kedua syaratnya, karena `total` nol juga bisa
+            // sampai ke sini dan nol JUSTRU kelipatan 16 — yang kurang adalah
+            // bloknya. (Produksi menolak segmen kosong lebih dulu sebagai
+            // kegagalan sementara; cabang ini pagar untuk pemanggil lain.)
+            anyhow::bail!(
+                "ciphertext {total} byte bukan AES-128-CBC yang utuh: panjangnya \
+                 harus kelipatan 16 dan sedikitnya satu blok"
+            );
         }
         let tail = self.carry.as_slice();
         let block: [u8; aes::BLOCK_SIZE] = tail.try_into().expect("16 byte");
@@ -3682,9 +3723,20 @@ mod tests {
                     // "jendela + 1" yang sebenarnya tidak pernah terjadi.
                     finished.lock().unwrap().push(path.to_string());
                     in_flight.fetch_sub(1, Ordering::SeqCst);
+                    // Penanda "tanpa Content-Length" dilepas di sini dan
+                    // header panjangnya tidak ditulis. `Connection: close`
+                    // membuat klien membaca body sampai koneksi ditutup —
+                    // bentuk yang dilihat reqwest dari jawaban chunked.
+                    let (content_type, declare_length) =
+                        match content_type.strip_prefix(TANPA_CONTENT_LENGTH) {
+                            Some(sisa) => (sisa, false),
+                            None => (content_type, true),
+                        };
                     let mut head = format!("HTTP/1.1 {status}\r\n");
                     head.push_str(&format!("Content-Type: {content_type}\r\n"));
-                    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    if declare_length {
+                        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    }
                     if let Some(range) = &content_range {
                         head.push_str(&format!("Content-Range: {range}\r\n"));
                     }
@@ -3715,6 +3767,24 @@ mod tests {
     /// Satu rute server uji: path, Content-Type, dan body.
     fn route(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
         (path.to_string(), content_type.to_string(), body.to_vec())
+    }
+
+    /// Penanda pada Content-Type rute: jawaban dikirim tanpa `Content-Length`.
+    /// Dititipkan ke Content-Type karena bentuk tuple rute sudah dipakai di
+    /// puluhan tes, dan menambah unsur berarti mengubah semuanya.
+    const TANPA_CONTENT_LENGTH: &str = "x-tanpa-panjang;";
+
+    /// Rute yang panjang jawabannya tidak diumumkan lebih dulu.
+    ///
+    /// Server sungguhan melakukan ini setiap kali menjawab dengan
+    /// `Transfer-Encoding: chunked`, jadi jalur kode yang tidak bisa membaca
+    /// `Content-Length` perlu tesnya sendiri.
+    fn route_streamed(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
+        (
+            path.to_string(),
+            format!("{TANPA_CONTENT_LENGTH}{content_type}"),
+            body.to_vec(),
+        )
     }
 
     /// Playlist VOD dengan `n` segmen bernama `s0.ts` sampai `s<n-1>.ts`.
@@ -5031,6 +5101,28 @@ s0.ts
             "gejalanya bukan di segmen: {message}"
         );
         let _ = std::fs::remove_dir_all(&uji.dir);
+
+        // Halaman yang sama, tapi dikirim tanpa `Content-Length` — yang dilihat
+        // klien dari jawaban chunked. Pagar yang membaca panjang lebih dulu
+        // tidak berlaku di sini, jadi batasnya harus ditegakkan sambil body
+        // diterima: jawaban besar tetap ditolak sebagai bukan kunci, bukan
+        // ditelan sampai habis lalu dilaporkan sebagai padding rusak.
+        let tanpa_panjang = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route_streamed("/hls/key", "text/html", &halaman),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(tanpa_panjang, "/hls/vod.m3u8", "aes-kunci-chunked").await;
+        let error = uji
+            .result
+            .expect_err("halaman HTML tanpa Content-Length tetap ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan kunci"), "{message}");
+        assert!(
+            !message.contains("padding"),
+            "gejalanya bukan di segmen: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
     }
 
     #[tokio::test]
@@ -5062,6 +5154,49 @@ s0.ts
         assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
         assert_eq!(requests_for(&server, "/hls/key"), 0);
         assert_eq!(requests_for(&server, "/hls/s0.ts"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_never_asks_the_key_server() {
+        // Kebalikan dari tes di atas: bukan "semua segmen sudah ada" yang
+        // membuat kunci tidak perlu, melainkan user yang menekan [p] sebelum
+        // fase kunci selesai. Playlist ini menyebut DUA URI kunci, jadi tanpa
+        // pemeriksaan token di fase itu DLM mengambil keduanya lebih dulu —
+        // masing-masing boleh memakan 30 detik dan empat percobaan — baru sadar
+        // bahwa unduhannya sudah dibatalkan.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, ROTATING_PLAYLIST.as_bytes()),
+            route("/hls/key1", "application/octet-stream", KEY_SATU),
+            route("/hls/key2", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(C2_CT)),
+        ];
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}/hls/vod.m3u8", server.base)).await;
+        let dir = work_dir_for_test("aes-batal");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let (result, events) = run_download(&info, &dir, cancel).await;
+
+        result.expect("batal atas permintaan user bukan kegagalan");
+        assert_eq!(requests_for(&server, "/hls/key1"), 0, "kunci tidak diminta");
+        assert_eq!(requests_for(&server, "/hls/key2"), 0, "kunci tidak diminta");
+        // Jendela paralel tidak pernah dibuka, jadi segmen pun tidak diminta.
+        assert_eq!(
+            requests_for(&server, "/hls/s0.ts"),
+            0,
+            "segmen tidak diminta"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, super::DownloadEvent::Paused { .. })),
+            "task-nya Paused, bukan gagal"
+        );
+        // Tidak ada yang digabung dan tidak ada part file yang di-rename:
+        // resume nanti mulai dari nol untuk playlist ini, dan itu benar.
+        assert!(!dir.join(&info.filename).exists(), "tidak ada berkas hasil");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

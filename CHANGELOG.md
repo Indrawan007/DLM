@@ -30,10 +30,16 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   `Referer` dan cookie halaman yang sama seperti yang dikirim ke segmen (URI kunci
   biasanya dijaga perlindungan hotlink yang sama), timeout 30 detik, dan byte-nya
   ikut dihitung `RateLimiter`. Jawabannya ditolak kalau `Content-Length`-nya di
-  atas 64 KB (halaman login yang menyamar sebagai kunci) atau kalau panjangnya
-  bukan tepat 16 byte. Sekali per URI bukan sekadar penghematan: server kunci yang
-  memakai nonce sekali pakai bisa membalas kunci BERBEDA untuk permintaan kedua,
-  dan segmen yang tadinya benar jadi tidak terbuka.
+  atas 64 KB (halaman login yang menyamar sebagai kunci), kalau body-nya lewat
+  batas itu sambil diterima, dan kalau panjangnya bukan tepat 16 byte. Pagar yang
+  kedua ada karena jawaban `Transfer-Encoding: chunked` tidak mengumumkan
+  panjangnya, jadi `Content-Length` tidak selalu bisa dibaca lebih dulu. Sekali
+  per URI bukan sekadar penghematan: server kunci yang memakai nonce sekali pakai
+  bisa membalas kunci BERBEDA untuk permintaan kedua, dan segmen yang tadinya
+  benar jadi tidak terbuka. Fase ini memeriksa token pembatalan di tiap URI, jadi
+  [p] menghentikan unduhan saat itu juga — playlist dengan rotasi kunci bisa
+  menyebut puluhan URI, dan satu permintaan boleh memakan 30 detik dikali empat
+  percobaan.
 - **IV mengikuti RFC 8216 §5.2**: atribut `IV=0x…` menang; kalau playlist tidak
   menyebutnya, dipakai nomor urut segmen (`#EXT-X-MEDIA-SEQUENCE` + posisinya di
   daftar `#EXTINF`) sebagai 16 byte big-endian. Rotasi kunci di tengah playlist
@@ -87,8 +93,13 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   terenkripsi dan jumlah URI kunci), dan tidak ke argv proses mana pun karena
   tidak ada proses anak. Cookie tetap hanya dikirim ke origin asalnya
   (`Cookie::applies_to`), termasuk pada request kunci.
+- **URI kunci tidak dicetak utuh ke log.** Ringkasan playlist (`🎬 HLS …`)
+  menyebut dari mana kuncinya diminta karena itu yang berguna saat mendiagnosis
+  403, tapi URI kunci rutin membawa token sesi di query string-nya — jadi yang
+  dicetak dipotong seperti URL segmen di string yang sama. Byte kuncinya tidak
+  punya jalur ke log sama sekali: yang tercatat hanya jumlahnya.
 
-Tes: 31 tes Rust baru sehingga 227 — 16 di `src/aes.rs`, 14 di jalur unduhan dan
+Tes: 32 tes Rust baru sehingga 228 — 16 di `src/aes.rs`, 15 di jalur unduhan dan
 dekripsi, 1 di parser. Vektor ujinya terbitan resmi (FIPS-197 Lampiran B, vektor
 all-zero, SP 800-38A F.2.1 CBC-AES128.Decrypt) dan fixture segmennya dibangkitkan
 pycryptodome lalu didekripsi balik sebelum dipakai, jadi tidak ada satu pun tes

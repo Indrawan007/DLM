@@ -650,12 +650,19 @@ yang kuncinya tidak pernah diekspos ke halaman.
   `Referer` dan cookie halaman yang sama seperti segmennya (URI kunci biasanya
   dijaga perlindungan hotlink yang sama), timeout 30 detik, byte-nya ikut
   dihitung `RateLimiter`, ditolak kalau `Content-Length`-nya di atas 64 KB, dan
-  harus tepat 16 byte. "Sekali per URI" bukan sekadar penghematan: server kunci
-  yang memakai nonce sekali pakai bisa membalas kunci BERBEDA untuk permintaan
-  kedua, dan segmen yang tadinya benar jadi tidak terbuka. Hanya segmen yang
-  belum ada di disk yang butuh kunci, jadi resume tidak menyentuh server kunci
-  sama sekali — dan itu justru sering menentukan, karena token kunci kedaluwarsa
-  selama jeda unduhan yang panjang.
+  harus tepat 16 byte. Karena jawaban chunked tidak mengumumkan panjangnya,
+  batas 64 KB itu ditegakkan sekali lagi sambil body diterima — persis pola
+  `fetch_text` untuk manifest. "Sekali per URI" bukan sekadar penghematan:
+  server kunci yang memakai nonce sekali pakai bisa membalas kunci BERBEDA untuk
+  permintaan kedua, dan segmen yang tadinya benar jadi tidak terbuka. Hanya
+  segmen yang belum ada di disk yang butuh kunci, jadi resume tidak menyentuh
+  server kunci sama sekali — dan itu justru sering menentukan, karena token
+  kunci kedaluwarsa selama jeda unduhan yang panjang. Token pembatalan juga
+  diperiksa di tiap URI: playlist dengan rotasi kunci bisa menyebut puluhan URI,
+  dan [p] harus menghentikan unduhan saat itu juga, bukan sesudah semuanya
+  terambil. Yang dicetak ke log hanya URI kunci yang sudah dipotong, seperti URL
+  segmen di ringkasan yang sama — URI kunci rutin membawa token sesi, dan byte
+  kuncinya sendiri tidak punya jalur ke log.
 - **IV mengikuti RFC 8216 §5.2**: atribut `IV=0x…` menang; kalau tidak disebut,
   dipakai nomor urut segmen (`#EXT-X-MEDIA-SEQUENCE` + posisinya di daftar
   `#EXTINF`) sebagai 16 byte big-endian. Init segment tidak punya nomor urut,

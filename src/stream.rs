@@ -262,12 +262,24 @@ pub enum KeyMethod {
 }
 
 impl KeyMethod {
+    /// Nama metode untuk log dan panel, plus dari mana kuncinya diminta kalau
+    /// metodenya AES-128.
+    ///
+    /// URI-nya dipotong [`truncate_url`] seperti URL segmen di `describe`
+    /// playlist. Alasannya bukan estetika: string ini masuk log diagnostik, dan
+    /// URI kunci rutin membawa token sesi di query string-nya — persis jenis
+    /// nilai yang di tempat lain hanya dicatat panjangnya. Yang dipakai
+    /// mengunduh tetap `uri` utuh di dalam enum-nya; pemotongan ini hanya untuk
+    /// yang dicetak.
     pub fn describe(&self) -> String {
         match self {
-            KeyMethod::Aes128 { uri, iv } => match iv {
-                Some(iv) => format!("AES-128 (kunci {uri}, IV {iv})"),
-                None => format!("AES-128 (kunci {uri}, IV dari nomor segmen)"),
-            },
+            KeyMethod::Aes128 { uri, iv } => {
+                let kunci = truncate_url(uri);
+                match iv {
+                    Some(iv) => format!("AES-128 (kunci {kunci}, IV {iv})"),
+                    None => format!("AES-128 (kunci {kunci}, IV dari nomor segmen)"),
+                }
+            }
             KeyMethod::SampleAes => "SAMPLE-AES".to_string(),
             KeyMethod::Other(method) => method.clone(),
         }
@@ -1428,6 +1440,24 @@ a.ts
             }
             other => panic!("diharapkan AES-128, dapat {other:?}"),
         }
+
+        // Yang dicetak ke log dipotong; yang di struct tetap utuh karena
+        // itulah yang benar-benar diminta ke server kunci.
+        let uri_panjang = format!("https://kunci.test/k?token={}", "t".repeat(120));
+        let teks = KeyMethod::Aes128 {
+            uri: uri_panjang.clone(),
+            iv: None,
+        }
+        .describe();
+        assert!(teks.contains('…'), "URI panjang harus dipotong: {teks}");
+        assert!(
+            teks.len() < uri_panjang.len(),
+            "yang tercetak harus lebih pendek dari aslinya: {teks}"
+        );
+        assert!(
+            !teks.contains(&"t".repeat(60)),
+            "token sesinya ikut tercetak utuh: {teks}"
+        );
     }
 
     #[test]
