@@ -9,6 +9,134 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.14.0] - 2026-11-28
+
+### Added
+
+- **Unduh stream HLS, semuanya native Rust — tanpa `ffmpeg`, tanpa proses anak.**
+  Fase 3 di `docs/rencana-fitur-download-video.md` dikerjakan sebagai **Opsi B
+  murni**: modul baru `src/stream.rs` mengenali dan mem-parse playlist, dan
+  `src/download.rs` mengunduh segmen satu per satu lalu menyambungnya. Alasan
+  memilih jalur ini daripada memanggil `ffmpeg` tercatat di dokumen rencana:
+  resume per segmen, `RateLimiter` global, pause/cancel lewat
+  `CancellationToken`, dan progres yang akurat semuanya sudah ada di DLM dan
+  tetap berlaku apa adanya, sedangkan proses anak tidak bisa memakai satu pun
+  dari itu — dan cookie di argv proses anak terbaca semua user lokal lewat
+  `/proc/<pid>/cmdline`, yang memaksa adanya proxy header loopback hanya untuk
+  menyembunyikannya.
+  - **Pengenalan manifest mendahulukan Content-Type, lalu ekor path.**
+    `FileInfo` sekarang membawa `manifest: Option<ManifestSummary>`, diisi saat
+    probe (HEAD maupun GET ber-`Range`) mengenali `application/vnd.apple.mpegurl`
+    atau URL berakhiran `.m3u8`/`.m3u`/`.mpd`. Banyak server mengirim playlist
+    sebagai `application/octet-stream`, dan banyak pula yang menyajikan manifest
+    tanpa ekstensi di URL-nya (`/manifest?token=…`) — kedua arah itu harus
+    tertangkap, karena kalau tidak DLM menyimpan berkas TEKS berisi playlist
+    dengan ekstensi video.
+  - **Master playlist diselesaikan saat probe.** Kualitas terbaik dipilih, lalu
+    media playlist-nya dibaca sehingga jumlah segmen, durasi, dan container hasil
+    penggabungan sudah diketahui sebelum unduhan dimulai. Peringkatnya memakai
+    `AVERAGE-BANDWIDTH` kalau SELURUH variant menyatakannya dan kembali ke
+    `BANDWIDTH` kalau tidak: `BANDWIDTH` adalah laju puncak yang dijamin encoder,
+    dan encoder VBR menaruh puncak tinggi justru pada kualitas rendah, jadi
+    mengurutkan lewat puncak bisa memilih 720p di atas 1080p. Mencampur rata-rata
+    satu variant dengan puncak variant lain juga tidak adil, karena rata-rata
+    pasti di bawah puncak — karena itu aturannya semua-atau-tidak-sama-sekali,
+    dan satuan yang dipakai disebut di log bersama angkanya. Seri dipecah tinggi
+    gambar, bukan urutan di playlist.
+  - **Pilihan kualitas dilaporkan, bukan terjadi dalam diam.** Seluruh tangga
+    kualitas dicatat di log (`🎬 HLS master: 3 kualitas: …; dipilih 1920x1080 @
+    4800 kbps rata-rata (avc1.640028,…)`), SEBELUM playlist variant itu diambil
+    — kalau URL variant mati atau butuh cookie lain, user tetap bisa melihat
+    pilihan mana yang sedang dicoba. Codec hanya disebut untuk yang terpilih
+    supaya daftar enam kualitas tidak terpotong batas panjang log.
+  - **Batas baca dijaga selama body dibaca, bukan sesudahnya.** `fetch_text`
+    berhenti di `MAX_MANIFEST_BYTES` (512 KB) dan membuang baris terakhir yang
+    terpotong supaya tidak mengunduh URL hasil potongan — alasan yang sama
+    dengan `BufReader::take` di `src/server.rs`.
+  - **Segmen punya part file sendiri.** Direktori kerja `.<nama>.segments/`
+    berisi satu berkas per segmen (`seg-00001`, plus `init` untuk `#EXT-X-MAP`),
+    ditulis sebagai `.part` lalu di-fsync dan di-rename. Berkas tanpa akhiran
+    `.part` artinya "segmen ini utuh" — itulah penanda resume-nya, dan alasan
+    satu segmen yang terpotong tidak pernah ikut tergabung.
+  - **Concat, bukan muxing.** MPEG-TS dirancang supaya segmen yang disambung
+    tetap jadi aliran TS yang sah, jadi hasilnya `.ts`; init segment fMP4 yang
+    diikuti fragmen-fragmennya menghasilkan fragmented MP4, jadi `.mp4`.
+    Keduanya diputar VLC/mpv tanpa alat tambahan. Penggabungan memakai pola
+    `merge_chunks` yang sudah teruji: verifikasi semua segmen dulu, gabung ke
+    `.merge-tmp`, fsync, rename, baru hapus direktori kerja.
+  - **Retry per segmen** (maksimum 4 percobaan, backoff 1/2/4/8 detik) hanya
+    untuk kegagalan sementara; 403/404/410 pada segmen hampir selalu berarti
+    token URL-nya kedaluwarsa, dan retry hanya menunda pesan yang perlu dibaca
+    user. Pesan kegagalannya menyebut posisi (`segmen ke-812 gagal: HTTP 404`).
+  - **Event baru `DownloadEvent::StreamProgress`** membawa perkiraan ukuran
+    total dan hitungan segmen, karena playlist tidak pernah menyebut byte.
+    Perkiraannya dari rata-rata segmen yang sudah masuk, tidak boleh lebih
+    kecil dari yang sudah terunduh (progress bar tidak boleh mundur), dan
+    dikoreksi jadi ukuran berkas sebenarnya begitu penggabungan selesai.
+  - **Baris detail TUI untuk stream**: `🎬 HLS · segmen 120/900 · durasi 30:00`,
+    plus `format_duration()` di samping `format_bytes`/`format_speed`.
+- **Kolom baru di `downloads.db`**: `kind` (`file`/`hls`/`dash`),
+  `manifest_url`, dan `duration_secs`, lewat tiga entri `MIGRATIONS` tambahan
+  (`ALTER TABLE ... ADD COLUMN`, idempoten, database lama tetap terbaca).
+  Setelah restart baris stream masih tertanda sebelum probe ulang selesai.
+  Cookie tetap tidak punya kolom — test `schema_never_stores_cookies` tidak
+  diubah dan tetap lulus.
+- **22 assertion baru di `tests/sniffer_logic_test.js`** (total 278) untuk
+  kebijakan kirim yang baru, dan test Rust baru yang menjalankan downloader
+  stream end-to-end terhadap server HTTP/1.1 minimal di `127.0.0.1` (ditulis
+  tangan, bukan dependensi test baru): urutan penggabungan, pemilihan variant
+  dari master playlist, resume yang tidak mengunduh ulang segmen lama, fMP4
+  dengan init segment di depan, segmen yang hilang, pembatalan sebelum segmen
+  pertama, dan manifest raksasa yang ditolak sebelum dibaca.
+
+### Changed
+
+- **Panel browser: manifest HLS kini punya tombol *Kirim ke DLM*.** Di 0.13.0
+  manifest sengaja tidak bisa dikirim karena DLM belum punya downloader segmen;
+  sekarang yang tetap ditahan hanya yang hasilnya sudah pasti gagal, yaitu
+  **DASH** (video dan audio terpisah, wajib di-mux) dan **HLS terenkripsi**
+  (`#EXT-X-KEY`, termasuk `AES-128` yang dekripsi CBC-nya belum ada). Manifest
+  yang gagal dibaca ekstensi justru tetap boleh dikirim: ekstensi membacanya
+  tanpa `Referer` halaman, sedangkan DLM mem-probe sendiri dengan `Referer` dan
+  cookie, lalu melaporkan hasilnya apa adanya.
+- **Manifest HLS dikirim beserta judul halaman sebagai `filename_hint`.** Nama
+  turunan URL manifest hampir selalu `index.m3u8` atau token CDN, jadi tanpa
+  usulan setiap unduhan HLS bernama `index.ts`, `index (1).ts`, dan seterusnya.
+  DLM tetap memperlakukannya sebagai usulan: `Content-Disposition` menang, dan
+  tabrakan nama diberi suffix sendiri. Kebijakan berkas media biasa tidak
+  berubah (tanpa hint) — satu halaman bisa memuat beberapa berkas dan memberi
+  semuanya judul yang sama hanya menghasilkan bentrok nama.
+- **Peringatan di panel disesuaikan kenyataan baru.** "Enkripsi … di luar
+  cakupan downloader segmen biasa" tidak lagi masuk akal sekarang downloader-nya
+  ada, jadi pesannya menyebut apa yang belum: pembuka stream terenkripsi.
+  Peringatan live juga diperjelas — yang diunduh adalah snapshot segmen yang
+  terdaftar saat ini.
+- **Playlist live (`tanpa #EXT-X-ENDLIST`) diunduh sebagai snapshot**, dicatat
+  di log diagnostik, lalu selesai. Mengekor live stream tanpa batas bukan yang
+  diminta user saat menekan unduh, dan menunggu 100% yang tidak akan pernah
+  datang lebih membingungkan daripada berkata terus terang.
+
+### Fixed
+
+- **`is_transient_error` sekarang mengenali kegagalan sementara yang terbungkus
+  konteks.** Kegagalan satu segmen dibungkus `segmen ke-12 gagal: …`, sehingga
+  `TransientError`-nya bukan lagi error teratas dan retry unduhan di `app.rs`
+  tidak pernah jalan padahal melanjutkan dari segmen itu murah. Akar penyebabnya
+  ikut diperiksa, sejalan dengan cara error reqwest diperlakukan.
+
+### Security
+
+- **Penolakan terjadi sebelum satu byte pun ditulis ke disk.** DASH, stream
+  terenkripsi, audio terpisah, dan playlist tanpa segmen ditolak di
+  `try_start_download` dengan pesan yang dipersisten ke `downloads.db`, bukan
+  dari worker sesudah retry berulang. Tidak ada jalur yang menyimpan playlist
+  sebagai berkas video.
+- **Cookie ke segmen tetap terikat origin.** URL segmen dikendalikan server dan
+  bisa berbelok ke host lain, jadi `with_context_headers` hanya memasang cookie
+  kalau `Cookie::applies_to(url)` cocok — sesi login user tidak ikut ke CDN
+  pihak ketiga. Cookie tetap hanya di memori, dan log diagnostik hanya mencatat
+  panjangnya.
+
 ## [0.13.0] - 2026-11-28
 
 ### Added

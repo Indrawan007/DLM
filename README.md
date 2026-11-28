@@ -298,24 +298,31 @@ yang dilihatnya beda:
   (`.m3u8`) / DASH (`.mpd`) lengkap dengan ringkasannya (jumlah segmen, durasi,
   VOD atau live, kualitas di master playlist, metode enkripsi, tanda kemungkinan
   ber-DRM), **dan** berkas media biasa (`video/mp4`, `audio/mpeg`) yang
-  diminta halaman. Berkas biasa itu bisa langsung dikirim ke DLM — berguna
-  untuk player yang tombol overlay-nya tertutup elemen halaman atau video di
-  dalam iframe.
+  diminta halaman. Keduanya bisa dikirim ke DLM — berguna untuk player yang
+  tombol overlay-nya tertutup elemen halaman atau video di dalam iframe.
 
-**Manifest stream belum bisa diunduh, dan panel sengaja tidak menawarkannya.**
-DLM belum punya downloader segmen maupun muxer, jadi mengirim `.m3u8` ke antrian
-hanya akan menyimpan berkas TEKS berisi playlist. Yang tersedia untuk stream:
-menyalin URL manifest. Downloader segmennya adalah Fase 3 di
-[`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md).
-Catatan "belum didukung" itu hanya dipasang kalau daftar memang memuat manifest
-— mengklaim ketidakmampuan di atas berkas `.mp4` yang justru bisa diunduh sama
-menyesatkannya dengan menjanjikan unduhan yang gagal.
+**Manifest HLS bisa dikirim sejak 0.14.0** dan diunduh DLM sendiri, segmen demi
+segmen — lihat [Unduh stream HLS](#unduh-stream-hls-tanpa-ffmpeg). Yang tetap
+tidak ditawar panel adalah manifest yang hasilnya sudah pasti gagal:
+
+- **DASH** — video dan audionya berada di track terpisah dan wajib di-mux. DLM
+  menolak dengan alasan itu, jadi panel hanya menyediakan *Salin URL*.
+- **HLS terenkripsi** (`#EXT-X-KEY`, termasuk `AES-128`) — downloader segmen
+  belum membuka stream terenkripsi. Tombolnya disembunyikan dan peringatannya
+  menjelaskan alasannya, karena tombol yang hanya menghasilkan baris error di
+  DLM tidak membantu siapa pun.
+
+Manifest HLS yang **gagal dibaca ekstensi** tetap boleh dikirim: ekstensi
+membacanya tanpa `Referer` halaman, sedangkan DLM mem-probe sendiri dengan
+`Referer` dan cookie, lalu melaporkan hasilnya apa adanya. Menahan tombol di
+sana justru menyembunyikan stream yang sebenarnya bisa diunduh.
 
 Sebaliknya, tombol kirim pada berkas biasa juga tidak selalu dipasang. DASH
 mengirim tiap segmen sebagai `video/mp4` dan URL-nya sering tanpa ekstensi, jadi
 potongan seperti itu sampai di panel sebagai "berkas". Kalau lebih dari 4 berkas
 media terlihat dalam satu tab, tombol kirim disembunyikan dan alasannya
 dijelaskan — mengunduh satu potongan hanya menghasilkan beberapa detik video.
+Batas itu tidak berlaku untuk manifest: manifest bukan potongan.
 
 Cara kerjanya: `webRequest.onResponseStarted` **diamati** (tidak ada yang
 diblokir atau diubah — `webRequestBlocking` memang tidak tersedia untuk
@@ -345,6 +352,62 @@ diketahui:
   dimatikan, situs ini dikecualikan, `webRequest` tidak tersedia, atau
   halamannya memang tidak memutar apa pun — dan keempatnya terlihat beda di
   panel, supaya Anda tidak menyimpulkan fiturnya rusak.
+
+### Unduh stream HLS (tanpa ffmpeg)
+
+DLM mengunduh stream HLS sendiri: tidak ada `ffmpeg`, tidak ada proses anak, dan
+tidak ada dependensi runtime tambahan. Segmen diambil satu per satu lewat HTTP
+biasa, lalu disambung jadi satu berkas.
+
+- **Hasilnya `.ts` atau `.mp4`.** Concat MPEG-TS memang menghasilkan aliran TS
+  yang sah tanpa muxer apa pun (itu alasan HLS memakai TS), jadi berkasnya
+  langsung bisa diputar VLC/mpv. Untuk fMP4 (`#EXT-X-MAP`), init segment ditulis
+  paling depan lalu fragmen-fragmennya menyusul — hasilnya fragmented MP4 dengan
+  ekstensi `.mp4`. Nama berkas turunan manifest (`index.m3u8`) diganti
+  ekstensinya mengikuti container itu; judul halaman tempat video diputar tetap
+  dipakai sebagai usulan nama seperti pada unduhan biasa.
+- **Kualitas dipilih otomatis, dan pilihannya disebut di log.** Dari master
+  playlist DLM mengambil variant ber-bitrate tertinggi. Angka yang dipakai
+  adalah `AVERAGE-BANDWIDTH` kalau SELURUH variant menyatakannya, dan kembali ke
+  `BANDWIDTH` kalau ada satu saja yang tidak: `BANDWIDTH` adalah laju puncak, dan
+  encoder VBR justru menaruh puncak tinggi pada kualitas rendah (scene kompleks
+  sebentar saja sudah cukup), jadi mengurutkan lewat puncak bisa memilih 720p di
+  atas 1080p — berkas lebih besar untuk gambar lebih kecil. Mencampur rata-rata
+  dengan puncak dalam satu perbandingan juga tidak adil, karena rata-rata pasti
+  di bawah puncak. Seri dipecah oleh tinggi gambar, bukan oleh urutan di
+  playlist. Baris `🎬 HLS master: …` di log diagnostik (`[l]`) memuat seluruh
+  tangga kualitas dan menutupnya dengan `dipilih …` beserta codec-nya, jadi tidak
+  perlu menebak dari ukuran berkas. Belum ada pemilih kualitas di TUI — itu
+  pekerjaan Fase berikutnya.
+- **Resume per segmen.** Segmen disimpan di direktori kerja tersembunyi
+  `.<nama>.segments/` di folder unduhan, satu berkas per segmen, dan part file
+  baru di-rename setelah seluruh isinya masuk dan di-fsync. Jadi pause, mati
+  listrik, atau `[r]` retry melanjutkan dari segmen yang belum lengkap — bukan
+  mengulang dari awal seperti downloader yang memanggil `ffmpeg`.
+- **Batas bandwidth, pause, dan hapus tetap berlaku.** `RateLimiter` global,
+  `CancellationToken`, dan pembersihan sisa unduhan (`remove_part_files`) yang
+  sudah ada dipakai apa adanya; menghapus unduhan stream ikut membersihkan
+  direktori kerja segmennya.
+- **Progress dan ETA.** Playlist tidak pernah menyebut ukuran byte, jadi angka
+  "total" adalah perkiraan dari rata-rata segmen yang sudah masuk dan dikoreksi
+  jadi ukuran berkas sebenarnya begitu penggabungan selesai. Yang pasti adalah
+  jumlah segmen dan durasi, dan keduanya ditampilkan di baris detail
+  (`🎬 HLS · segmen 120/900 · durasi 30:00`).
+- **Playlist live diunduh sebagai snapshot.** Tanpa `#EXT-X-ENDLIST` tidak ada
+  titik selesai, jadi DLM mengambil segmen yang terdaftar saat itu, mencatatnya
+  di log diagnostik (`[l]`), lalu selesai. Mengekor live stream tanpa batas
+  bukan yang diminta user saat menekan unduh.
+- **Yang ditolak, ditolak terang-terangan.** DASH, stream terenkripsi, playlist
+  yang audionya terpisah (`#EXT-X-MEDIA:TYPE=AUDIO` — menggabung videonya saja
+  menghasilkan berkas bisu), dan playlist tanpa segmen semuanya gagal dengan
+  pesan yang menyebut alasannya, dan pesan itu dipersisten ke `downloads.db`
+  supaya tetap terbaca setelah restart. Menyimpan playlist sebagai berkas video
+  — yang terlihat seperti unduhan berhasil tapi tidak bisa diputar — sengaja
+  tidak pernah dilakukan.
+- **Cookie dan Referer ikut ke segmen, dengan pengikat origin.** URL segmen
+  dikendalikan server dan bisa berbelok ke host lain, jadi cookie hanya dikirim
+  ke origin asalnya (`Cookie::applies_to`) — sama seperti unduhan berkas.
+  Cookie tetap hanya hidup di memori.
 
 ### Cookie (situs yang butuh login)
 

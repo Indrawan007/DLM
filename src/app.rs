@@ -21,12 +21,13 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
-    is_transient_error, part_file_size_sync, Cookie, DownloadEvent, Downloader, FileInfo,
-    FilenameHint, RateLimiter,
+    is_transient_error, part_file_size_sync, stream_work_dir, Cookie, DownloadEvent, Downloader,
+    FileInfo, FilenameHint, RateLimiter,
 };
 use crate::notify;
 use crate::server;
 use crate::stats::Stats;
+use crate::stream;
 use crate::theme::Theme;
 use crate::ui;
 
@@ -113,6 +114,20 @@ pub struct DownloadTask {
     pub chunk_sizes: Vec<u64>,
     pub speed_bps: f64,
     pub output_dir: PathBuf,
+    /// Ringkasan manifest kalau URL ini ternyata stream HLS/DASH; `None` untuk
+    /// berkas tunggal. Hanya hidup di memori: setelah restart diisi ulang oleh
+    /// probe, karena daftar segmen bisa berubah dan tidak berguna disimpan.
+    pub manifest: Option<stream::ManifestSummary>,
+    /// Jenis unduhan yang dipersisten (`file`/`hls`/`dash`). Dibaca dari DB
+    /// supaya baris stream masih tertanda setelah restart, sebelum probe ulang
+    /// selesai membaca playlist-nya.
+    pub kind: String,
+    /// Durasi stream dalam detik, 0 untuk berkas tunggal.
+    pub duration_secs: f64,
+    /// Segmen yang sudah lengkap dan jumlah segmen seluruhnya (stream saja).
+    /// Dipakai baris detail TUI, karena "ukuran total" stream adalah perkiraan.
+    pub segments_done: usize,
+    pub segments_total: usize,
     /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
     probing_started: bool,
     /// Kapan progress terakhir ditulis ke DB (throttle penulisan disk)
@@ -126,6 +141,16 @@ impl DownloadTask {
     /// URL yang benar-benar dipakai untuk mengunduh.
     pub fn request_url(&self) -> &str {
         self.resolved_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// Apakah task ini unduhan stream (bukan berkas tunggal)?
+    ///
+    /// Dua sumber kebenaran: ringkasan manifest dari probe sesi ini, atau kolom
+    /// `kind` yang dibaca dari DB setelah restart. Task yang baru ditambah dan
+    /// belum di-probe belum tahu apa-apa, jadi jawabannya `false` — menandainya
+    /// sebagai stream akan menampilkan angka segmen yang masih kosong.
+    pub fn is_stream(&self) -> bool {
+        self.manifest.is_some() || matches!(self.kind.as_str(), "hls" | "dash")
     }
 
     /// Apakah task ini sedang benar-benar memakai satu slot konkurensi?
@@ -369,6 +394,13 @@ impl App {
                 chunk_sizes: vec![],
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
+                // Ringkasan manifest tidak dipersisten (daftar segmen bisa
+                // berubah); yang dari DB cukup untuk menandai barisnya.
+                manifest: None,
+                kind: dt.kind,
+                duration_secs: dt.duration_secs,
+                segments_done: 0,
+                segments_total: 0,
                 cancel_token: None,
                 probing_started: false,
                 last_db_persist: Instant::now(),
@@ -461,6 +493,11 @@ impl App {
             created_at: now,
             error_msg: String::new(),
             referer: referer.clone().unwrap_or_default(),
+            // Jenisnya baru diketahui setelah probe membaca jawaban server;
+            // kolomnya diisi default dulu supaya baris DB selalu konsisten.
+            kind: "file".into(),
+            manifest_url: String::new(),
+            duration_secs: 0.0,
         };
         let _ = self.db.insert(&db_task);
         self.tasks.insert(
@@ -481,6 +518,11 @@ impl App {
                 chunk_sizes: vec![],
                 speed_bps: 0.0,
                 output_dir: self.output_dir.clone(),
+                manifest: None,
+                kind: "file".into(),
+                duration_secs: 0.0,
+                segments_done: 0,
+                segments_total: 0,
                 cancel_token: None,
                 probing_started: false,
                 last_db_persist: Instant::now(),
@@ -635,6 +677,35 @@ impl App {
             return;
         }
 
+        // Stream yang jelas tidak bisa diunduh (DASH, terenkripsi, audio di
+        // playlist terpisah) ditolak DI SINI, bukan dari worker: worker akan
+        // mengulang kegagalan yang sama beberapa kali lewat retry otomatis, dan
+        // pesannya perlu menyebut apa yang terdeteksi beserta durasinya.
+        let blocked = task.manifest.as_ref().and_then(|summary| {
+            let reason = summary.blocker()?;
+            Some(format!(
+                "{} ({} segmen, durasi {}): {}",
+                summary.kind.label(),
+                summary.segment_count,
+                format_duration(summary.duration_secs),
+                reason
+            ))
+        });
+        if let Some(message) = blocked {
+            task.status = Status::Error(message.clone());
+            task.cancel_token = None;
+            task.probing_started = false;
+            // Pesannya dipersisten: setelah restart user masih bisa melihat
+            // KENAPA stream ini tidak diunduh, bukan hanya status "error".
+            let _ = self.db.update_error(task_id, &message);
+            diag::log(format!("⚠ {}", ui::truncate(&message, 110)));
+            // Tidak memanggil `fill_queue` di sini: fungsi ini dipanggil DARI
+            // `fill_queue`, jadi memanggilnya balik berarti rekursi sedalam
+            // jumlah antrian. Status task sudah bukan Queued, jadi putaran
+            // loop pemanggil akan lanjut ke task berikutnya dengan sendirinya.
+            return;
+        }
+
         let info = FileInfo {
             // Pakai URL final hasil redirect kalau sudah diketahui: semua
             // chunk meminta URL yang sama tanpa mengikuti redirect ulang.
@@ -646,6 +717,9 @@ impl App {
             filename_from_url_query: false,
             referer: task.referer.clone(),
             cookie: self.cookies.get(task_id).cloned(),
+            // Untuk stream: worker memakai ini sebagai penanda bahwa URL-nya
+            // playlist, dan membaca ulang daftar segmennya sendiri.
+            manifest: task.manifest.clone(),
         };
         let cancel = CancellationToken::new();
         task.cancel_token = Some(cancel.clone());
@@ -1197,6 +1271,7 @@ impl App {
                     };
 
                     let request_url = info.url.clone();
+                    let manifest = info.manifest.clone();
                     let task = &mut self.tasks[idx];
                     task.filename = filename.clone();
                     task.total_size = info.total_size;
@@ -1215,6 +1290,37 @@ impl App {
                         info.total_size,
                         info.accept_ranges,
                     );
+                    if let Some(summary) = &manifest {
+                        // URL ini ternyata stream, bukan berkas tunggal. Jenis
+                        // dan durasi ikut dipersisten supaya setelah restart
+                        // barisnya masih tertanda sebelum probe ulang selesai;
+                        // cookie tetap tidak pernah menyentuh DB.
+                        task.kind = summary.kind.db_value().to_string();
+                        task.duration_secs = summary.duration_secs;
+                        task.segments_total = summary.segment_count;
+                        task.segments_done = 0;
+                        let _ = self.db.update_stream(
+                            &task_id,
+                            summary.kind.db_value(),
+                            &summary.playlist_url,
+                            summary.duration_secs,
+                        );
+                        let blocker = summary.blocker();
+                        diag::log(format!(
+                            "🎬 {} {} — {}",
+                            summary.kind.label(),
+                            ui::truncate(&filename, 28),
+                            summary.detail
+                        ));
+                        if let Some(reason) = blocker {
+                            // Ditandai sekarang, bukan saat worker mencobanya:
+                            // alasan penolakan adalah sifat manifest-nya, dan
+                            // user berhak melihatnya sebelum slot unduhan
+                            // terpakai untuk sesuatu yang tidak akan berhasil.
+                            diag::log(format!("⚠ {reason}"));
+                        }
+                    }
+                    task.manifest = manifest;
                 }
                 self.try_start_download(&task_id);
                 self.fill_queue();
@@ -1297,6 +1403,26 @@ impl App {
                         let _ = self
                             .db
                             .update_progress(&task_id, task.downloaded, task.total_size);
+                    }
+                }
+            }
+            DownloadEvent::StreamProgress {
+                task_id,
+                total_bytes,
+                segments_done,
+                segments_total,
+            } => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.segments_done = segments_done;
+                    task.segments_total = segments_total;
+                    // Ukuran total stream adalah PERKIRAAN dari rata-rata segmen
+                    // (playlist tidak pernah menyebut byte). `max(downloaded)`
+                    // menjaga progress bar tidak pernah bergerak mundur saat
+                    // perkiraannya dikoreksi turun, dan 0 berarti "belum ada
+                    // dasar memperkirakan" — total lama dibiarkan supaya tampilan
+                    // tidak berkedip ke `--` di awal unduhan.
+                    if total_bytes > 0 {
+                        task.total_size = total_bytes.max(task.downloaded);
                     }
                 }
             }
@@ -1489,6 +1615,12 @@ fn remove_part_files(output_path: &Path) {
     for index in indexes {
         let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
     }
+
+    // Unduhan stream tidak meninggalkan `.part.N` melainkan direktori kerja
+    // berisi satu berkas per segmen. Tanpa baris ini, menghapus unduhan stream
+    // yang belum selesai meninggalkan ratusan berkas tersembunyi di folder
+    // Downloads user — dan mereka tidak pernah dibersihkan oleh apa pun.
+    let _ = std::fs::remove_dir_all(stream_work_dir(output_path));
 }
 
 /// Index byte dari posisi kursor ke-`char_index` (kursor dihitung dalam char).
@@ -1528,6 +1660,29 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Durasi dalam detik → `mm:ss`, atau `h:mm:ss` kalau lebih dari sejam.
+///
+/// Untuk stream, durasi playlist adalah satu-satunya angka PASTI yang diketahui
+/// sebelum semua segmen masuk (ukuran total tidak), jadi inilah yang ditampilkan
+/// di baris detail dan di pesan penolakan.
+pub fn format_duration(seconds: f64) -> String {
+    // NaN/inf bisa masuk dari `#EXTINF` yang rusak: perlakukan sebagai 0,
+    // jangan sampai menghasilkan "−1:59" atau format aneh lainnya.
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds as u64
+    } else {
+        0
+    };
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
 pub fn format_speed(bps: f64) -> String {
     if bps >= 1_048_576.0 {
         format!("{:.1} MB/s", bps / 1_048_576.0)
@@ -1543,8 +1698,8 @@ pub fn format_speed(bps: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cursor_byte_index, format_bytes, format_speed, non_empty, remove_part_files,
-        unique_filename, DownloadTask, Status,
+        cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
+        remove_part_files, unique_filename, DownloadTask, Status,
     };
     use std::fs;
     use std::path::Path;
@@ -1619,6 +1774,101 @@ mod tests {
         assert_eq!(unique_filename("arsip", is_taken), "arsip (1)");
         // Dotfile: titik di posisi 0 bukan pemisah ekstensi.
         assert_eq!(unique_filename(".gitignore", is_taken), ".gitignore (1)");
+    }
+
+    /// Task lengkap untuk test yang butuh lebih dari satu field.
+    fn sample_task() -> DownloadTask {
+        DownloadTask {
+            id: "t".into(),
+            url: "https://cdn.test/vod/index.m3u8".into(),
+            resolved_url: None,
+            referer: None,
+            filename_hint: None,
+            filename: "index.ts".into(),
+            total_size: 0,
+            downloaded: 0,
+            status: Status::Queued,
+            num_chunks: 1,
+            accept_ranges: false,
+            chunk_progress: vec![],
+            chunk_sizes: vec![],
+            speed_bps: 0.0,
+            output_dir: std::path::PathBuf::from("/tmp"),
+            manifest: None,
+            kind: "file".into(),
+            duration_secs: 0.0,
+            segments_done: 0,
+            segments_total: 0,
+            cancel_token: None,
+            probing_started: false,
+            last_db_persist: std::time::Instant::now(),
+            last_total: 0,
+            last_time: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(0.0), "00:00");
+        assert_eq!(format_duration(9.999), "00:09");
+        assert_eq!(format_duration(65.0), "01:05");
+        assert_eq!(format_duration(1861.234), "31:01");
+        assert_eq!(format_duration(3600.0), "1:00:00");
+        assert_eq!(format_duration(3 * 3600.0 + 25 * 60.0 + 7.0), "3:25:07");
+        // Nilai rusak dari `#EXTINF` tidak boleh berubah jadi format aneh.
+        assert_eq!(format_duration(f64::NAN), "00:00");
+        assert_eq!(format_duration(f64::INFINITY), "00:00");
+        assert_eq!(format_duration(-30.0), "00:00");
+    }
+
+    #[test]
+    fn a_stream_task_is_recognised_from_probe_and_from_the_db() {
+        let mut task = sample_task();
+        assert!(!task.is_stream(), "task baru belum tahu apa-apa");
+
+        // Setelah restart hanya kolom `kind` yang tersisa dari sesi sebelumnya.
+        task.kind = "hls".into();
+        assert!(task.is_stream());
+        task.kind = "dash".into();
+        assert!(task.is_stream());
+        task.kind = "file".into();
+        assert!(!task.is_stream());
+
+        // Setelah probe, ringkasan manifest yang jadi penanda.
+        task.manifest = Some(crate::stream::ManifestSummary {
+            kind: crate::stream::Kind::Hls,
+            playlist_url: "https://cdn.test/vod/index.m3u8".into(),
+            segment_count: 3,
+            duration_secs: 18.0,
+            ended: true,
+            encrypted: false,
+            external_audio: false,
+            container: "ts",
+            detail: "3 segmen".into(),
+        });
+        assert!(task.is_stream());
+    }
+
+    #[test]
+    fn removes_the_stream_work_directory_too() {
+        // Unduhan stream meninggalkan satu berkas per segmen di direktori kerja
+        // tersembunyi, bukan `.part.N`. Menghapus unduhannya harus membersihkan
+        // keduanya, kalau tidak folder Downloads user penuh sisa segmen.
+        let dir = temp_dir("stream-work");
+        let target = dir.join("index.ts");
+        let work = crate::download::stream_work_dir(&target);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("seg-00000"), b"AAAA").unwrap();
+        fs::write(work.join("seg-00001.part"), b"BB").unwrap();
+        fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
+        fs::write(dir.join("lain.ts"), b"y").unwrap();
+
+        remove_part_files(&target);
+
+        assert!(!work.exists(), "direktori segmen harus hilang");
+        assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
+        assert!(dir.join("lain.ts").exists(), "berkas lain tidak boleh ikut");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1716,6 +1966,11 @@ mod tests {
                 chunk_sizes: vec![],
                 speed_bps: 0.0,
                 output_dir: std::path::PathBuf::from("/tmp"),
+                manifest: None,
+                kind: "file".into(),
+                duration_secs: 0.0,
+                segments_done: 0,
+                segments_total: 0,
                 cancel_token: None,
                 probing_started,
                 last_db_persist: std::time::Instant::now(),

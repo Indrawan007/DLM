@@ -1,4 +1,4 @@
-use crate::app::{format_bytes, format_speed, App, Status};
+use crate::app::{format_bytes, format_duration, format_speed, App, Status};
 use crate::diag;
 use ratatui::{prelude::*, widgets::*};
 
@@ -267,6 +267,28 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
                 pct * 100.0
             ));
         }
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(t.info)),
+            rows[3],
+        );
+    } else if task.is_stream() {
+        // Baris detail stream. Angka "total" di panel ini adalah PERKIRAAN dari
+        // rata-rata segmen, jadi dua hal yang benar-benar diketahui dari
+        // playlist — jumlah segmen dan durasi — ditampilkan di sini supaya user
+        // bisa menilai sendiri apakah unduhannya masuk akal.
+        let kind = match &task.manifest {
+            Some(summary) => summary.kind.label().to_string(),
+            // Setelah restart ringkasan manifest belum ada lagi (probe belum
+            // jalan), tapi kolom `kind` dari DB sudah tahu ini stream apa.
+            None => task.kind.to_uppercase(),
+        };
+        let segments = if task.segments_total > 0 {
+            format!("segmen {}/{}", task.segments_done, task.segments_total)
+        } else {
+            "segmen belum dihitung".to_string()
+        };
+        let duration = format_duration(task.duration_secs);
+        let line = format!(" 🎬 {kind} · {segments} · durasi {duration}");
         frame.render_widget(
             Paragraph::new(line).style(Style::default().fg(t.info)),
             rows[3],

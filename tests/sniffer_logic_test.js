@@ -325,8 +325,8 @@ function loadPopup() {
         POPUP_SOURCE +
             "\n;var __popup = { normalizeSettings, formatDuration, formatBandwidth, " +
             "kindLabel, kindClass, canSend, countKind, MAX_SENDABLE_FILES, " +
-            "streamLabel, manifestSummary, " +
-            "manifestWarning, variantList };",
+            "isDownloadableHls, activeKeyMethods, hintFor, streamLabel, " +
+            "manifestSummary, manifestWarning, variantList };",
         sandbox
     );
     return sandbox.__popup;
@@ -1030,7 +1030,13 @@ async function main() {
         checkTrue("enkripsi: metode kunci disebut", /enkripsi=SAMPLE-AES/.test(rowsToString(panel.manifestSummary({ kind: "hls", manifest: drm }))));
         checkTrue("enkripsi: diperingatkan", /SAMPLE-AES/.test(panel.manifestWarning({ kind: "hls", manifest: drm })));
         const aes = parsePlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n', base);
-        check("AES-128 biasa tidak diperingatkan", panel.manifestWarning({ kind: "hls", manifest: aes }), "");
+        // Sejak Fase 3 downloader segmen-nya ADA, jadi alasan penolakannya bukan
+        // lagi "di luar cakupan downloader segmen biasa": AES-128 belum dibuka
+        // karena dekripsi CBC-nya belum diimplementasikan.
+        checkTrue("AES-128 diperingatkan", /AES-128/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
+        checkTrue("AES-128: alasannya dekripsi", /terenkripsi/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
+        check("AES-128 tidak bisa dikirim", panel.canSend({ kind: "hls", manifest: aes }), false);
+        check("SAMPLE-AES tidak bisa dikirim", panel.canSend({ kind: "hls", manifest: drm }), false);
 
         const mpd = summarizeMpd(MPD);
         const dashSummary = rowsToString(panel.manifestSummary({ kind: "dash", manifest: mpd }));
@@ -1049,8 +1055,14 @@ async function main() {
         // itu, dan labelnya bukan "manifest belum dibaca".
         check("berkas biasa bisa dikirim", panel.canSend({ kind: "file" }), true);
         check("audio bisa dikirim", panel.canSend({ kind: "audio" }), true);
-        check("manifest HLS tidak bisa dikirim", panel.canSend({ kind: "hls" }), false);
+        // Fase 3: manifest HLS bisa diunduh DLM sendiri (segmen demi segmen,
+        // tanpa ffmpeg), jadi tombol kirimnya muncul. DASH tetap tidak: video
+        // dan audionya di track terpisah dan wajib di-mux.
+        check("manifest HLS bisa dikirim", panel.canSend({ kind: "hls" }), true);
         check("manifest DASH tidak bisa dikirim", panel.canSend({ kind: "dash" }), false);
+        check("segmen tidak pernah dikirim satu-satu", panel.canSend({ kind: "segment" }), false);
+        check("jenis tak dikenal tidak dikirim", panel.canSend({ kind: "aneh" }), false);
+        check("tanpa stream tidak dikirim", panel.canSend(null), false);
         check(
             "berkas biasa: labelnya Content-Type + jumlah request",
             panel.streamLabel({ kind: "file", contentType: "video/mp4", hits: 3 }),
@@ -1079,10 +1091,55 @@ async function main() {
         const sedikit = banyak.slice(0, panel.MAX_SENDABLE_FILES);
         check("jumlah wajar → tetap boleh dikirim", panel.canSend(sedikit[0], sedikit), true);
         check(
-            "manifest tidak pernah boleh dikirim walau sendirian",
+            "manifest HLS sendirian tetap boleh dikirim",
             panel.canSend({ kind: "hls" }, [{ kind: "hls" }]),
-            false
+            true
         );
+        // Batas "terlalu banyak berkas media" adalah perlindungan terhadap
+        // potongan stream yang menyamar sebagai berkas utuh. Manifest bukan
+        // potongan, jadi jumlah berkas di halaman tidak boleh menahannya.
+        const ramai = banyak.concat([{ kind: "hls", url: "https://cdn.test/i.m3u8" }]);
+        check("manifest tidak ditahan batas jumlah berkas", panel.canSend(ramai[ramai.length - 1], ramai), true);
+        check("berkas di halaman ramai tetap ditahan", panel.canSend(ramai[0], ramai), false);
+        // Manifest yang GAGAL dibaca tetap boleh dikirim: ekstensi membacanya
+        // tanpa Referer dan cookie halaman, sedangkan DLM mem-probe sendiri
+        // dengan keduanya. Menahan tombolnya berarti menyembunyikan stream yang
+        // sebenarnya bisa diunduh.
+        check("manifest belum dibaca boleh dikirim", panel.isDownloadableHls({ kind: "hls" }), true);
+        check(
+            "manifest gagal dibaca boleh dikirim",
+            panel.isDownloadableHls({ kind: "hls", manifest: { error: "HTTP 403" } }),
+            true
+        );
+        check(
+            "METHOD=NONE bukan enkripsi",
+            panel.activeKeyMethods({ keyMethods: ["NONE"] }).length,
+            0
+        );
+        check(
+            "keyMethods bukan array dianggap kosong",
+            panel.activeKeyMethods({ keyMethods: null }).length,
+            0
+        );
+        check("manifest tanpa keyMethods boleh dikirim", panel.isDownloadableHls({}), true);
+
+        // Nama usulan: hanya untuk manifest HLS. Nama turunan URL manifest
+        // hampir selalu "index.m3u8" atau token CDN, jadi tanpa usulan setiap
+        // unduhan HLS akan bernama index.ts, index (1).ts, dan seterusnya.
+        check(
+            "judul tab jadi usulan nama untuk HLS",
+            panel.hintFor({ kind: "hls" }, { title: "  Judul Video  " }),
+            "Judul Video"
+        );
+        check("berkas biasa tanpa usulan nama", panel.hintFor({ kind: "file" }, { title: "Judul" }), null);
+        check("audio tanpa usulan nama", panel.hintFor({ kind: "audio" }, { title: "Judul" }), null);
+        check("DASH tanpa usulan nama", panel.hintFor({ kind: "dash" }, { title: "Judul" }), null);
+        check("tab tanpa judul", panel.hintFor({ kind: "hls" }, { title: "   " }), null);
+        check("tab tanpa judul sama sekali", panel.hintFor({ kind: "hls" }, {}), null);
+        check("tanpa tab", panel.hintFor({ kind: "hls" }, null), null);
+        check("judul bukan string", panel.hintFor({ kind: "hls" }, { title: 42 }), null);
+        check("tanpa stream", panel.hintFor(null, { title: "Judul" }), null);
+
         check("countKind tahan masukan bukan array", panel.countKind(null, "file"), 0);
         check("countKind menghitung audio terpisah", panel.countKind(banyak, "audio"), 0);
         check("belum dibaca", panel.streamLabel({ kind: "hls", manifest: null }), "manifest belum dibaca");

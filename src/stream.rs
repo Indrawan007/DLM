@@ -1,0 +1,1451 @@
+//! Pengenalan dan parser playlist HLS (M3U8) — jalur unduh stream native.
+//!
+//! Fase 3 dari `docs/rencana-fitur-download-video.md`, **Opsi B**: segmen
+//! diunduh DLM sendiri supaya resume per segmen, `RateLimiter`, dan
+//! `CancellationToken` yang sudah ada tetap berlaku. Tidak ada proses anak,
+//! jadi tidak ada rahasia yang bocor lewat argv (`/proc/<pid>/cmdline` bisa
+//! dibaca semua user lokal) dan `ffmpeg` tidak jadi dependensi.
+//!
+//! Cakupan modul ini sengaja sempit dan jujur:
+//!
+//! - **HLS saja.** DASH ditolak dengan pesan jelas: video dan audionya berada
+//!   di `Representation` terpisah dan wajib di-mux, yang tanpa ffmpeg berarti
+//!   menulis multiplexer MP4 sendiri.
+//! - **Stream terenkripsi ditolak, bukan dirusak.** `#EXT-X-KEY:METHOD=AES-128`
+//!   butuh dekripsi AES-128-CBC. Sampai itu ada, playlist seperti itu
+//!   dilaporkan sebagai terenkripsi supaya user tidak menerima berkas yang
+//!   tidak bisa diputar dan mengira unduhannya berhasil.
+//! - **Audio terpisah (`#EXT-X-MEDIA:TYPE=AUDIO`) ikut ditandai.** Menggabungkan
+//!   segmen video saja akan menghasilkan berkas bisu, dan itu lebih buruk
+//!   daripada tidak mengunduh.
+//!
+//! Keluaran penggabungan segmen: concat **MPEG-TS** sah tanpa muxer apa pun
+//! (itu sebabnya HLS memakai TS) dan diberi ekstensi `.ts`; untuk **fMP4**
+//! (`#EXT-X-MAP`), init segment ditulis lebih dulu lalu fragmen-fragmennya
+//! disambung, yang hasilnya fragmented MP4 dan diberi ekstensi `.mp4`.
+
+use anyhow::{bail, Context, Result};
+use url::Url;
+
+/// Batas ukuran manifest yang dibaca, dalam byte.
+///
+/// Playlist HLS yang wajar berukuran kilobyte. Batas ini dijaga SELAMA body
+/// dibaca, bukan sesudahnya — alasan yang sama dengan `BufReader::take` di
+/// `src/server.rs`: memeriksa panjang setelah seluruhnya masuk memori berarti
+/// satu URL nakal bisa memaksa alokasi tak terbatas.
+pub const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+
+/// Batas jumlah kualitas yang dibaca dari satu master playlist.
+pub const MAX_VARIANTS: usize = 24;
+
+/// Batas jumlah segmen dalam satu media playlist.
+///
+/// Film 3 jam dengan segmen 2 detik berisi ~5400 segmen, jadi batas ini longgar
+/// tapi tetap membuat playlist rusak (atau live yang dibiarkan berhari-hari)
+/// gagal dengan pesan, bukan memakan memori tanpa ujung.
+pub const MAX_SEGMENTS: usize = 20_000;
+
+/// Jenis manifest yang dikenali DLM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Hls,
+    Dash,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Hls => "HLS",
+            Kind::Dash => "DASH",
+        }
+    }
+
+    /// Nilai kolom `kind` di SQLite.
+    ///
+    /// Terpisah dari [`Kind::label`]: yang disimpan adalah penanda stabil
+    /// lowercase untuk dibaca ulang setelah restart, sedangkan label adalah
+    /// teks untuk user dan boleh berubah kapan saja.
+    pub fn db_value(self) -> &'static str {
+        match self {
+            Kind::Hls => "hls",
+            Kind::Dash => "dash",
+        }
+    }
+
+    /// Ekstensi manifest yang biasa dipakai, untuk pengenalan dari ekor URL.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Kind::Hls => &[".m3u8", ".m3u"],
+            Kind::Dash => &[".mpd"],
+        }
+    }
+}
+
+/// Kenali manifest dari Content-Type lebih dulu, lalu dari ekor path.
+///
+/// Content-Type didahulukan karena lebih bisa dipercaya: banyak situs menyajikan
+/// manifest tanpa ekstensi di URL-nya (`/manifest?token=…`). Ekor path tetap
+/// diperiksa karena tidak sedikit server yang mengirim `text/plain` atau
+/// `application/octet-stream` untuk `.m3u8` — dan kalau kita menyerah di sana,
+/// DLM akan menyimpan playlist sebagai berkas teks.
+pub fn manifest_kind(content_type: &str, url: &str) -> Option<Kind> {
+    let lowered = content_type.to_ascii_lowercase();
+    if lowered.contains("mpegurl") {
+        return Some(Kind::Hls);
+    }
+    // application/dash+xml mengandung "xml", jadi pemeriksaan ini harus lebih
+    // dulu daripada penyaring jenis non-media di bawah.
+    if lowered.contains("dash+xml") {
+        return Some(Kind::Dash);
+    }
+
+    let path = Url::parse(url)
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    // Jenis non-media yang jelas: `.m3u8` di ujung URL tetap manifest walau
+    // server mengirim HTML (halaman error), tapi `.mp4` yang dilayani sebagai
+    // `text/html` bukan video.
+    for kind in [Kind::Hls, Kind::Dash] {
+        if kind.extensions().iter().any(|ext| path.ends_with(ext)) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+// ═══════════════════════════════════════════
+//  STRUKTUR PLAYLIST
+// ═══════════════════════════════════════════
+
+/// Satu pilihan kualitas di master playlist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub bandwidth: u64,
+    pub average_bandwidth: u64,
+    pub resolution: Option<(u32, u32)>,
+    pub codecs: String,
+    /// URL media playlist kualitas ini, sudah absolut.
+    pub url: String,
+}
+
+impl Variant {
+    /// Tinggi gambar dalam pixel, untuk memilih kualitas tanpa melebihi
+    /// keinginan user. 0 kalau master playlist tidak menyebut `RESOLUTION`.
+    pub fn height(&self) -> u32 {
+        self.resolution.map(|(_, height)| height).unwrap_or(0)
+    }
+
+    /// Angka bitrate variant ini, dalam satuan yang dipakai seluruh playlist.
+    ///
+    /// `by_average` datang dari [`rate_basis`], jadi semua variant dibandingkan
+    /// dengan satuan yang sama — lihat alasan di sana.
+    pub fn rate(&self, by_average: bool) -> u64 {
+        if by_average {
+            self.average_bandwidth
+        } else {
+            self.bandwidth
+        }
+    }
+
+    /// Bentuk ringkas untuk daftar kualitas: `1920x1080 @ 4800 kbps rata-rata`.
+    ///
+    /// Angka yang ditampilkan adalah angka yang dipakai memilih. Kata
+    /// "rata-rata" disebut eksplisit karena tidak sama dengan `BANDWIDTH` yang
+    /// tertulis di playlist, dan user yang mencocokkan keduanya berhak tahu
+    /// kenapa berbeda.
+    fn summarize(&self, by_average: bool) -> String {
+        let resolution = match self.resolution {
+            Some((width, height)) => format!("{width}x{height}"),
+            None => "resolusi tidak disebut".to_string(),
+        };
+        let rate = self.rate(by_average) / 1000;
+        let suffix = if by_average { " kbps rata-rata" } else { " kbps" };
+        format!("{resolution} @ {rate}{suffix}")
+    }
+
+    /// Bentuk lengkap, termasuk codec — dipakai untuk kualitas yang benar-benar
+    /// diunduh, karena codec menentukan apakah hasilnya bisa diputar.
+    fn describe(&self, by_average: bool) -> String {
+        let codecs = if self.codecs.is_empty() {
+            "codec tidak disebut".to_string()
+        } else {
+            self.codecs.clone()
+        };
+        format!("{} ({codecs})", self.summarize(by_average))
+    }
+}
+
+/// Satuan bitrate untuk SATU master playlist: `true` berarti rata-rata.
+///
+/// `AVERAGE-BANDWIDTH` adalah dasar yang lebih baik. `BANDWIDTH` adalah laju
+/// puncak yang dijamin encoder, dan encoder VBR justru menaruh puncak tinggi
+/// pada variant berkualitas rendah — scene kompleks sebentar saja sudah cukup.
+/// Mengurutkan lewat puncak bisa memilih 720p @ puncak 7 Mbps di atas 1080p @
+/// puncak 5 Mbps: user mendapat berkas lebih besar untuk gambar lebih kecil,
+/// tanpa satu pesan pun yang menjelaskan kenapa.
+///
+/// Tapi aturannya semua-atau-tidak-sama-sekali. `AVERAGE-BANDWIDTH` opsional,
+/// dan membandingkan rata-rata satu variant dengan puncak variant lain selalu
+/// menghukum variant yang kebetulan jujur (rata-rata pasti di bawah puncak),
+/// jadi kalau ada satu saja variant yang tidak menyatakannya seluruh peringkat
+/// kembali ke `BANDWIDTH` — angka yang wajib ada di setiap `#EXT-X-STREAM-INF`.
+pub fn rate_basis(variants: &[Variant]) -> bool {
+    !variants.is_empty() && variants.iter().all(|variant| variant.average_bandwidth > 0)
+}
+
+/// Satu segmen di media playlist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    /// URL segmen, sudah absolut (diselesaikan terhadap URL FINAL manifest).
+    pub url: String,
+    pub duration: f64,
+}
+
+/// Metode enkripsi yang disebut `#EXT-X-KEY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyMethod {
+    /// AES-128-CBC atas seluruh segmen. Satu-satunya yang bisa dibuka sendiri
+    /// (kuncinya diunduh dari `uri`), dan belum diimplementasikan.
+    Aes128 { uri: String, iv: Option<String> },
+    /// SAMPLE-AES (umum di HLS Apple): hanya sebagian NAL unit yang terenkripsi,
+    /// jadi tidak bisa dibuka dengan dekripsi CBC biasa.
+    SampleAes,
+    /// Metode lain (`NONE` tidak pernah sampai ke sini).
+    Other(String),
+}
+
+impl KeyMethod {
+    fn describe(&self) -> String {
+        match self {
+            KeyMethod::Aes128 { uri, iv } => match iv {
+                Some(iv) => format!("AES-128 (kunci {uri}, IV {iv})"),
+                None => format!("AES-128 (kunci {uri}, IV dari nomor segmen)"),
+            },
+            KeyMethod::SampleAes => "SAMPLE-AES".to_string(),
+            KeyMethod::Other(method) => method.clone(),
+        }
+    }
+}
+
+/// Media playlist: daftar segmen yang benar-benar diunduh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaPlaylist {
+    pub segments: Vec<Segment>,
+    /// Jumlah `#EXTINF`, dibulatkan ke milidetik.
+    pub total_duration: f64,
+    pub target_duration: Option<f64>,
+    /// `#EXT-X-ENDLIST` ada: playlist lengkap (VOD), bukan live yang tumbuh.
+    pub ended: bool,
+    pub playlist_type: Option<String>,
+    /// `#EXT-X-MAP`: init segment fMP4 yang wajib ditulis lebih dulu.
+    pub init_segment: Option<Segment>,
+    /// Semua metode kunci yang disebut playlist, dalam urutan kemunculannya.
+    pub keys: Vec<KeyMethod>,
+    pub discontinuities: usize,
+}
+
+impl MediaPlaylist {
+    /// fMP4 kalau ada init segment; tanpa `#EXT-X-MAP` segmennya MPEG-TS.
+    pub fn is_fmp4(&self) -> bool {
+        self.init_segment.is_some()
+    }
+
+    /// Ekstensi berkas hasil penggabungan segmen.
+    ///
+    /// Concat MPEG-TS menghasilkan berkas TS yang sah; init segment +
+    /// fragmen fMP4 menghasilkan fragmented MP4 yang sah. Keduanya bisa
+    /// diputar VLC/mpv tanpa muxer tambahan.
+    pub fn output_extension(&self) -> &'static str {
+        if self.is_fmp4() {
+            "mp4"
+        } else {
+            "ts"
+        }
+    }
+
+    pub fn encrypted(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// Satu baris ringkasan untuk log diagnostik dan pesan ke user.
+    ///
+    /// Sengaja menyebut hal-hal yang membuat stream TIDAK bisa diunduh
+    /// (enkripsi, audio terpisah, live) supaya alasan penolakan terlihat
+    /// tanpa harus membaca playlist-nya sendiri.
+    pub fn describe(&self) -> String {
+        let mut parts = vec![format!("{} segmen", self.segments.len())];
+        parts.push(format!("durasi {} dtk", self.total_duration));
+        if let Some(target) = self.target_duration {
+            parts.push(format!("target {target} dtk"));
+        }
+        parts.push(if self.ended {
+            "VOD (#EXT-X-ENDLIST)".to_string()
+        } else {
+            "live (belum berakhir)".to_string()
+        });
+        if let Some(kind) = &self.playlist_type {
+            parts.push(format!("tipe {kind}"));
+        }
+        parts.push(if self.is_fmp4() {
+            "fMP4 (ada #EXT-X-MAP)".to_string()
+        } else {
+            "MPEG-TS".to_string()
+        });
+        if !self.keys.is_empty() {
+            let methods: Vec<String> = self.keys.iter().map(KeyMethod::describe).collect();
+            parts.push(format!("enkripsi {}", methods.join(", ")));
+        }
+        if self.discontinuities > 0 {
+            parts.push(format!("{} discontinuity", self.discontinuities));
+        }
+        if let (Some(first), Some(last)) = (self.segments.first(), self.segments.last()) {
+            let longest = self
+                .segments
+                .iter()
+                .map(|segment| segment.duration)
+                .fold(0.0_f64, f64::max);
+            parts.push(format!(
+                "segmen terpanjang {longest} dtk; rentang {} … {}",
+                truncate_url(&first.url),
+                truncate_url(&last.url)
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Master playlist: daftar kualitas, plus penanda yang membuat penggabungan
+/// segmen tidak lagi cukup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterPlaylist {
+    pub variants: Vec<Variant>,
+    /// `#EXT-X-MEDIA:TYPE=AUDIO` dengan `URI=`: audio berada di playlist
+    /// terpisah. Menggabungkan segmen video saja menghasilkan berkas bisu.
+    pub external_audio: bool,
+    /// `#EXT-X-MEDIA:TYPE=SUBTITLES` dengan `URI=`.
+    pub external_subtitles: bool,
+}
+
+impl MasterPlaylist {
+    /// Satu kalimat untuk log: semua kualitas yang ditawarkan (tinggi lebih
+    /// dulu), lalu kualitas mana yang akan diunduh beserta codec-nya.
+    ///
+    /// Kedua bagiannya disebut. Tanpa daftar lengkap user tidak bisa menilai
+    /// apakah pilihan DLM masuk akal; tanpa "dipilih" user tidak tahu kualitas
+    /// mana yang sedang diunduh — dan kata "terbaik" akan mulai berbohong begitu
+    /// batas bitrate bisa dikonfigurasi. `chosen` diterima dari pemanggil, bukan
+    /// dihitung ulang di sini, supaya laporan ini tidak mungkin menyimpang dari
+    /// pilihan yang sebenarnya dipakai.
+    pub fn describe(&self, chosen: Option<&Variant>) -> String {
+        let by_average = rate_basis(&self.variants);
+        let mut sorted = self.variants.clone();
+        // Urutan tampilan adalah tangga kualitas: tinggi gambar lebih dulu,
+        // bitrate sebagai pemecah seri. `reverse` karena `sort_by_key` hanya
+        // bisa menaik, dan urutan di daftar ini tidak harus sama dengan urutan
+        // peringkat di `pick_variant` — bagian "dipilih" yang menyebut
+        // keputusannya.
+        sorted.sort_by_key(|v| (v.height(), v.rate(by_average)));
+        sorted.reverse();
+        // Codec hanya untuk yang terpilih: daftar enam kualitas dengan codec
+        // lengkap akan terpotong oleh batas panjang log, dan yang terpotong
+        // adalah justru kualitas rendah di ujung daftar.
+        let list: Vec<String> = sorted.iter().map(|v| v.summarize(by_average)).collect();
+        let mut parts = if list.is_empty() {
+            vec!["tanpa kualitas".to_string()]
+        } else {
+            vec![format!("{} kualitas: {}", list.len(), list.join(", "))]
+        };
+        if self.external_audio {
+            parts.push("audio di playlist terpisah (#EXT-X-MEDIA)".to_string());
+        }
+        if self.external_subtitles {
+            parts.push("subtitle terpisah".to_string());
+        }
+        if let Some(variant) = chosen {
+            parts.push(format!("dipilih {}", variant.describe(by_average)));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Hasil parse satu manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Playlist {
+    Master(MasterPlaylist),
+    Media(MediaPlaylist),
+}
+
+/// Ringkasan manifest yang menempel pada [`crate::download::FileInfo`].
+///
+/// Sengaja hanya ringkasan, bukan playlist utuh: daftar segmen bisa berubah
+/// (terutama untuk live), jadi worker mengunduh mem-parse ulang manifest-nya
+/// sendiri saat mulai. Yang dibutuhkan di sini hanya cukup untuk memutuskan
+/// "bisa diunduh atau tidak" dan untuk menampilkan alasan ke user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestSummary {
+    pub kind: Kind,
+    /// URL media playlist yang akan diunduh (sudah lewat pemilihan kualitas
+    /// kalau manifest awalnya master playlist).
+    pub playlist_url: String,
+    pub segment_count: usize,
+    pub duration_secs: f64,
+    pub ended: bool,
+    pub encrypted: bool,
+    pub external_audio: bool,
+    /// Ekstensi berkas hasil penggabungan segmen: `ts` atau `mp4`.
+    pub container: &'static str,
+    /// Ringkasan satu baris untuk log diagnostik.
+    pub detail: String,
+}
+
+impl ManifestSummary {
+    /// Ringkasan dari media playlist yang sudah di-parse.
+    ///
+    /// Dipakai dua kali untuk stream yang sama: saat probe (untuk dilaporkan ke
+    /// user) dan saat unduhan benar-benar dimulai (playlist dibaca ulang, jadi
+    /// penolakan seperti "terenkripsi" diperiksa terhadap keadaan terkini).
+    pub fn from_media(media: &MediaPlaylist, playlist_url: &str, external_audio: bool) -> Self {
+        ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: playlist_url.to_string(),
+            segment_count: media.segments.len(),
+            duration_secs: media.total_duration,
+            ended: media.ended,
+            encrypted: media.encrypted(),
+            external_audio,
+            container: media.output_extension(),
+            detail: media.describe(),
+        }
+    }
+
+    /// Alasan stream ini belum bisa diunduh, atau `None` kalau bisa.
+    ///
+    /// Urutannya penting: sebut hal yang paling spesifik lebih dulu, karena
+    /// pesan inilah yang dibaca user di TUI.
+    pub fn blocker(&self) -> Option<String> {
+        if self.kind == Kind::Dash {
+            return Some(
+                "manifest DASH: video dan audio berada di track terpisah dan wajib \
+                 di-mux, yang belum didukung jalur native"
+                    .to_string(),
+            );
+        }
+        if self.encrypted {
+            return Some(
+                "playlist terenkripsi (#EXT-X-KEY); dekripsi AES-128 belum \
+                 diimplementasikan"
+                    .to_string(),
+            );
+        }
+        if self.external_audio {
+            return Some(
+                "audio berada di playlist terpisah (#EXT-X-MEDIA); menggabung \
+                 segmen video saja akan menghasilkan berkas bisu"
+                    .to_string(),
+            );
+        }
+        if self.segment_count == 0 {
+            return Some("playlist tidak memuat segmen".to_string());
+        }
+        None
+    }
+}
+
+/// Nama berkas init segment (`#EXT-X-MAP`) di direktori kerja segmen.
+///
+/// Bukan `seg-00000`: init segment bukan bagian dari urutan `#EXTINF`, dan
+/// memberi nama sendiri membuat kesalahan penempatan terlihat dari namanya.
+pub const INIT_SEGMENT_NAME: &str = "init";
+
+/// Nama berkas satu segmen di direktori kerja, dalam urutan playlist.
+///
+/// Lima digit karena `MAX_SEGMENTS` 20.000, dan lebar tetap supaya urutan nama
+/// di direktori sama dengan urutan putar — berguna saat user memeriksa sisa
+/// unduhan yang gagal di file manager.
+pub fn segment_name(index: usize) -> String {
+    format!("seg-{index:05}")
+}
+
+/// Potong URL untuk pesan satu baris: yang berguna adalah bentuknya, bukan
+/// token query-nya yang bisa ratusan karakter.
+fn truncate_url(url: &str) -> String {
+    crate::ui::truncate(url, 72)
+}
+
+// ═══════════════════════════════════════════
+//  PARSER
+// ═══════════════════════════════════════════
+
+/// Parse satu manifest HLS. `base_url` harus URL FINAL manifest (sesudah
+/// redirect), karena URI di dalamnya relatif terhadap lokasi itu.
+pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
+    let base = Url::parse(base_url).context("URL manifest tidak sah")?;
+
+    let mut valid = false;
+    let mut variants: Vec<Variant> = Vec::new();
+    let mut saw_stream_inf = false;
+    let mut external_audio = false;
+    let mut external_subtitles = false;
+
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut total_duration = 0.0_f64;
+    let mut target_duration: Option<f64> = None;
+    let mut ended = false;
+    let mut playlist_type: Option<String> = None;
+    let mut init_segment: Option<Segment> = None;
+    let mut keys: Vec<KeyMethod> = Vec::new();
+    let mut discontinuities = 0usize;
+
+    // State tag yang menunggu baris URI berikutnya.
+    let mut pending_variant: Option<Vec<(String, String)>> = None;
+    let mut pending_duration: Option<f64> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "#EXTM3U" {
+            valid = true;
+            continue;
+        }
+        if !line.starts_with('#') {
+            // Baris URI: milik variant yang menunggu, atau sebuah segmen.
+            if let Some(attrs) = pending_variant.take() {
+                if variants.len() >= MAX_VARIANTS {
+                    continue;
+                }
+                variants.push(build_variant(&base, &attrs, line)?);
+            } else if let Some(duration) = pending_duration.take() {
+                if segments.len() >= MAX_SEGMENTS {
+                    bail!(
+                        "playlist memuat lebih dari {MAX_SEGMENTS} segmen; \
+                         kemungkinan bukan playlist yang wajar"
+                    );
+                }
+                segments.push(Segment {
+                    url: resolve(&base, line)?,
+                    duration,
+                });
+                total_duration += duration;
+            }
+            continue;
+        }
+
+        // Tag dipisah pada titik dua pertama. `EXT-X-DISCONTINUITY` dan
+        // `EXT-X-DISCONTINUITY-SEQUENCE` adalah dua tag berbeda, dan pencocokan
+        // berbasis awalan akan menghitung yang kedua sebagai yang pertama.
+        let body = &line[1..];
+        let (tag, value) = match body.split_once(':') {
+            Some((tag, value)) => (tag, value),
+            None => (body, ""),
+        };
+        match tag {
+            "EXT-X-STREAM-INF" => {
+                saw_stream_inf = true;
+                pending_variant = Some(parse_attributes(value));
+            }
+            "EXT-X-I-FRAME-STREAM-INF" => {
+                // Playlist thumbnail untuk scrubbing. Menandainya sebagai
+                // master playlist benar, tapi variant-nya tidak boleh dipilih.
+                saw_stream_inf = true;
+            }
+            "EXTINF" => {
+                // Bentuknya "#EXTINF:<durasi>," — teks sesudah koma adalah
+                // judul, jarang dipakai dan tidak berarti bagi downloader.
+                let raw = value.split(',').next().unwrap_or("");
+                let seconds = raw.trim().parse::<f64>().ok();
+                pending_duration = Some(seconds.filter(is_usable).unwrap_or(0.0));
+            }
+            "EXT-X-ENDLIST" => ended = true,
+            "EXT-X-TARGETDURATION" => {
+                target_duration = value.trim().parse::<f64>().ok().filter(is_usable);
+            }
+            "EXT-X-PLAYLIST-TYPE" => {
+                let kind = value.trim();
+                if !kind.is_empty() {
+                    playlist_type = Some(kind.to_string());
+                }
+            }
+            "EXT-X-MAP" => {
+                // Init segment fMP4. Tanpa berkas ini hasil penggabungan tidak
+                // bisa diputar sama sekali, jadi keberadaannya menentukan
+                // ekstensi keluaran.
+                let attrs = parse_attributes(value);
+                if let Some(uri) = attr(&attrs, "URI") {
+                    init_segment = Some(Segment {
+                        url: resolve(&base, uri)?,
+                        duration: 0.0,
+                    });
+                }
+            }
+            "EXT-X-KEY" => {
+                if let Some(key) = parse_key(&base, value)? {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            "EXT-X-DISCONTINUITY" => discontinuities += 1,
+            "EXT-X-MEDIA" => {
+                let attrs = parse_attributes(value);
+                let has_uri = attr(&attrs, "URI").is_some();
+                match attr(&attrs, "TYPE") {
+                    Some("AUDIO") if has_uri => external_audio = true,
+                    Some("SUBTITLES") if has_uri => external_subtitles = true,
+                    _ => {}
+                }
+            }
+            // Tag lain (VERSION, MEDIA-SEQUENCE, PROGRAM-DATE-TIME, …) tidak
+            // memengaruhi cara segmen diunduh.
+            _ => {}
+        }
+    }
+
+    if !valid {
+        bail!("bukan playlist HLS: tidak ada baris #EXTM3U");
+    }
+
+    if saw_stream_inf {
+        return Ok(Playlist::Master(MasterPlaylist {
+            variants,
+            external_audio,
+            external_subtitles,
+        }));
+    }
+    Ok(Playlist::Media(MediaPlaylist {
+        segments,
+        total_duration: round_millis(total_duration),
+        target_duration,
+        ended,
+        playlist_type,
+        init_segment,
+        keys,
+        discontinuities,
+    }))
+}
+
+/// Angka durasi yang layak dipakai: hingga dan positif.
+///
+/// `NaN`/`Infinity` tidak mungkin muncul dari `parse::<f64>()` kecuali lewat
+/// literal "NaN"/"inf" di playlist, dan nilai seperti itu akan meracuni
+/// penjumlahan durasi sekaligus perhitungan ETA.
+fn is_usable(value: &f64) -> bool {
+    value.is_finite() && *value > 0.0
+}
+
+/// Bulatkan ke milidetik.
+///
+/// `#EXTINF` dinyatakan sampai tiga desimal, jadi penjumlahan `f64` tanpa
+/// pembulatan menghasilkan 12.504999999999999 untuk 5.005 + 4.5 + 3.0 — dan
+/// angka itulah yang akan tampil di TUI.
+fn round_millis(seconds: f64) -> f64 {
+    (seconds * 1000.0).round() / 1000.0
+}
+
+fn build_variant(base: &Url, attrs: &[(String, String)], uri: &str) -> Result<Variant> {
+    Ok(Variant {
+        bandwidth: attr(attrs, "BANDWIDTH")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0),
+        average_bandwidth: attr(attrs, "AVERAGE-BANDWIDTH")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0),
+        resolution: attr(attrs, "RESOLUTION").and_then(parse_resolution),
+        codecs: attr(attrs, "CODECS").unwrap_or_default().to_string(),
+        url: resolve(base, uri)?,
+    })
+}
+
+/// `#EXT-X-KEY:METHOD=…,URI=…,IV=…`. `METHOD=NONE` mengembalikan `None`:
+/// itu penanda bahwa enkripsi dimatikan lagi, bukan sebuah metode.
+fn parse_key(base: &Url, value: &str) -> Result<Option<KeyMethod>> {
+    let attrs = parse_attributes(value);
+    let method = attr(&attrs, "METHOD").unwrap_or("").to_ascii_uppercase();
+    match method.as_str() {
+        "" | "NONE" => Ok(None),
+        "AES-128" => {
+            let uri = match attr(&attrs, "URI") {
+                Some(uri) => resolve(base, uri)?,
+                None => bail!("#EXT-X-KEY METHOD=AES-128 tanpa URI kunci"),
+            };
+            Ok(Some(KeyMethod::Aes128 {
+                uri,
+                iv: attr(&attrs, "IV").map(str::to_string),
+            }))
+        }
+        "SAMPLE-AES" | "SAMPLE-AES-CTR" => Ok(Some(KeyMethod::SampleAes)),
+        other => Ok(Some(KeyMethod::Other(other.to_string()))),
+    }
+}
+
+/// `1920x1080` → `(1920, 1080)`.
+fn parse_resolution(text: &str) -> Option<(u32, u32)> {
+    let (width, height) = text.trim().split_once('x')?;
+    let width = width.trim().parse::<u32>().ok()?;
+    let height = height.trim().parse::<u32>().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Selesaikan URI (relatif atau absolut) terhadap URL final manifest.
+fn resolve(base: &Url, reference: &str) -> Result<String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("URI kosong di dalam playlist");
+    }
+    base.join(trimmed)
+        .with_context(|| format!("URI tidak bisa diselesaikan terhadap {base}: {trimmed}"))
+        .map(|joined| joined.to_string())
+}
+
+/// Parse daftar atribut gaya HLS: `NAME=value,NAME2="a,b"`.
+///
+/// Nilai boleh dikutip dan boleh mengandung koma — `CODECS` hampir selalu
+/// begitu (`"avc1.640028,mp4a.40.2"`), jadi memisahkan dengan `split(',')`
+/// akan memotong di tempat yang salah.
+fn parse_attributes(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    // Semua pergeseran di sini memakai offset BYTE yang datang dari `find`,
+    // jadi selalu jatuh di batas char: nilai atribut boleh berisi apa saja
+    // (`NAME="Indonesia — HD"`), dan memotong di tengah char akan panic.
+    while index < text.len() {
+        let Some(offset) = text[index..].find('=') else {
+            break;
+        };
+        let eq = index + offset;
+        let name = text[index..eq].trim().to_ascii_uppercase();
+        let mut cursor = eq + 1;
+        let value;
+        if text[cursor..].starts_with('"') {
+            let rest = &text[cursor + 1..];
+            let Some(end) = rest.find('"') else {
+                break;
+            };
+            value = rest[..end].to_string();
+            cursor += 1 + end + 1;
+        } else {
+            let rest = &text[cursor..];
+            let end = rest.find(',').unwrap_or(rest.len());
+            value = rest[..end].trim().to_string();
+            cursor += end;
+        }
+        if !name.is_empty() {
+            out.push((name, value));
+        }
+        let bytes = text.as_bytes();
+        while matches!(bytes.get(cursor), Some(b',') | Some(b' ')) {
+            cursor += 1;
+        }
+        index = cursor;
+    }
+    out
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+// ═══════════════════════════════════════════
+//  PEMILIHAN KUALITAS
+// ═══════════════════════════════════════════
+
+/// Pilih kualitas yang akan diunduh.
+///
+/// Default-nya yang bitrate-nya paling tinggi — lihat [`rate_basis`] untuk
+/// satuan mana yang dipakai dan kenapa. User menekan tombol unduh untuk mendapat
+/// kualitas terbaik yang ditawarkan halaman.
+///
+/// `max_bandwidth` membatasi pilihan itu, misalnya untuk menghemat kuota, dan
+/// kalau tidak ada variant yang masuk batas, yang terdekat dari bawah dipakai —
+/// menolak seluruh unduhan karena batasnya keketatan lebih menyebalkan daripada
+/// memberi kualitas sedikit di bawahnya.
+pub fn pick_variant(variants: &[Variant], max_bandwidth: Option<u64>) -> Option<&Variant> {
+    let by_average = rate_basis(variants);
+    // Variant tanpa bitrate maupun RESOLUTION tidak memberi dasar memilih apa
+    // pun; memakainya berarti menebak.
+    let mut usable: Vec<&Variant> = variants
+        .iter()
+        .filter(|variant| variant.rate(by_average) > 0 || variant.resolution.is_some())
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    // Diurutkan naik. Bitrate lebih dulu, tinggi gambar sebagai pemecah seri:
+    // master playlist kadang memuat dua entri dengan bitrate sama (profil codec
+    // berbeda, atau sisa encoding lama), dan tanpa pemecah seri yang terpilih
+    // adalah yang kebetulan muncul terakhir — pilihan yang tidak bisa
+    // dijelaskan ke user.
+    usable.sort_by_key(|v| (v.rate(by_average), v.height()));
+    let affordable = match max_bandwidth {
+        Some(limit) => usable.iter().filter(|v| v.rate(by_average) <= limit).count(),
+        None => usable.len(),
+    };
+    if affordable > 0 {
+        Some(usable[affordable - 1])
+    } else {
+        // Tidak ada yang masuk batas: yang paling kecil tetap diambil.
+        Some(usable[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MASTER: &str = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1100000,RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"
+low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"
+/hls/high.m3u8
+";
+
+    const MEDIA: &str = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXT-X-DISCONTINUITY-SEQUENCE:0
+#EXTINF:5.005,
+seg-00001.m4s
+#EXTINF:4.5,
+seg-00002.m4s
+#EXT-X-DISCONTINUITY
+#EXTINF:3.0,
+seg-00003.m4s
+#EXT-X-ENDLIST
+";
+
+    fn media(text: &str) -> MediaPlaylist {
+        match parse_playlist(text, "https://cdn.test/hls/index.m3u8").expect("playlist sah") {
+            Playlist::Media(playlist) => playlist,
+            Playlist::Master(_) => panic!("diharapkan media playlist"),
+        }
+    }
+
+    fn master(text: &str) -> MasterPlaylist {
+        match parse_playlist(text, "https://cdn.test/hls/master.m3u8").expect("playlist sah") {
+            Playlist::Master(playlist) => playlist,
+            Playlist::Media(_) => panic!("diharapkan master playlist"),
+        }
+    }
+
+    // ── pengenalan manifest ────────────────────────────────────────────
+
+    #[test]
+    fn manifest_recognized_from_content_type_first() {
+        // Situs besar jarang menaruh .m3u8 di URL-nya.
+        assert_eq!(
+            manifest_kind("application/vnd.apple.mpegurl", "https://a.test/m"),
+            Some(Kind::Hls)
+        );
+        assert_eq!(
+            manifest_kind("Application/X-MpegURL", "https://a.test/m"),
+            Some(Kind::Hls)
+        );
+        assert_eq!(
+            manifest_kind("application/dash+xml", "https://a.test/m"),
+            Some(Kind::Dash)
+        );
+    }
+
+    #[test]
+    fn manifest_recognized_from_path_when_content_type_lies() {
+        // text/plain untuk .m3u8 sering terjadi; menyerah di sini berarti DLM
+        // menyimpan playlist sebagai berkas teks.
+        assert_eq!(
+            manifest_kind("text/plain", "https://a.test/live/index.m3u8"),
+            Some(Kind::Hls)
+        );
+        assert_eq!(
+            manifest_kind("", "https://a.test/manifest.mpd"),
+            Some(Kind::Dash)
+        );
+        assert_eq!(
+            manifest_kind("text/html", "https://a.test/x.m3u"),
+            Some(Kind::Hls)
+        );
+    }
+
+    #[test]
+    fn plain_media_is_not_a_manifest() {
+        assert_eq!(manifest_kind("video/mp4", "https://a.test/f.mp4"), None);
+        assert_eq!(manifest_kind("video/mp2t", "https://a.test/s.ts"), None);
+        assert_eq!(manifest_kind("text/html", "https://a.test/f.mp4"), None);
+        assert_eq!(manifest_kind("", "https://a.test/api/status"), None);
+        // .ts di URL bukan manifest walau Content-Type-nya kosong.
+        assert_eq!(manifest_kind("", "https://a.test/app.ts"), None);
+    }
+
+    #[test]
+    fn broken_url_does_not_panic() {
+        assert_eq!(manifest_kind("video/mp4", "bukan url"), None);
+        assert_eq!(manifest_kind("", "bukan url"), None);
+    }
+
+    // ── master playlist ────────────────────────────────────────────────
+
+    #[test]
+    fn master_playlist_lists_variants_with_absolute_urls() {
+        let playlist = master(MASTER);
+        assert_eq!(playlist.variants.len(), 2);
+        assert_eq!(playlist.variants[0].bandwidth, 1_280_000);
+        assert_eq!(playlist.variants[0].average_bandwidth, 1_100_000);
+        assert_eq!(playlist.variants[0].resolution, Some((640, 360)));
+        assert_eq!(playlist.variants[0].height(), 360);
+        // URI relatif diselesaikan terhadap direktori manifest.
+        assert_eq!(
+            playlist.variants[0].url,
+            "https://cdn.test/hls/low/index.m3u8"
+        );
+        // URI absolut-root menghormati akar host.
+        assert_eq!(playlist.variants[1].url, "https://cdn.test/hls/high.m3u8");
+        assert!(!playlist.external_audio);
+    }
+
+    #[test]
+    fn codecs_attribute_survives_its_own_comma() {
+        let playlist = master(MASTER);
+        assert_eq!(playlist.variants[0].codecs, "avc1.64001e,mp4a.40.2");
+        assert_eq!(playlist.variants[1].codecs, "avc1.640028,mp4a.40.2");
+    }
+
+    #[test]
+    fn external_audio_rendition_is_flagged() {
+        let text = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",URI=\"audio/en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s1\",NAME=\"ID\",URI=\"subs/id.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"a1\",SUBTITLES=\"s1\"
+video.m3u8
+";
+        let playlist = master(text);
+        assert!(playlist.external_audio);
+        assert!(playlist.external_subtitles);
+        assert_eq!(playlist.variants.len(), 1);
+    }
+
+    #[test]
+    fn closed_captions_without_uri_are_not_external_audio() {
+        // CLOSED-CAPTIONS menunjuk ke muxed CC di dalam video, bukan playlist
+        // audio terpisah — menandainya sebagai "audio terpisah" akan menolak
+        // unduhan yang sebenarnya bisa dijalankan.
+        let text = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"CC\",LANGUAGE=\"en\"
+#EXT-X-STREAM-INF:BANDWIDTH=900000,CLOSED-CAPTIONS=\"cc\"
+video.m3u8
+";
+        let playlist = master(text);
+        assert!(!playlist.external_audio);
+    }
+
+    #[test]
+    fn iframe_playlist_is_master_but_not_a_variant() {
+        let text = "\
+#EXTM3U
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=100000,URI=\"iframe.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=900000
+video.m3u8
+";
+        let playlist = master(text);
+        assert_eq!(playlist.variants.len(), 1);
+        assert_eq!(playlist.variants[0].bandwidth, 900_000);
+    }
+
+    #[test]
+    fn variant_count_is_capped() {
+        let mut text = String::from("#EXTM3U\n");
+        for index in 0..60 {
+            text.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}\n", (index + 1) * 1000));
+            text.push_str(&format!("v{index}.m3u8\n"));
+        }
+        assert_eq!(master(&text).variants.len(), MAX_VARIANTS);
+    }
+
+    // ── media playlist ─────────────────────────────────────────────────
+
+    #[test]
+    fn media_playlist_counts_segments_and_duration() {
+        let playlist = media(MEDIA);
+        assert_eq!(playlist.segments.len(), 3);
+        // 5.005 + 4.5 + 3.0 = 12.505, bukan 12.504999999999999.
+        assert_eq!(playlist.total_duration, 12.505);
+        assert_eq!(playlist.target_duration, Some(6.0));
+        assert_eq!(playlist.playlist_type.as_deref(), Some("VOD"));
+        assert!(playlist.ended);
+        assert_eq!(playlist.segments[0].duration, 5.005);
+        assert_eq!(
+            playlist.segments[0].url,
+            "https://cdn.test/hls/seg-00001.m4s"
+        );
+    }
+
+    #[test]
+    fn discontinuity_sequence_is_not_counted_as_discontinuity() {
+        // MEDIA punya #EXT-X-DISCONTINUITY-SEQUENCE:0 dan satu
+        // #EXT-X-DISCONTINUITY. Pencocokan berbasis awalan akan menghitung dua.
+        assert_eq!(media(MEDIA).discontinuities, 1);
+    }
+
+    #[test]
+    fn init_segment_makes_the_output_fmp4() {
+        let playlist = media(MEDIA);
+        assert!(playlist.is_fmp4());
+        assert_eq!(playlist.output_extension(), "mp4");
+        let init = playlist.init_segment.expect("ada #EXT-X-MAP");
+        assert_eq!(init.url, "https://cdn.test/hls/init.mp4");
+    }
+
+    #[test]
+    fn plain_mpeg_ts_playlist_outputs_ts() {
+        let playlist = media("#EXTM3U\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n");
+        assert!(!playlist.is_fmp4());
+        assert_eq!(playlist.output_extension(), "ts");
+    }
+
+    #[test]
+    fn live_playlist_has_no_end_marker() {
+        let playlist = media("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n");
+        assert!(!playlist.ended);
+        assert_eq!(playlist.playlist_type, None);
+    }
+
+    #[test]
+    fn carriage_returns_are_tolerated() {
+        let text = "#EXTM3U\r\n#EXTINF:2,\r\na.ts\r\n#EXT-X-ENDLIST\r\n";
+        let playlist = media(text);
+        assert_eq!(playlist.segments.len(), 1);
+        assert!(playlist.ended);
+        assert_eq!(playlist.segments[0].url, "https://cdn.test/hls/a.ts");
+    }
+
+    #[test]
+    fn a_playlist_without_extm3u_is_rejected() {
+        let error = parse_playlist("<html><body>404</body></html>", "https://cdn.test/x.m3u8")
+            .expect_err("HTML bukan playlist");
+        assert!(error.to_string().contains("#EXTM3U"), "{error}");
+    }
+
+    #[test]
+    fn segment_count_is_capped() {
+        let mut text = String::from("#EXTM3U\n");
+        for index in 0..(MAX_SEGMENTS + 2) {
+            text.push_str("#EXTINF:1,\n");
+            text.push_str(&format!("s{index}.ts\n"));
+        }
+        let error = parse_playlist(&text, "https://cdn.test/i.m3u8")
+            .expect_err("playlist terlalu panjang");
+        assert!(error.to_string().contains("segmen"), "{error}");
+    }
+
+    #[test]
+    fn relative_urls_resolve_against_the_final_manifest_url() {
+        // Sesudah redirect, URI relatif harus diselesaikan terhadap URL final —
+        // bukan terhadap URL asal yang bisa berada di host lain.
+        let playlist = match parse_playlist(
+            "#EXTM3U\n#EXTINF:2,\n../seg/a.ts\n",
+            "https://cdn.test/hls/vod/index.m3u8?token=abc",
+        )
+        .expect("playlist sah")
+        {
+            Playlist::Media(playlist) => playlist,
+            Playlist::Master(_) => panic!("diharapkan media playlist"),
+        };
+        assert_eq!(playlist.segments[0].url, "https://cdn.test/seg/a.ts");
+    }
+
+    #[test]
+    fn garbage_input_never_panics() {
+        for text in [
+            "",
+            "#EXTM3U\n#EXTINF:\n",
+            "#EXTM3U\n#EXT-X-STREAM-INF:\n\n",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:abc\n#EXTINF:NaN,\na.ts\n",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=\n",
+            "#EXTM3U\n#EXT-X-MAP:\n",
+            "\u{0}\u{1}\u{2}",
+            "#EXTM3U\n#EXTINF:inf,\na.ts\n",
+        ] {
+            let _ = parse_playlist(text, "https://cdn.test/i.m3u8");
+        }
+        // Kasus yang benar-benar harus gagal, gagal dengan pesan.
+        assert!(parse_playlist("", "https://cdn.test/i.m3u8").is_err());
+        // Durasi tak terbaca jadi 0, bukan NaN yang meracuni penjumlahan.
+        let playlist = media("#EXTM3U\n#EXTINF:NaN,\na.ts\n#EXTINF:inf,\nb.ts\n");
+        assert_eq!(playlist.segments.len(), 2);
+        assert_eq!(playlist.total_duration, 0.0);
+        assert!(playlist.total_duration.is_finite());
+    }
+
+    // ── atribut ────────────────────────────────────────────────────────
+
+    #[test]
+    fn attributes_are_case_folded_and_quote_aware() {
+        let attrs = parse_attributes("bandwidth=1000,CODECS=\"a,b\",NAME=\"x\"");
+        assert_eq!(attr(&attrs, "BANDWIDTH"), Some("1000"));
+        assert_eq!(attr(&attrs, "CODECS"), Some("a,b"));
+        assert_eq!(attr(&attrs, "NAME"), Some("x"));
+        assert_eq!(attr(&attrs, "MISSING"), None);
+    }
+
+    #[test]
+    fn empty_attribute_value_reads_as_absent() {
+        let attrs = parse_attributes("RESOLUTION=,BANDWIDTH=1");
+        assert_eq!(attr(&attrs, "RESOLUTION"), None);
+        assert_eq!(attr(&attrs, "BANDWIDTH"), Some("1"));
+    }
+
+    #[test]
+    fn unterminated_quote_does_not_run_off_the_end() {
+        let attrs = parse_attributes("A=\"b");
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn resolution_parsing_rejects_nonsense() {
+        assert_eq!(parse_resolution("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_resolution(" 640 x 360 "), Some((640, 360)));
+        assert_eq!(parse_resolution("0x100"), None);
+        assert_eq!(parse_resolution("lebar"), None);
+        assert_eq!(parse_resolution("1920x"), None);
+    }
+
+    // ── enkripsi ───────────────────────────────────────────────────────
+
+    #[test]
+    fn aes_128_key_is_reported_with_its_uri() {
+        let text = "\
+#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x00000000000000000000000000000001
+#EXTINF:4,
+a.ts
+#EXT-X-ENDLIST
+";
+        let playlist = media(text);
+        assert!(playlist.encrypted());
+        match &playlist.keys[0] {
+            KeyMethod::Aes128 { uri, iv } => {
+                assert_eq!(uri, "https://cdn.test/hls/key.bin");
+                assert!(iv.is_some());
+            }
+            other => panic!("diharapkan AES-128, dapat {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sample_aes_is_distinguished_from_plain_aes() {
+        // SAMPLE-AES mengenkripsi sebagian NAL unit saja: dekripsi CBC atas
+        // seluruh segmen akan menghasilkan berkas rusak, jadi keduanya harus
+        // dibedakan sejak parse.
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k\"\n#EXTINF:4,\na.ts\n";
+        let playlist = media(text);
+        assert_eq!(playlist.keys, vec![KeyMethod::SampleAes]);
+    }
+
+    #[test]
+    fn method_none_is_not_encryption() {
+        let text = "\
+#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI=\"k\"
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4,
+a.ts
+";
+        let playlist = media(text);
+        assert_eq!(playlist.keys.len(), 1);
+    }
+
+    #[test]
+    fn key_without_uri_is_an_error_not_a_silent_skip() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:4,\na.ts\n";
+        assert!(parse_playlist(text, "https://cdn.test/i.m3u8").is_err());
+    }
+
+    #[test]
+    fn repeated_identical_keys_are_stored_once() {
+        let text = "\
+#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI=\"k\"
+#EXTINF:4,
+a.ts
+#EXT-X-KEY:METHOD=AES-128,URI=\"k\"
+#EXTINF:4,
+b.ts
+";
+        assert_eq!(media(text).keys.len(), 1);
+    }
+
+    // ── pemilihan kualitas ─────────────────────────────────────────────
+
+    #[test]
+    fn highest_bandwidth_wins_by_default() {
+        let playlist = master(MASTER);
+        let picked = pick_variant(&playlist.variants, None).expect("ada variant");
+        assert_eq!(picked.bandwidth, 5_000_000);
+    }
+
+    #[test]
+    fn bandwidth_limit_picks_the_best_under_it() {
+        let playlist = master(MASTER);
+        let picked = pick_variant(&playlist.variants, Some(2_000_000)).expect("ada variant");
+        assert_eq!(picked.bandwidth, 1_280_000);
+    }
+
+    #[test]
+    fn a_limit_below_every_variant_falls_back_to_the_smallest() {
+        // Menolak seluruh unduhan karena batasnya keketatan lebih menyebalkan
+        // daripada memberi kualitas terendah.
+        let playlist = master(MASTER);
+        let picked = pick_variant(&playlist.variants, Some(1)).expect("ada variant");
+        assert_eq!(picked.bandwidth, 1_280_000);
+    }
+
+    #[test]
+    fn variants_without_bandwidth_are_still_picked_by_resolution() {
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080
+high.m3u8
+";
+        let playlist = master(text);
+        let picked = pick_variant(&playlist.variants, None).expect("ada variant");
+        assert_eq!(picked.height(), 1080);
+    }
+
+    #[test]
+    fn average_bandwidth_beats_a_higher_peak_on_a_worse_picture() {
+        // Kasus nyata encoder VBR: 720p dengan puncak 7 Mbps (scene kompleks
+        // sebentar saja) melawan 1080p yang puncaknya 5 Mbps. Mengurutkan lewat
+        // BANDWIDTH memilih 720p — berkas lebih besar untuk gambar lebih kecil,
+        // tanpa satu pun pesan yang menjelaskan kenapa.
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,AVERAGE-BANDWIDTH=2600000,RESOLUTION=1280x720
+noisy-720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4800000,RESOLUTION=1920x1080
+clean-1080p.m3u8
+";
+        let playlist = master(text);
+        assert!(rate_basis(&playlist.variants));
+        assert_eq!(playlist.variants[0].rate(true), 2_600_000);
+        assert_eq!(playlist.variants[1].rate(true), 4_800_000);
+        let picked = pick_variant(&playlist.variants, None).expect("ada variant");
+        assert_eq!(picked.height(), 1080);
+        // Batas kuota juga diukur dengan satuan yang sama.
+        let cheap = pick_variant(&playlist.variants, Some(3_000_000)).expect("ada variant");
+        assert_eq!(cheap.height(), 720);
+    }
+
+    #[test]
+    fn peak_bandwidth_ranks_variants_that_declare_no_average() {
+        // AVERAGE-BANDWIDTH opsional; tanpa itu BANDWIDTH satu-satunya dasar.
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+high.m3u8
+";
+        let playlist = master(text);
+        assert!(!rate_basis(&playlist.variants));
+        let picked = pick_variant(&playlist.variants, None).expect("ada variant");
+        assert_eq!(picked.bandwidth, 4_500_000);
+    }
+
+    #[test]
+    fn one_missing_average_puts_the_whole_playlist_back_on_peak() {
+        // 1080p jujur menyebut rata-rata; 720p hanya menyebut puncak. Kalau
+        // keduanya dibandingkan apa adanya, variant yang kebetulan jujur kalah
+        // oleh puncak lawannya — jadi seluruh playlist kembali ke puncak, dan
+        // log menyebut angka puncak untuk keduanya (bukan campuran).
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1280x720
+noisy-720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4800000,RESOLUTION=1920x1080
+clean-1080p.m3u8
+";
+        let playlist = master(text);
+        assert!(!rate_basis(&playlist.variants));
+        let chosen = pick_variant(&playlist.variants, None);
+        assert_eq!(chosen.expect("ada variant").height(), 720);
+        let detail = playlist.describe(chosen);
+        assert!(detail.contains("@ 7000 kbps"), "{detail}");
+        assert!(detail.contains("@ 5000 kbps"), "{detail}");
+        assert!(!detail.contains("rata-rata"), "{detail}");
+    }
+
+    #[test]
+    fn an_empty_master_has_nothing_to_pick() {
+        assert!(pick_variant(&[], None).is_none());
+        assert!(pick_variant(&[], Some(1000)).is_none());
+    }
+
+    // ── ringkasan & alasan penolakan ───────────────────────────────────
+
+    #[test]
+    fn master_description_lists_every_quality_and_says_which_one_is_taken() {
+        let playlist = master(MASTER);
+        let chosen = pick_variant(&playlist.variants, None);
+        let detail = playlist.describe(chosen);
+        // Kedua kualitas terdaftar, tinggi lebih dulu.
+        assert!(detail.starts_with("2 kualitas: "), "{detail}");
+        assert!(detail.contains("1920x1080 @ 5000"), "{detail}");
+        assert!(detail.contains("640x360 @ 1280"), "{detail}");
+        // Yang terpilih disebut eksplisit, lengkap dengan codec-nya.
+        assert!(detail.contains("dipilih 1920x1080"), "{detail}");
+        assert!(detail.contains("avc1.640028"), "{detail}");
+        // Codec hanya muncul sekali: daftar panjang yang terpotong batas log
+        // akan kehilangan kualitas di ujung bawah.
+        assert_eq!(detail.matches("avc1").count(), 1, "{detail}");
+    }
+
+    #[test]
+    fn the_description_says_when_the_average_is_the_basis() {
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AVERAGE-BANDWIDTH=1100000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=4800000,RESOLUTION=1920x1080
+high.m3u8
+";
+        let playlist = master(text);
+        let chosen = pick_variant(&playlist.variants, None);
+        let detail = playlist.describe(chosen);
+        // Angka yang ditampilkan adalah angka yang dipakai memilih, dan
+        // disebut rata-rata supaya user tidak mencocokkannya dengan BANDWIDTH.
+        assert!(detail.contains("1080 @ 4800 kbps rata-rata"), "{detail}");
+        assert!(detail.contains("360 @ 1100 kbps rata-rata"), "{detail}");
+        assert!(detail.contains("dipilih 1920x1080"), "{detail}");
+        assert_eq!(chosen.expect("ada variant").height(), 1080);
+    }
+
+    #[test]
+    fn master_description_keeps_the_external_tracks_and_a_missing_pick() {
+        let text = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Indonesia\",URI=\"audio/id.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"ID\",URI=\"sub/id.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"a\",SUBTITLES=\"s\"
+video.m3u8
+";
+        let playlist = master(text);
+        assert!(playlist.external_audio);
+        assert!(playlist.external_subtitles);
+        let detail = playlist.describe(None);
+        assert!(detail.contains("audio di playlist"), "{detail}");
+        assert!(detail.contains("subtitle terpisah"), "{detail}");
+        // Tanpa pilihan, kalimatnya tetap layak dibaca.
+        assert!(!detail.contains("dipilih"), "{detail}");
+    }
+
+    #[test]
+    fn summary_describes_what_makes_a_stream_undownloadable() {
+        let detail = media(MEDIA).describe();
+        assert!(detail.contains("3 segmen"), "{detail}");
+        assert!(detail.contains("VOD"), "{detail}");
+        assert!(detail.contains("fMP4"), "{detail}");
+        assert!(detail.contains("1 discontinuity"), "{detail}");
+    }
+
+    #[test]
+    fn encrypted_stream_explains_itself() {
+        let summary = ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: "https://cdn.test/i.m3u8".to_string(),
+            segment_count: 10,
+            duration_secs: 40.0,
+            ended: true,
+            encrypted: true,
+            external_audio: false,
+            container: "ts",
+            detail: String::new(),
+        };
+        let reason = summary.blocker().expect("stream terenkripsi ditolak");
+        assert!(reason.contains("enkripsi"), "{reason}");
+    }
+
+    #[test]
+    fn dash_is_refused_before_anything_else() {
+        let summary = ManifestSummary {
+            kind: Kind::Dash,
+            playlist_url: "https://cdn.test/m.mpd".to_string(),
+            segment_count: 0,
+            duration_secs: 0.0,
+            ended: false,
+            encrypted: true,
+            external_audio: true,
+            container: "ts",
+            detail: String::new(),
+        };
+        let reason = summary.blocker().expect("DASH ditolak");
+        assert!(reason.contains("DASH"), "{reason}");
+    }
+
+    #[test]
+    fn external_audio_is_refused_because_the_result_would_be_silent() {
+        let summary = ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: "https://cdn.test/i.m3u8".to_string(),
+            segment_count: 10,
+            duration_secs: 40.0,
+            ended: true,
+            encrypted: false,
+            external_audio: true,
+            container: "ts",
+            detail: String::new(),
+        };
+        let reason = summary.blocker().expect("audio terpisah ditolak");
+        assert!(reason.contains("bisu"), "{reason}");
+    }
+
+    #[test]
+    fn an_empty_playlist_is_refused_instead_of_producing_nothing() {
+        let summary = ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: "https://cdn.test/i.m3u8".to_string(),
+            segment_count: 0,
+            duration_secs: 0.0,
+            ended: false,
+            encrypted: false,
+            external_audio: false,
+            container: "ts",
+            detail: String::new(),
+        };
+        assert!(summary.blocker().is_some());
+    }
+
+    #[test]
+    fn a_plain_vod_playlist_has_no_blocker() {
+        let summary = ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: "https://cdn.test/i.m3u8".to_string(),
+            segment_count: 900,
+            duration_secs: 1800.0,
+            ended: true,
+            encrypted: false,
+            external_audio: false,
+            container: "ts",
+            detail: String::new(),
+        };
+        assert_eq!(summary.blocker(), None);
+    }
+
+    #[test]
+    fn kind_labels_are_short_and_stable() {
+        assert_eq!(Kind::Hls.label(), "HLS");
+        assert_eq!(Kind::Dash.label(), "DASH");
+    }
+}

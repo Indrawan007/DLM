@@ -509,6 +509,13 @@ Yang tidak cocok / mahal:
 
 ### 6.3 Rekomendasi scoping Fase 3
 
+> **Digugurkan oleh keputusan owner (2026-11-28): Fase 3 dikerjakan sebagai
+> Opsi B murni.** Rekomendasi hybrid di bawah tetap dibiarkan terbaca sebagai
+> catatan alasan, tapi tidak diikuti: tidak ada `ffmpeg` di runtime, tidak ada
+> `optdepends` di PKGBUILD, dan tidak ada remux opsional. Konsekuensinya
+> diterima secara sadar — keluarannya `.ts` (atau `.mp4` untuk fMP4), bukan
+> hasil remux ke MP4 progressive.
+
 - **Kerjakan HLS dulu. Tunda DASH.** DASH hampir selalu butuh ffmpeg untuk
   menggabung audio+video, jadi manfaat engine native-nya sebagian besar hilang.
 - **Kalau Opsi B dipilih, tetap sediakan remux ffmpeg opsional** supaya hasilnya
@@ -529,6 +536,57 @@ Yang tidak cocok / mahal:
 | Proxy loopback penyuntik header | 200–300 baris | 200–300 baris (kalau cookie dibutuhkan ffmpeg) |
 | Migrasi DB + status TUI | ~100 baris | ~200 baris |
 | **Perkiraan waktu** | **4–6 hari** | **2–3 minggu** |
+
+### 6.5 Pelaksanaan M3 (0.14.0) — keputusan dan penyimpangan
+
+Dikerjakan sebagai **Opsi B murni** (§6.3 digugurkan). Yang menyimpang dari
+tabel §6.2 dan §6.4:
+
+| Rencana | Pelaksanaan | Alasan |
+| --- | --- | --- |
+| Dekripsi AES-128 (100–150 baris + 2 crate) | **Ditunda**, stream terenkripsi ditolak dengan pesan | `aes`/`cbc` tidak bisa ditambah offline (sandbox tanpa crates.io, dan CI memakai `--locked`). Menolak lebih jujur daripada menghasilkan berkas yang tidak bisa diputar. |
+| DASH | **Ditunda**, ditolak di probe dengan pesan | Sesuai §6.3: video+audio terpisah wajib di-mux, dan muxer MP4 sendiri jauh di luar cakupan satu milestone. |
+| `install.sh` / PKGBUILD `optdepends` | **Tidak disentuh** | Konsekuensi langsung Opsi B murni: tidak ada dependensi runtime baru. |
+| `src/config.rs` bagian `[video]` | **Tidak disentuh** | Tidak ada yang perlu dikonfigurasi user: kualitas dipilih otomatis dan `stream_backend` tidak masuk akal lagi tanpa ffmpeg. Ditunda sampai pemilih kualitas ada. |
+| Proxy loopback penyuntik header (200–300 baris) | **Tidak diperlukan** | Tidak ada proses anak, jadi tidak ada argv yang bisa dibaca user lokal lain lewat `/proc/<pid>/cmdline`. |
+| Unduhan segmen paralel | **Sekuensial dulu** | Resume per segmen dan `RateLimiter` global paling mudah dibenarkan untuk satu segmen pada satu waktu. Format berkas di disk tidak berubah kalau nanti dibuat jendela paralel. |
+| `#EXT-X-BYTERANGE` | **Ditolak** (playlist yang memakainya gagal dengan pesan) | Satu URL untuk beberapa segmen ber-offset butuh jalur resume yang berbeda; kasusnya jarang dan lebih baik terang-terangan daripada menghasilkan berkas rusak. |
+| Live stream | **Snapshot** segmen yang terdaftar saat unduhan dimulai, dicatat di log | Mengekor live tanpa batas bukan yang diminta user saat menekan unduh, dan 100% yang tidak pernah datang lebih membingungkan. |
+| Pemilih kualitas di TUI | **Belum ada**: peringkat otomatis memakai `AVERAGE-BANDWIDTH` (kalau seluruh variant menyatakannya), fallback `BANDWIDTH`, seri dipecah tinggi gambar. Seluruh tangga kualitas **dan** yang terpilih dicatat di log | Satu unduhan = satu berkas, jadi pilihan interaktif menyusul (§14). Yang dikerjakan sekarang adalah bagian yang bisa dikerjakan tanpa UI: memilih dengan dasar yang benar dan *mengatakannya* — lihat catatan di bawah tabel ini. |
+
+Yang ternyata **lebih murah** dari perkiraan §6.4: parser M3U8 (~350 baris
+termasuk ~40 tes) dan engine segmen (~400 baris termasuk tes end-to-end terhadap
+server HTTP lokal). Yang lebih mahal: bagian "berkata tidak" — setiap kombinasi
+yang tidak didukung (DASH, enkripsi, audio terpisah, playlist kosong, manifest
+raksasa, container yang berubah di tengah jalan) butuh pesan sendiri, karena
+pesan yang menyalahkan jaringan membuat user menekan retry untuk sesuatu yang
+tidak akan pernah berhasil.
+
+**Soal memilih kualitas.** Rencana §6.2 hanya menulis "parse M3U8 → daftar
+segmen"; pemilihan variant ternyata keputusan yang perlu alasan tertulis, karena
+angkanya tidak berarti hal yang sama di setiap playlist:
+
+- `BANDWIDTH` adalah laju **puncak** yang dijamin encoder. Encoder VBR menaruh
+  puncak tinggi justru pada variant berkualitas rendah (scene kompleks sebentar
+  saja sudah cukup), jadi mengurutkan lewat puncak bisa memilih 720p @ puncak
+  7 Mbps di atas 1080p @ puncak 5 Mbps — user mendapat berkas lebih besar untuk
+  gambar lebih kecil, tanpa satu pesan pun yang menjelaskannya.
+- `AVERAGE-BANDWIDTH` adalah perkiraan laju sesungguhnya, jadi itu yang dipakai
+  `pick_variant` **kalau seluruh variant menyatakannya**. Kalau sebagian tidak
+  menyatakannya, seluruh peringkat kembali ke `BANDWIDTH`: mencampur puncak dan
+  rata-rata dalam satu perbandingan tidak adil, dan `BANDWIDTH` wajib ada di
+  setiap `#EXT-X-STREAM-INF` sedangkan `AVERAGE-BANDWIDTH` opsional.
+- Seri dipecah `RESOLUTION`, bukan urutan di playlist. Master playlist kadang
+  memuat dua entri ber-bitrate sama (profil codec berbeda, atau sisa encoding
+  lama), dan tanpa pemecah seri yang terpilih adalah yang kebetulan muncul
+  terakhir — pilihan yang tidak bisa dijelaskan ke user.
+
+Dan karena pemilih interaktif belum ada, log-nya yang bicara. Satu baris
+`MasterPlaylist::describe()` memuat seluruh tangga kualitas (tinggi lebih dulu,
+codec hanya untuk yang terpilih supaya barisnya tidak terpotong batas log)
+diakhiri `dipilih …`, dan dicatat **sebelum** playlist variant diambil: kalau
+URL variant itu mati atau butuh cookie lain, user tetap bisa melihat pilihan
+mana yang sedang dicoba.
 
 ---
 
@@ -778,15 +836,28 @@ M2  Fase 2 — sniffing (hanya bila M1 membuktikan kebutuhannya)
     └─ 2d  tandai "terdeteksi saja" kalau Fase 3 belum ada
                                                     └─ RILIS 0.13.0
 
-M3  Fase 3 — HLS (keputusan Opsi A/B diperlukan lebih dulu)
-    ├─ 3a  putuskan strategi + selesaikan masalah kebocoran cookie (§6.1)
-    ├─ 3b  parser M3U8 + fixture tes
-    ├─ 3c  jalur unduh (engine segmen ATAU spawn ffmpeg + progress)
-    ├─ 3d  migrasi DB (kind, manifest_url, duration_secs)
-    ├─ 3e  TUI: status + progress berbasis segmen
-    ├─ 3f  install.sh / PKGBUILD optdepends + jalankan make-aur.sh
-    └─ 3g  README (termasuk batas DRM & catatan ToS) + CHANGELOG
+M3  Fase 3 — HLS  (keputusan: OPSI B MURNI, tanpa ffmpeg)
+    ├─ 3a  ✔ putuskan strategi — Opsi B murni; masalah kebocoran cookie §6.1
+    │        gugur dengan sendirinya karena tidak ada proses anak
+    ├─ 3b  ✔ src/stream.rs: pengenalan + parser M3U8 + pemilihan kualitas + tes
+    ├─ 3c  ✔ engine segmen di src/download.rs (probe manifest, part file per
+    │        segmen, retry, concat ke .ts/.mp4) + tes end-to-end server lokal
+    ├─ 3d  ✔ migrasi DB (kind, manifest_url, duration_secs) + update_stream
+    ├─ 3e  ✔ TUI: event StreamProgress + baris detail segmen/durasi
+    ├─ 3f  —  install.sh / PKGBUILD optdepends TIDAK disentuh (tidak ada
+    │        dependensi runtime baru); make-aur.sh tidak perlu dijalankan
+    ├─ 3g  ✔ README (§Unduh stream HLS) + CHANGELOG + bump 0.14.0
+    └─ 3h  ✔ panel browser: manifest HLS boleh dikirim (DASH & terenkripsi
+             tidak) + judul halaman sebagai filename_hint
                                                     └─ RILIS 0.14.0
+
+M4  (belum dijadwalkan) — sisa yang sadar ditunda di §6.5
+    ├─ 4a  dekripsi AES-128 (butuh crate `aes`+`cbc`, tidak bisa ditambah offline)
+    ├─ 4b  pemilih kualitas di TUI/panel (sekarang: peringkat bitrate otomatis,
+    │      seluruh tangga kualitas + yang terpilih sudah dicatat di log)
+    ├─ 4c  #EXT-X-BYTERANGE (satu URL, banyak segmen ber-offset)
+    ├─ 4d  jendela unduhan paralel per segmen
+    └─ 4e  DASH — hanya masuk akal kalau muxer MP4 sendiri ditulis
 ```
 
 ---
@@ -816,54 +887,91 @@ tidak didukung dan tidak akan didukung.
 
 ## 14. Pertanyaan terbuka
 
-Butuh keputusan sebelum M3 dimulai (M1 bisa jalan tanpa menjawab apa pun):
+Enam pertanyaan pertama sudah terjawab; yang tersisa adalah pekerjaan M4.
 
-1. **Opsi A (delegasi ffmpeg) atau Opsi B (engine segmen asli)?** — *ditunda.*
-   Pertanyaan turunannya: apakah menerima dependensi `ffmpeg`, dan apakah
-   kehilangan resume untuk stream bisa diterima?
-2. **DASH masuk ruang lingkup atau tidak?** Rekomendasi: tidak, untuk sekarang.
-3. **Fase 2 dirilis terpisah atau digabung Fase 3?** Rekomendasi: digabung, atau
-   dirilis dengan label "deteksi saja".
-4. **Overlay default aktif atau mati?** Rekomendasi: aktif, dengan saklar
-   per-situs — tapi ini mengubah pengalaman semua user yang memperbarui ekstensi.
-5. **Perlu popup/panel khusus, atau cukup badge + notifikasi?** Memengaruhi
-   berapa banyak berkas baru di `browser/extension/`.
-6. **Apakah `kind`/`duration_secs` dikirim sejak Fase 1** (walau belum dipakai
-   DLM) supaya protokol tidak perlu berubah lagi di Fase 3?
+1. **Opsi A (delegasi ffmpeg) atau Opsi B (engine segmen asli)?** — **dijawab:
+   Opsi B murni** (keputusan owner, 2026-11-28). Tidak ada `ffmpeg` di runtime,
+   tidak ada `optdepends`, tidak ada remux opsional, dan masalah kebocoran
+   cookie lewat argv (§6.1) gugur karena tidak ada proses anak. Konsekuensi yang
+   diterima: keluaran `.ts`/`.mp4` hasil concat, bukan MP4 progressive.
+2. **DASH masuk ruang lingkup atau tidak?** — **tidak.** Ditolak di probe dengan
+   pesan yang menyebut alasannya (track terpisah, wajib di-mux). Masuk M4 hanya
+   kalau muxer MP4 sendiri diputuskan ditulis.
+3. **Fase 2 dirilis terpisah atau digabung Fase 3?** — **terpisah**, dengan
+   label "terdeteksi saja" (0.13.0), lalu tombol kirimnya dibuka di 0.14.0.
+4. **Overlay default aktif atau mati?** — **aktif** dengan saklar per-situs, dan
+   tetap tidak pernah mengunduh tanpa klik (precedent `clipboard_auto_add`).
+5. **Perlu popup/panel khusus, atau cukup badge + notifikasi?** — **perlu
+   panel**: `popup.html` + `popup.js` sejak 0.13.0, karena ringkasan manifest
+   (segmen, durasi, enkripsi, kualitas) tidak muat di badge maupun notifikasi.
+6. **Apakah `kind`/`duration_secs` dikirim sejak Fase 1?** — **tidak perlu.**
+   Protokol socket ternyata tidak berubah sama sekali di Fase 3: yang dikirim
+   browser tetap `{url, referer, cookie, filename_hint}`, dan jenis stream
+   dikenali DLM sendiri dari jawabannya server. Kolom `kind`/`manifest_url`/
+   `duration_secs` hanya ada di `downloads.db`.
+
+Masih terbuka untuk M4:
+
+7. **AES-128** — butuh crate `aes` + `cbc` (atau implementasi AES-128-CBC
+   sendiri ~200 baris + tes vektor resmi). Sampai itu ada, stream terenkripsi
+   ditolak, dan panel tidak menawarkan tombol kirimnya.
+8. **Pemilih kualitas** — peringkat otomatis sudah memakai dasar yang benar
+   (`AVERAGE-BANDWIDTH` bila ada, §6.5) dan keputusannya sudah terlihat di log,
+   tapi belum bisa diubah user. Perlu UI: master playlist bisa memuat 6 kualitas
+   dan user di koneksi meteran ingin memilih. `pick_variant` sudah menerima
+   `max_bandwidth: Option<u64>` dan tidak pernah menolak (batas keketatan →
+   kualitas terdekat di bawahnya), jadi yang kurang hanya jalur angkanya dari
+   panel ke DLM: protokol socket perlu diperluas (field `max_bandwidth` atau
+   indeks variant) — perubahan aditif, bukan breaking.
+9. **Jendela unduhan paralel** — sekuensial dulu (§6.5). Format berkas di disk
+   sudah mendukung paralel (satu part file per segmen), yang belum ada hanya
+   penjadwalannya.
+10. **`#EXT-X-BYTERANGE`** — perlu jalur Range per segmen dan penanda resume
+    yang menyimpan offset, bukan hanya "berkas ini utuh".
 
 ---
 
 ## Lampiran: peta berkas yang berubah per fase
 
-Kolom **F1 dan F2 sudah dikerjakan** (rilis `0.12.0` dan `0.13.0`); ✔ =
-selesai, dan catatan penyimpangannya ada di §4.6 (F1) serta §5.5 (F2). Kolom F3
-masih rencana.
+**Ketiga kolom sudah dikerjakan** (rilis `0.12.0`, `0.13.0`, `0.14.0`):
+✔ = selesai, ✏️ = diubah, ➕ = berkas baru, — = tidak tersentuh. Catatan
+penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3).
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |
-| `browser/extension/manifest.json` | ✔ ✏️ | ✔ ✏️ | — |
-| `browser/extension/manifest.firefox.json` | ✔ ✏️ | ✔ ✏️ | — |
+| `src/stream.rs` | — | — | ✔ ➕ |
+| `src/download.rs` | ✔ ✏️ | — | ✔ ✏️ |
+| `src/app.rs` | ✔ ✏️ | — | ✔ ✏️ |
+| `src/db.rs` | — | — | ✔ ✏️ |
+| `src/ui.rs` | — | — | ✔ ✏️ |
+| `src/main.rs` | — | — | ✔ ✏️ (`mod stream;`) |
+| `src/stats.rs` | — | — | ✔ ✏️ (tidak direncanakan: field `DbTask` baru) |
+| `src/server.rs` | ✔ ✏️ | — | — (protokol tidak berubah) |
+| `src/config.rs` | — | — | — (§6.5: belum ada yang perlu dikonfigurasi) |
+| `src/diag.rs` | — | — | — |
+| `browser/extension/popup.html` + `popup.js` | — | ✔ ➕ | ✔ ✏️ |
+| `browser/extension/manifest.json` | ✔ ✏️ | ✔ ✏️ | ✔ ✏️ (versi saja) |
+| `browser/extension/manifest.firefox.json` | ✔ ✏️ | ✔ ✏️ | ✔ ✏️ (versi saja) |
 | `browser/extension/content.js` | ✔ ➕ | ✔ ✏️ | — |
-| ~~`browser/extension/overlay.css`~~ | ✔ dibatalkan (§4.6) | — | — |
 | `browser/extension/background.js` | ✔ ✏️ | ✔ ✏️ | — |
 | `browser/extension/sniffer.js` | — | ✔ ➕ | — |
-| `browser/extension/popup.html` + `popup.js` | — | ✔ ➕ | ✏️ |
-| `browser/dlm-host.py` | ✔ ✏️ | — | ✏️ |
-| `src/server.rs` | ✔ ✏️ | — | ✏️ |
-| `src/download.rs` | ✔ ✏️ | — | ✏️ |
-| `src/stream.rs` | — | — | ➕ |
-| `src/app.rs` | ✔ ✏️ | — | ✏️ |
-| `src/db.rs` | — | — | ✏️ |
-| `src/config.rs` | — | — | ✏️ |
-| `src/ui.rs` | — | — | ✏️ |
-| `src/diag.rs` | — | — | ✏️ |
-| `install.sh` | — | — | ✏️ |
-| `packaging/PKGBUILD` (+ jalankan `make-aur.sh`) | — | — | ✏️ |
-| `.github/workflows/ci.yml` | ✔ ✏️ | ✔ ✏️ | ✏️ |
-| `tests/dlm_host_test.py`, `tests/mock_dlm_server.py` | ✔ ✏️ | — | ✏️ |
-| `tests/extension_files_check.sh` | ✔ ➕ (tidak direncanakan) | ✔ ✏️ | ✏️ |
-| `tests/extension_logic_test.js` | ✔ ➕ (tidak direncanakan) | — | — |
-| `tests/sniffer_logic_test.js` | — | ✔ ➕ (tidak direncanakan) | ✏️ |
-| `README.md`, `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock` | ✔ ✏️ | ✔ ✏️ | ✏️ |
+| ~~`browser/extension/overlay.css`~~ | ✔ dibatalkan (§4.6) | — | — |
+| `browser/dlm-host.py` | ✔ ✏️ | — | — (payload tidak berubah) |
+| `tests/sniffer_logic_test.js` | — | ✔ ➕ | ✔ ✏️ |
+| `tests/extension_files_check.sh` | ✔ ➕ | ✔ ✏️ | — |
+| `tests/extension_logic_test.js` | ✔ ➕ | — | — |
+| `tests/dlm_host_test.py`, `tests/mock_dlm_server.py` | ✔ ✏️ | — | — |
+| `.github/workflows/ci.yml` | ✔ ✏️ | ✔ ✏️ | — (tidak ada berkas tes baru) |
+| `install.sh`, `packaging/PKGBUILD` | — | — | — (Opsi B murni: tanpa `optdepends`) |
+| `README.md`, `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock` | ✔ ✏️ | ✔ ✏️ | ✔ ✏️ |
 
-Keterangan: ➕ berkas baru, ✏️ diubah, — tidak tersentuh, ✔ sudah dikerjakan.
+Dua hal yang layak dicatat dari kolom F3:
+
+- **`install.sh`/PKGBUILD tidak tersentuh sama sekali** — itu konsekuensi
+  langsung Opsi B murni. Rencana §12 langkah 3f (`optdepends: ffmpeg` +
+  `make-aur.sh`) dibatalkan, dan paket AUR tidak perlu dibangun ulang.
+- **Protokol socket dan `dlm-host.py` tidak berubah.** Rencana §14 poin 6
+  mengantisipasi perlu mengirim `kind`/`duration_secs` dari browser; ternyata
+  tidak perlu, karena DLM mengenali jenis stream dari jawaban server sendiri.
+  Satu lapangan protokol yang tidak jadi ditambah adalah satu permukaan yang
+  tidak perlu dijaga selamanya.

@@ -264,12 +264,20 @@ function renderStreams() {
                 "jadi lalu lintas jaringan tidak terlihat sama sekali."
         );
     }
-    if (countKind(streams, "hls") + countKind(streams, "dash") > 0) {
+    if (countKind(streams, "hls") > 0) {
         notes.push(
-            "Stream bertanda HLS/DASH di bawah baru TERDETEKSI: pengunduhannya butuh " +
-                "downloader segmen dan muxer (Fase 3 di " +
-                "docs/rencana-fitur-download-video.md), jadi yang bisa dilakukan " +
-                "sekarang menyalin URL manifest-nya."
+            "Stream HLS dikirim sebagai manifest-nya: DLM mengunduh segmen satu per " +
+                "satu sendiri (tanpa ffmpeg), memilih kualitas terbaik dari master " +
+                "playlist, dan menyimpan hasilnya sebagai .ts atau .mp4. Stream " +
+                "terenkripsi ditolak DLM dengan alasannya, jadi tombolnya " +
+                "disembunyikan di sini."
+        );
+    }
+    if (countKind(streams, "dash") > 0) {
+        notes.push(
+            "Stream DASH di bawah baru TERDETEKSI: video dan audionya berada di track " +
+                "terpisah dan wajib di-mux, yang belum didukung DLM. Yang bisa " +
+                "dilakukan sekarang menyalin URL manifest-nya."
         );
     }
     const files = countKind(streams, "file") + countKind(streams, "audio");
@@ -320,18 +328,49 @@ function countKind(streams, kind) {
     return streams.filter((stream) => stream && stream.kind === kind).length;
 }
 
-// Boleh dikirim ke DLM kalau ia berkas media biasa — jalur Fase 1, URL http(s)
-// langsung yang memang bisa diunduh apa adanya — dan jumlahnya masih masuk
-// akal untuk satu halaman. Manifest HLS/DASH tidak pernah boleh: mengunduhnya
-// butuh downloader segmen yang belum ada.
+// Boleh dikirim ke DLM kalau:
+//   - berkas media biasa (jalur Fase 1: URL http(s) yang diunduh apa adanya) dan
+//     jumlahnya masih masuk akal untuk satu halaman, ATAU
+//   - manifest HLS yang tidak terenkripsi (jalur Fase 3: DLM mengunduh segmen
+//     sendiri dan memilih kualitas dari master playlist).
+//
+// DASH dan HLS terenkripsi tidak pernah ditawar: DLM menolaknya dengan alasan
+// yang jelas, dan tombol yang hanya menghasilkan baris error di DLM tidak
+// membantu siapa pun. Alasannya tetap ditampilkan sebagai peringatan di kartu.
 function canSend(stream, streams) {
-    if (!stream || (stream.kind !== "file" && stream.kind !== "audio")) {
+    if (!stream) {
+        return false;
+    }
+    if (stream.kind === "hls") {
+        return isDownloadableHls(stream);
+    }
+    if (stream.kind !== "file" && stream.kind !== "audio") {
         return false;
     }
     if (!Array.isArray(streams)) {
         return true;
     }
     return countKind(streams, "file") + countKind(streams, "audio") <= MAX_SENDABLE_FILES;
+}
+
+// HLS yang bisa diunduh downloader segmen native DLM.
+//
+// Manifest yang gagal dibaca TETAP boleh dikirim: ekstensi membaca tanpa Referer
+// halaman dan tanpa cookie yang sama, sedangkan DLM mem-probe sendiri dengan
+// keduanya dan melaporkan hasilnya apa adanya. Menahan tombol di sini akan
+// menyembunyikan stream yang sebenarnya bisa diunduh.
+function isDownloadableHls(stream) {
+    const manifest = stream && stream.manifest;
+    if (!manifest || manifest.error) {
+        return true;
+    }
+    return activeKeyMethods(manifest).length === 0;
+}
+
+// Metode enkripsi yang benar-benar aktif (`METHOD=NONE` bukan enkripsi).
+function activeKeyMethods(manifest) {
+    const methods = manifest && Array.isArray(manifest.keyMethods) ? manifest.keyMethods : [];
+    return methods.filter((method) => method !== "NONE");
 }
 
 function renderStream(stream, streams) {
@@ -483,12 +522,18 @@ function manifestWarning(stream) {
     if (stream.kind === "dash" && manifest.contentProtections > 0) {
         return "Ada ContentProtection — kemungkinan ber-DRM dan tidak bisa diunduh.";
     }
-    const methods = Array.isArray(manifest.keyMethods) ? manifest.keyMethods : [];
-    if (methods.some((method) => method !== "AES-128" && method !== "NONE")) {
-        return "Enkripsi " + methods.join("/") + " — di luar cakupan downloader segmen biasa.";
+    const methods = activeKeyMethods(manifest);
+    if (methods.length) {
+        // AES-128 sekalipun: kuncinya bisa diunduh, tapi dekripsi CBC-nya belum
+        // ada di DLM, dan berkas hasil concat segmen terenkripsi tidak bisa
+        // diputar. Mengatakan "di luar cakupan downloader segmen biasa" ketika
+        // downloader-nya sudah ada hanya membingungkan.
+        return "Enkripsi " + methods.join("/") + " — downloader segmen DLM belum " +
+            "membuka stream terenkripsi, jadi tombol kirim disembunyikan.";
     }
     if (stream.kind === "hls" && !manifest.ended && !manifest.isMaster) {
-        return "Stream live: tidak ada #EXT-X-ENDLIST, jadi tidak ada titik selesai.";
+        return "Stream live: tidak ada #EXT-X-ENDLIST, jadi yang diunduh DLM adalah " +
+            "snapshot segmen yang terdaftar saat ini.";
     }
     return "";
 }
@@ -515,17 +560,33 @@ function sendDirect() {
     sendUrl(state.direct.url, state.direct.referer, state.direct.filename_hint);
 }
 
-// Kirim berkas media yang terlihat di jaringan. Referer-nya URL tab: request
-// itu memang terjadi di halaman tersebut, dan banyak CDN menolak tanpa itu.
-//
-// TIDAK ada `filename_hint` di sini. Satu halaman bisa memuat beberapa berkas
-// media, dan memberi semuanya judul halaman yang sama hanya menghasilkan
-// bentrok nama di disk — nama turunan URL justru tetap berbeda satu sama lain.
+// Kirim berkas media atau manifest yang terlihat di jaringan. Referer-nya URL
+// tab: request itu memang terjadi di halaman tersebut, dan banyak CDN menolak
+// tanpanya.
 function sendStream(stream) {
     if (!canSend(stream, state.streams)) {
         return;
     }
-    sendUrl(stream.url, state.tab ? state.tab.url : "", null);
+    sendUrl(stream.url, state.tab ? state.tab.url : "", hintFor(stream, state.tab));
+}
+
+// Nama usulan untuk stream yang dikirim ke DLM, atau null.
+//
+// Untuk MANIFEST HLS judul halaman dipakai: nama turunan URL manifest hampir
+// selalu `index.m3u8` atau token CDN, jadi tanpa usulan setiap unduhan HLS
+// bernama `index.ts`, `index (1).ts`, dan seterusnya. DLM memperlakukannya
+// sebagai usulan semata — Content-Disposition tetap menang, dan tabrakan nama
+// diberi suffix sendiri.
+//
+// Untuk berkas media biasa kebijakan Fase 2 tidak berubah: TANPA hint, karena
+// satu halaman bisa memuat beberapa berkas dan memberi semuanya judul halaman
+// yang sama hanya menghasilkan bentrok nama di disk.
+function hintFor(stream, tab) {
+    if (!stream || stream.kind !== "hls") {
+        return null;
+    }
+    const title = tab && typeof tab.title === "string" ? tab.title.trim() : "";
+    return title || null;
 }
 
 function sendUrl(url, referer, filenameHint) {
