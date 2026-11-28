@@ -219,7 +219,10 @@ fn extension_of(name: &str) -> Option<&str> {
     if ext.len() < 2 || ext.len() > 11 {
         return None;
     }
-    if ext[1..].chars().all(|character| character.is_ascii_alphanumeric()) {
+    if ext[1..]
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric())
+    {
         Some(ext)
     } else {
         None
@@ -2025,7 +2028,10 @@ mod tests {
 
         // Nama yang tidak berarti ditolak seluruhnya, bukan disimpan.
         for raw in ["", "   ", ".", "..", "/"] {
-            assert!(FilenameHint::parse(raw).is_none(), "hint {raw:?} harus ditolak");
+            assert!(
+                FilenameHint::parse(raw).is_none(),
+                "hint {raw:?} harus ditolak"
+            );
         }
     }
 
@@ -2046,9 +2052,15 @@ mod tests {
     #[test]
     fn oversized_filename_hint_is_rejected() {
         let pas = "a".repeat(super::MAX_HINT_LEN);
-        assert!(FilenameHint::parse(&pas).is_some(), "tepat di batas harus diterima");
+        assert!(
+            FilenameHint::parse(&pas).is_some(),
+            "tepat di batas harus diterima"
+        );
         let lebih = "a".repeat(super::MAX_HINT_LEN + 1);
-        assert!(FilenameHint::parse(&lebih).is_none(), "lewat batas harus ditolak");
+        assert!(
+            FilenameHint::parse(&lebih).is_none(),
+            "lewat batas harus ditolak"
+        );
     }
 
     #[test]
@@ -2073,7 +2085,8 @@ mod tests {
     fn a_dot_inside_a_title_is_not_an_extension() {
         // Tanpa aturan ini "Versi 2." diperlakukan sudah berekstensi dan
         // berkasnya tersimpan tanpa `.mp4`.
-        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat").expect("hint sah");
+        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat")
+            .expect("hint sah");
         let dipakai = hint.with_extension_from("clip.mp4");
         assert_eq!(dipakai, "Versi 2. Sekarang lebih cepat.mp4");
     }

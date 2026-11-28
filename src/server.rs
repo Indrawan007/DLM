@@ -504,7 +504,10 @@ mod tests {
             })
         );
         // URL polos tidak pernah membawa hint.
-        assert_eq!(parse_request("https://cdn.test/v"), request("https://cdn.test/v"));
+        assert_eq!(
+            parse_request("https://cdn.test/v"),
+            request("https://cdn.test/v")
+        );
     }
 
     #[test]

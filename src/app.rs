@@ -533,7 +533,10 @@ impl App {
                 }
             };
             let hint = filename_hint.as_ref();
-            match dl.probe(&url, referer.as_deref(), cookie.as_ref(), hint).await {
+            match dl
+                .probe(&url, referer.as_deref(), cookie.as_ref(), hint)
+                .await
+            {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }
@@ -561,7 +564,12 @@ impl App {
                     .find(|t| t.status == Status::Probing && !t.probing_started);
                 task.map(|t| {
                     t.probing_started = true;
-                    (t.id.clone(), t.url.clone(), t.referer.clone(), t.filename_hint.clone())
+                    (
+                        t.id.clone(),
+                        t.url.clone(),
+                        t.referer.clone(),
+                        t.filename_hint.clone(),
+                    )
                 })
             };
             match next {
