@@ -2069,7 +2069,10 @@ mod tests {
         // tanpa `.mp4` tidak dikenali pemutar maupun file manager.
         let hint = FilenameHint::parse("Judul Video").expect("hint sah");
         assert_eq!(hint.with_extension_from("a1b2c3d4.mp4"), "Judul Video.mp4");
-        assert_eq!(hint.with_extension_from("a1b2c3d4.webm"), "Judul Video.webm");
+        assert_eq!(
+            hint.with_extension_from("a1b2c3d4.webm"),
+            "Judul Video.webm"
+        );
 
         // Hint yang sudah berekstensi tidak ditimpa.
         let punya = FilenameHint::parse("Klip.webm").expect("hint sah");
@@ -2085,8 +2088,7 @@ mod tests {
     fn a_dot_inside_a_title_is_not_an_extension() {
         // Tanpa aturan ini "Versi 2." diperlakukan sudah berekstensi dan
         // berkasnya tersimpan tanpa `.mp4`.
-        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat")
-            .expect("hint sah");
+        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat").expect("hint sah");
         let dipakai = hint.with_extension_from("clip.mp4");
         assert_eq!(dipakai, "Versi 2. Sekarang lebih cepat.mp4");
     }
