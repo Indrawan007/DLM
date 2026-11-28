@@ -9,6 +9,55 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.15.0] - 2026-11-28
+
+### Added
+
+- **Dukungan `#EXT-X-BYTERANGE`.** Playlist HLS boleh memotong SATU berkas besar
+  menjadi banyak segmen — bentuk yang umum pada fMP4 dan pada arsip siaran.
+  Rentang byte tiap segmen sekarang di-parse dan diminta lewat header `Range`,
+  termasuk dua bentuk yang mudah salah:
+  - `#EXT-X-BYTERANGE:<panjang>` tanpa `@<offset>` berarti "lanjutkan dari byte
+    sesudah segmen sebelumnya", dan hanya sah kalau URI-nya sama dengan URI
+    segmen sebelumnya (RFC 8216 §4.3.2.2). Untuk URI yang berbeda DLM gagal
+    dengan pesan, bukan menebak offset dan mengambil byte milik berkas lain.
+  - `BYTERANGE="…"` sebagai atribut `#EXT-X-MAP`, jadi init segment fMP4 juga
+    boleh berupa potongan berkas.
+  Penanda resume tidak berubah: tiap segmen tetap menempati satu berkas sendiri
+  di direktori kerja yang isinya byte rentang itu, jadi aturan "berkas tanpa
+  akhiran `.part` = segmen utuh" berlaku apa adanya.
+
+### Fixed
+
+- **Playlist `#EXT-X-BYTERANGE` tidak lagi diunduh berulang kali.** Sampai
+  0.14.0 parser mengabaikan tag itu sama sekali: setiap segmen mengunduh SELURUH
+  berkas lalu menggabungkannya, jadi hasilnya berukuran berlipat dan tidak bisa
+  diputar — tanpa satu pesan pun, karena unduhannya tercatat "berhasil". Ini
+  sebabnya BYTERANGE masuk sebagai perbaikan bug, bukan sekadar fitur baru.
+- **Server yang mengabaikan `Range` ditolak untuk segmen ber-rentang.** Balasan
+  200 berisi seluruh berkas, bukan segmen itu, jadi DLM gagal dengan pesan yang
+  menyebut Range-nya daripada menyimpan byte yang salah. Balasan 206 untuk
+  rentang yang BERBEDA dari yang diminta juga ditolak — pola yang sama dengan
+  jalur unduhan berkas — dan panjang jawaban diperiksa terhadap playlist,
+  sehingga segmen yang terpotong dikenali saat itu juga (lalu di-retry) bukan
+  dari video yang patah sesudah ratusan segmen digabung.
+- **Angka `#EXT-X-BYTERANGE` yang rusak ditolak, bukan diabaikan.** `abc`, `4@`,
+  `@10`, `4@abc`, dan panjang 0 semuanya gagal dengan pesan yang menyebut
+  tag-nya; menebak angka berarti mengambil byte milik segmen lain dan
+  menghasilkan video yang patah di tempat yang tidak bisa ditebak user.
+- Ringkasan playlist di log diagnostik kini menyebut kalau segmennya dipotong
+  dari berkas bersama, karena cara mengambilnya berbeda (header Range wajib).
+
+Tes: 7 tes unit parser (offset eksplisit, lanjutan tanpa offset, URI berbeda,
+segmen pertama tanpa pendahulu, enam nilai rusak, `#EXT-X-MAP`, header `Range`
+yang inklusif di kedua ujung, penyebutan di ringkasan) dan 2 tes end-to-end
+terhadap server HTTP loopback — tiga segmen dipotong dari satu berkas 20 byte
+dan hasil gabungnya harus persis 14 byte pertama dalam urutan playlist, plus
+penolakan server yang mengabaikan Range. Server uji sekarang bisa menghormati
+`Range` (206 + `Content-Range`) lewat `serve_with(routes, true)`; defaultnya
+tetap mengabaikan Range, supaya seluruh tes lama melihat server yang sama
+persis seperti sebelumnya.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

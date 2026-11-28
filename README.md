@@ -379,6 +379,13 @@ biasa, lalu disambung jadi satu berkas.
   tangga kualitas dan menutupnya dengan `dipilih …` beserta codec-nya, jadi tidak
   perlu menebak dari ukuran berkas. Belum ada pemilih kualitas di TUI — itu
   pekerjaan Fase berikutnya.
+- **Segmen yang berbagi satu berkas didukung.** Playlist `#EXT-X-BYTERANGE`
+  memotong satu berkas besar menjadi banyak segmen (umum pada fMP4 dan arsip
+  siaran). DLM mengirim header `Range` per segmen, menolak server yang
+  mengabaikan Range dan membalas 200 — karena 200 berisi seluruh berkas, dan
+  menyimpannya berarti berkas itu ditulis sekali per segmen lalu digabung — dan
+  memeriksa panjang jawaban terhadap playlist, jadi segmen yang terpotong
+  dikenali saat itu juga, bukan dari video yang patah sesudahnya.
 - **Resume per segmen.** Segmen disimpan di direktori kerja tersembunyi
   `.<nama>.segments/` di folder unduhan, satu berkas per segmen, dan part file
   baru di-rename setelah seluruh isinya masuk dan di-fsync. Jadi pause, mati

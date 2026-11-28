@@ -550,7 +550,7 @@ tabel §6.2 dan §6.4:
 | `src/config.rs` bagian `[video]` | **Tidak disentuh** | Tidak ada yang perlu dikonfigurasi user: kualitas dipilih otomatis dan `stream_backend` tidak masuk akal lagi tanpa ffmpeg. Ditunda sampai pemilih kualitas ada. |
 | Proxy loopback penyuntik header (200–300 baris) | **Tidak diperlukan** | Tidak ada proses anak, jadi tidak ada argv yang bisa dibaca user lokal lain lewat `/proc/<pid>/cmdline`. |
 | Unduhan segmen paralel | **Sekuensial dulu** | Resume per segmen dan `RateLimiter` global paling mudah dibenarkan untuk satu segmen pada satu waktu. Format berkas di disk tidak berubah kalau nanti dibuat jendela paralel. |
-| `#EXT-X-BYTERANGE` | **Ditolak** (playlist yang memakainya gagal dengan pesan) | Satu URL untuk beberapa segmen ber-offset butuh jalur resume yang berbeda; kasusnya jarang dan lebih baik terang-terangan daripada menghasilkan berkas rusak. |
+| `#EXT-X-BYTERANGE` | **Koreksi: baris ini awalnya ditulis "ditolak", dan itu keliru.** Parser 0.14.0 mengabaikan tag-nya sama sekali (masuk lengan `_ => {}`), jadi playlist yang memotong satu berkas besar menjadi banyak segmen mengunduh berkas itu UTUH sekali per segmen lalu menggabungnya — persis "berkas rusak" yang ingin dihindari, hanya tanpa pesannya. Diperbaiki di M4 (`0.15.0`): rentang di-parse (termasuk bentuk tanpa offset dan `BYTERANGE=` di dalam `#EXT-X-MAP`), segmen diambil dengan header `Range`, dan server yang mengabaikan Range ditolak karena 200 berisi seluruh berkas bukan segmen itu. | Pelajaran yang lebih umum daripada kasusnya: "ditolak dengan pesan" dan "diabaikan diam-diam" adalah dua hal berbeda, dan hanya yang pertama bisa diverifikasi dari tes. Setiap tag yang tidak dipahami parser sebaiknya dihitung dan dilaporkan di `describe()`, bukan hilang. |
 | Live stream | **Snapshot** segmen yang terdaftar saat unduhan dimulai, dicatat di log | Mengekor live tanpa batas bukan yang diminta user saat menekan unduh, dan 100% yang tidak pernah datang lebih membingungkan. |
 | Pemilih kualitas di TUI | **Belum ada**: peringkat otomatis memakai `AVERAGE-BANDWIDTH` (kalau seluruh variant menyatakannya), fallback `BANDWIDTH`, seri dipecah tinggi gambar. Seluruh tangga kualitas **dan** yang terpilih dicatat di log | Satu unduhan = satu berkas, jadi pilihan interaktif menyusul (§14). Yang dikerjakan sekarang adalah bagian yang bisa dikerjakan tanpa UI: memilih dengan dasar yang benar dan *mengatakannya* — lihat catatan di bawah tabel ini. |
 
@@ -851,11 +851,12 @@ M3  Fase 3 — HLS  (keputusan: OPSI B MURNI, tanpa ffmpeg)
              tidak) + judul halaman sebagai filename_hint
                                                     └─ RILIS 0.14.0
 
-M4  (belum dijadwalkan) — sisa yang sadar ditunda di §6.5
-    ├─ 4a  dekripsi AES-128 (butuh crate `aes`+`cbc`, tidak bisa ditambah offline)
+M4  — sisa yang sadar ditunda di §6.5
+    ├─ 4a  dekripsi AES-128 (crate `aes`+`cbc` tidak bisa ditambah offline;
+    │      jalan lainnya menulis AES-128-CBC sendiri ~250 baris + vektor NIST)
     ├─ 4b  pemilih kualitas di TUI/panel (sekarang: peringkat bitrate otomatis,
     │      seluruh tangga kualitas + yang terpilih sudah dicatat di log)
-    ├─ 4c  #EXT-X-BYTERANGE (satu URL, banyak segmen ber-offset)
+    ├─ 4c  ✔ #EXT-X-BYTERANGE — satu URL, banyak segmen ber-offset     RILIS 0.15.0
     ├─ 4d  jendela unduhan paralel per segmen
     └─ 4e  DASH — hanya masuk akal kalau muxer MP4 sendiri ditulis
 ```
@@ -926,8 +927,17 @@ Masih terbuka untuk M4:
 9. **Jendela unduhan paralel** — sekuensial dulu (§6.5). Format berkas di disk
    sudah mendukung paralel (satu part file per segmen), yang belum ada hanya
    penjadwalannya.
-10. **`#EXT-X-BYTERANGE`** — perlu jalur Range per segmen dan penanda resume
-    yang menyimpan offset, bukan hanya "berkas ini utuh".
+10. **`#EXT-X-BYTERANGE`** — ✔ dikerjakan di M4 (`0.15.0`), dan separuh
+    kekhawatiran di atas ternyata tidak perlu: penanda resume TIDAK butuh
+    offset. Setiap segmen tetap menempati satu berkas sendiri di direktori
+    kerja (`seg-00000`, `seg-00001`, …) yang isinya byte dari rentang itu,
+    bukan seluruh berkas, jadi aturan "berkas tanpa akhiran `.part` = segmen
+    utuh" berlaku apa adanya. Yang benar-benar dibutuhkan hanya tiga hal:
+    membaca rentang saat parse (termasuk bentuk tanpa offset, yang artinya
+    "lanjutkan dari ujung segmen sebelumnya" dan hanya sah untuk URI yang
+    sama), header `Range` per segmen, dan penolakan terang-terangan kalau
+    server membalas 200 — karena 200 berisi SELURUH berkas, dan menyimpannya
+    berarti satu berkas besar ditulis sekali per segmen.
 
 ---
 
@@ -935,7 +945,9 @@ Masih terbuka untuk M4:
 
 **Ketiga kolom sudah dikerjakan** (rilis `0.12.0`, `0.13.0`, `0.14.0`):
 ✔ = selesai, ✏️ = diubah, ➕ = berkas baru, — = tidak tersentuh. Catatan
-penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3).
+penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 (`0.15.0`,
+`#EXT-X-BYTERANGE`) hanya menyentuh `src/stream.rs`, `src/download.rs`, dan
+dokumen ini — tidak ada berkas baru dan tidak ada perubahan protokol.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |

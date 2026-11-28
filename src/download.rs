@@ -1089,19 +1089,31 @@ impl Downloader {
 
         // Urutan berkas = urutan putar. Init segment (`#EXT-X-MAP`) wajib paling
         // depan: tanpa header itu fragmen fMP4 sesudahnya tidak bisa diurai.
-        let mut plan: Vec<(String, &str)> = Vec::with_capacity(media.segments.len() + 1);
+        // Rentang byte ikut dibawa: banyak playlist memotong SATU berkas besar
+        // menjadi banyak segmen, dan tanpa header Range setiap segmen akan
+        // mengunduh berkas itu seluruhnya.
+        let mut plan: Vec<(String, &str, Option<stream::ByteRange>)> =
+            Vec::with_capacity(media.segments.len() + 1);
         if let Some(init) = &media.init_segment {
-            plan.push((stream::INIT_SEGMENT_NAME.to_string(), init.url.as_str()));
+            plan.push((
+                stream::INIT_SEGMENT_NAME.to_string(),
+                init.url.as_str(),
+                init.byte_range,
+            ));
         }
         for (index, segment) in media.segments.iter().enumerate() {
-            plan.push((stream::segment_name(index), segment.url.as_str()));
+            plan.push((
+                stream::segment_name(index),
+                segment.url.as_str(),
+                segment.byte_range,
+            ));
         }
 
         // Resume: segmen yang berkasnya sudah ada (tanpa akhiran `.part`) tidak
         // diunduh ulang. Byte-nya dihitung lebih dulu supaya progress di TUI
         // langsung benar, bukan mulai dari nol lalu melompat.
         let mut state = StreamState::new(plan.len());
-        for (name, _) in &plan {
+        for (name, _, _) in &plan {
             let size = file_size(&work_dir.join(name)).await;
             if size > 0 {
                 state.bytes += size;
@@ -1116,7 +1128,7 @@ impl Downloader {
         }
         state.report(&tx, &tid, true).await;
 
-        for (position, (name, url)) in plan.iter().enumerate() {
+        for (position, (name, url, byte_range)) in plan.iter().enumerate() {
             if cancel.is_cancelled() {
                 tx.send(DownloadEvent::Paused {
                     task_id: tid.clone(),
@@ -1130,7 +1142,7 @@ impl Downloader {
                 continue;
             }
             let outcome = self
-                .fetch_segment(url, &destination, info, &cancel)
+                .fetch_segment(url, *byte_range, &destination, info, &cancel)
                 .await
                 .with_context(|| format!("segmen ke-{} gagal", position + 1))?;
             match outcome {
@@ -1155,7 +1167,7 @@ impl Downloader {
         })
         .await
         .ok();
-        let names: Vec<String> = plan.iter().map(|(name, _)| name.clone()).collect();
+        let names: Vec<String> = plan.iter().map(|(name, _, _)| name.clone()).collect();
         let merged = merge_segments(output_path, &work_dir, &names).await?;
         // Ukuran PASTI, bukan perkiraan lagi. Tanpa kiriman ini, handler
         // `Completed` di app.rs akan memakai angka perkiraan sebagai ukuran
@@ -1184,6 +1196,7 @@ impl Downloader {
     async fn fetch_segment(
         &self,
         url: &str,
+        byte_range: Option<stream::ByteRange>,
         destination: &Path,
         info: &FileInfo,
         cancel: &CancellationToken,
@@ -1191,7 +1204,10 @@ impl Downloader {
         let part_path = segment_part_path(destination);
         let mut attempt = 0u32;
         loop {
-            match self.fetch_segment_once(url, &part_path, info, cancel).await {
+            match self
+                .fetch_segment_once(url, byte_range, &part_path, info, cancel)
+                .await
+            {
                 Ok(SegmentOutcome::Cancelled) => return Ok(SegmentOutcome::Cancelled),
                 Ok(SegmentOutcome::Complete(bytes)) => {
                     tokio::fs::rename(&part_path, destination).await?;
@@ -1227,25 +1243,54 @@ impl Downloader {
     async fn fetch_segment_once(
         &self,
         url: &str,
+        byte_range: Option<stream::ByteRange>,
         part_path: &Path,
         info: &FileInfo,
         cancel: &CancellationToken,
     ) -> Result<SegmentOutcome> {
-        let resp = with_context_headers(
+        let mut request = with_context_headers(
             self.client.get(url),
             url,
             info.referer.as_deref(),
             info.cookie.as_ref(),
-        )
-        .send()
-        .await
-        .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        );
+        if let Some(range) = byte_range {
+            request = request.header("Range", range.header_value());
+        }
+        let resp = request
+            .send()
+            .await
+            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
         let status = resp.status();
         if !status.is_success() {
             if is_retryable_status(status) {
                 return Err(transient(format!("HTTP {status}")));
             }
             anyhow::bail!("HTTP {status}");
+        }
+        // Segmen ber-Range wajib dibalas 206. Server yang mengabaikan Range
+        // mengirim SELURUH berkas dengan 200, dan menyimpannya berarti satu
+        // berkas besar ditulis sekali per segmen lalu digabung — hasilnya
+        // berukuran berlipat dan tidak bisa diputar. Menolak di sini jauh lebih
+        // murah daripada menjelaskan berkas raksasa itu sesudahnya.
+        if let Some(range) = byte_range {
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                anyhow::bail!(
+                    "server membalas {status} untuk Range {}, bukan 206; \
+                     segmen yang berbagi berkas tidak bisa dipisah",
+                    range.header_value()
+                );
+            }
+            // 206 untuk rentang yang BERBEDA sama buruknya dengan 200: byte
+            // yang ditulis bukan byte milik segmen ini.
+            if let Some(start) = content_range_start(&resp) {
+                if start != range.offset {
+                    anyhow::bail!(
+                        "server mengirim rentang mulai byte {start}, diminta {}",
+                        range.offset
+                    );
+                }
+            }
         }
 
         // Part file dibuat ulang setiap percobaan: segmen yang terpotong tidak
@@ -1264,6 +1309,17 @@ impl Downloader {
             // Limiter yang sama dengan unduhan berkas: batas di config berlaku
             // untuk TOTAL bandwidth aplikasi, bukan per-unduhan.
             self.limiter.acquire(data.len() as u64).await;
+        }
+        if let Some(range) = byte_range {
+            // Panjang segmen diketahui persis dari playlist, jadi jawaban yang
+            // terputus dikenali di sini — bukan dari video yang patah sesudah
+            // ratusan segmen digabung.
+            if written != range.length {
+                return Err(transient(format!(
+                    "segmen terpotong: {written} dari {} byte",
+                    range.length
+                )));
+            }
         }
         if written == 0 {
             // Segmen kosong hampir selalu jawaban server yang terpotong.
@@ -2830,6 +2886,7 @@ mod tests {
             Some(crate::stream::Segment {
                 url: "https://cdn.test/vod/init.mp4".into(),
                 duration: 0.0,
+                byte_range: None,
             })
         } else {
             None
@@ -2839,6 +2896,7 @@ mod tests {
                 .map(|index| crate::stream::Segment {
                     url: format!("https://cdn.test/vod/seg{index}.ts"),
                     duration: 6.0,
+                    byte_range: None,
                 })
                 .collect(),
             total_duration: 6.0 * segments as f64,
@@ -3005,6 +3063,23 @@ mod tests {
     ///
     /// Mengembalikan base URL server, misalnya `http://127.0.0.1:39211`.
     async fn serve(routes: Vec<(String, String, Vec<u8>)>) -> String {
+        // Mengabaikan Range adalah DEFAULT, bukan kelalaian: seluruh tes
+        // unduhan berkas ditulis terhadap server uji yang seperti itu, dan
+        // membalik defaultnya diam-diam mengubah `accept_ranges` hasil probe
+        // (206 dibaca sebagai "server mendukung Range") sehingga unduhan yang
+        // tadinya satu arus pindah ke jalur chunk. Tes BYTERANGE meminta
+        // server yang patuh lewat [`serve_with`].
+        serve_with(routes, false).await
+    }
+
+    /// Seperti [`serve`], dengan pilihan untuk MENGHORMATI header `Range`
+    /// (206 + `Content-Range`). `honor_range = false` memainkan peran server
+    /// yang mengabaikannya.
+    ///
+    /// Server yang mengabaikan Range itu ada di dunia nyata, dan untuk playlist
+    /// `#EXT-X-BYTERANGE` jawabannya (200 berisi seluruh berkas) harus ditolak —
+    /// bukan disimpan sebagai satu segmen.
+    async fn serve_with(routes: Vec<(String, String, Vec<u8>)>, honor_range: bool) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3032,17 +3107,42 @@ mod tests {
                         None => target.as_str(),
                     };
                     let hit = routes.iter().find(|(route, _, _)| *route == path);
-                    let (status, content_type, body) = match hit {
-                        Some((_, content_type, body)) => {
-                            ("200 OK", content_type.as_str(), body.as_slice())
+                    let requested = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("Range") {
+                            return None;
                         }
-                        None => ("404 Not Found", "text/plain", [].as_slice()),
+                        Some(value.trim().to_string())
+                    });
+                    let (status, content_type, body, content_range) = match hit {
+                        Some((_, content_type, body)) => {
+                            let whole = body.as_slice();
+                            let wanted = if honor_range {
+                                requested
+                                    .as_deref()
+                                    .and_then(|header| byte_range_of(header, whole.len()))
+                            } else {
+                                None
+                            };
+                            match wanted {
+                                Some((start, end)) => (
+                                    "206 Partial Content",
+                                    content_type.as_str(),
+                                    &whole[start..=end],
+                                    Some(format!("bytes {start}-{end}/{}", whole.len())),
+                                ),
+                                None => ("200 OK", content_type.as_str(), whole, None),
+                            }
+                        }
+                        None => ("404 Not Found", "text/plain", [].as_slice(), None),
                     };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
+                    let mut head = format!("HTTP/1.1 {status}\r\n");
+                    head.push_str(&format!("Content-Type: {content_type}\r\n"));
+                    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    if let Some(range) = &content_range {
+                        head.push_str(&format!("Content-Range: {range}\r\n"));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
                     socket.write_all(head.as_bytes()).await.ok();
                     if method != "HEAD" {
                         socket.write_all(body).await.ok();
@@ -3057,6 +3157,20 @@ mod tests {
     /// Satu rute server uji: path, Content-Type, dan body.
     fn route(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
         (path.to_string(), content_type.to_string(), body.to_vec())
+    }
+
+    /// Header `Range: bytes=<awal>-<akhir>` → pasangan inklusif, dipotong ke
+    /// panjang body. `None` kalau headernya tidak ada, rusak, atau tidak bisa
+    /// dipenuhi; server sungguhan membalas 416 untuk yang terakhir, tapi tes
+    /// tidak membutuhkan ketelitian sampai ke sana.
+    fn byte_range_of(header: &str, len: usize) -> Option<(usize, usize)> {
+        let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
+        let start: usize = start.trim().parse().ok()?;
+        let end: usize = end.trim().parse().ok()?;
+        if start > end || start >= len {
+            return None;
+        }
+        Some((start, end.min(len - 1)))
     }
 
     const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
@@ -3075,6 +3189,29 @@ seg1.ts
 seg2.ts
 #EXT-X-ENDLIST
 ";
+
+    /// Playlist `#EXT-X-BYTERANGE`: SATU berkas besar dipotong tiga segmen, dan
+    /// segmen kedua tidak menyebut offset (melanjutkan ujung segmen pertama).
+    const RANGED_PLAYLIST: &[u8] = b"\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@0
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:6
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@10
+movie.ts
+#EXT-X-ENDLIST
+";
+
+    /// Berkas yang dipotong `RANGED_PLAYLIST`. 20 byte, tapi hanya 14 byte
+    /// pertamanya yang disebut playlist — selisih itu yang membuktikan Range
+    /// benar-benar dikirim.
+    const SHARED_BODY: &[u8] = b"AAAABBBBBBCCCCDDDDEEEE";
 
     /// Probe sungguhan (HEAD, lalu GET kalau perlu) terhadap server uji.
     ///
@@ -3325,6 +3462,59 @@ frag1.m4s
             std::fs::read(dir.join(&info.filename)).unwrap(),
             b"INITfrag-nolfrag-satu"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byterange_segments_are_cut_out_of_one_shared_file() {
+        // Bentuk yang umum pada fMP4 dan pada arsip TV: satu berkas besar,
+        // banyak segmen. Tanpa header Range setiap segmen mengunduh seluruh
+        // berkas dan hasil penggabungannya adalah pengulangan 20 byte tiga
+        // kali — berukuran tiga kali lipat dan tidak bisa diputar. Jadi yang
+        // diperiksa bukan "berhasil", tapi isinya.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, RANGED_PLAYLIST),
+            route("/vod/movie.ts", "video/mp2t", SHARED_BODY),
+        ];
+        // Server yang menghormati Range: ini satu-satunya tes yang butuh.
+        let base = serve_with(routes, true).await;
+        let info = probe_url(&format!("{base}/vod/index.m3u8")).await;
+        let dir = work_dir_for_test("rentang");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("stream BYTERANGE berhasil");
+        assert_eq!(info.manifest.expect("manifest").segment_count, 3);
+        let output = dir.join(&info.filename);
+        // AAAA + BBBBBB + CCCC: tiga rentang, berurutan, tanpa byte sisanya.
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCCCC");
+        assert!(!super::stream_work_dir(&output).exists(), "sisa segmen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_range_is_refused_for_shared_segments() {
+        // 200 berisi seluruh berkas BUKAN segmen ini. Menyimpannya diam-diam
+        // menghasilkan berkas berlipat yang terlihat seperti unduhan berhasil,
+        // jadi lebih baik gagal dengan pesan yang menyebut Range.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, RANGED_PLAYLIST),
+            route("/vod/movie.ts", "video/mp2t", SHARED_BODY),
+        ];
+        let base = serve_with(routes, false).await;
+        let info = probe_url(&format!("{base}/vod/index.m3u8")).await;
+        let dir = work_dir_for_test("range-diabaikan");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        let error = result.expect_err("harus ditolak");
+        // Worker mengirim `format!("{error:#}")` ke app.rs, jadi rantai penuh
+        // itulah yang dilihat user.
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan 206"), "{message}");
+        assert!(message.contains("segmen ke-1"), "{message}");
+        // Segmen tidak pernah ditulis, jadi tidak ada sisa yang bisa ikut
+        // tergabung pada percobaan berikutnya.
+        let work = super::stream_work_dir(&dir.join(&info.filename));
+        assert!(!work.join(crate::stream::segment_name(0)).exists(), "sisa");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

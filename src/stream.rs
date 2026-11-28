@@ -200,6 +200,37 @@ pub struct Segment {
     /// URL segmen, sudah absolut (diselesaikan terhadap URL FINAL manifest).
     pub url: String,
     pub duration: f64,
+    /// `#EXT-X-BYTERANGE`: sebagian byte dari URL itu, bukan seluruhnya.
+    ///
+    /// HLS boleh memotong satu berkas besar menjadi banyak segmen, dan ini
+    /// umum pada fMP4. Tanpa rentang ini setiap segmen mengunduh SELURUH
+    /// berkas: hasilnya bukan video rusak biasa, melainkan berkas berukuran
+    /// puluhan kali lipat yang isinya pengulangan.
+    pub byte_range: Option<ByteRange>,
+}
+
+/// Rentang byte satu segmen di dalam berkas yang dipakai bersama.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    /// Byte pertama, inklusif.
+    pub offset: u64,
+    /// Banyaknya byte. Selalu > 0: rentang kosong ditolak saat parse.
+    pub length: u64,
+}
+
+impl ByteRange {
+    /// Nilai header `Range` untuk rentang ini. Batas atasnya inklusif, jadi
+    /// satu byte pertama sebuah berkas adalah `bytes=0-0`.
+    pub fn header_value(&self) -> String {
+        let end = self.offset + self.length.saturating_sub(1);
+        format!("bytes={}-{end}", self.offset)
+    }
+
+    /// Byte pertama SESUDAH rentang ini — dipakai `#EXT-X-BYTERANGE` tanpa
+    /// offset, yang artinya "lanjutkan dari ujung segmen sebelumnya".
+    fn end(&self) -> u64 {
+        self.offset + self.length
+    }
 }
 
 /// Metode enkripsi yang disebut `#EXT-X-KEY`.
@@ -295,6 +326,12 @@ impl MediaPlaylist {
         if !self.keys.is_empty() {
             let methods: Vec<String> = self.keys.iter().map(KeyMethod::describe).collect();
             parts.push(format!("enkripsi {}", methods.join(", ")));
+        }
+        // Beberapa segmen bisa berbagi satu berkas besar dan dibedakan hanya
+        // oleh rentang byte-nya; itu mengubah cara segmen diambil (header
+        // Range wajib), jadi layak terlihat di log.
+        if self.segments.iter().any(|s| s.byte_range.is_some()) {
+            parts.push("segmen berbagi berkas (#EXT-X-BYTERANGE)".to_string());
         }
         if self.discontinuities > 0 {
             parts.push(format!("{} discontinuity", self.discontinuities));
@@ -500,6 +537,10 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
     // State tag yang menunggu baris URI berikutnya.
     let mut pending_variant: Option<Vec<(String, String)>> = None;
     let mut pending_duration: Option<f64> = None;
+    let mut pending_range: Option<(u64, Option<u64>)> = None;
+    // Untuk `#EXT-X-BYTERANGE` tanpa offset: segmen sebelumnya dan ujung
+    // rentangnya, kalau URI-nya sama.
+    let mut previous: Option<(String, ByteRange)> = None;
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -524,11 +565,22 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                          kemungkinan bukan playlist yang wajar"
                     );
                 }
+                let url = resolve(&base, line)?;
+                let byte_range = match pending_range.take() {
+                    Some((length, offset)) => {
+                        Some(resolve_byte_range(length, offset, &url, previous.as_ref())?)
+                    }
+                    None => None,
+                };
+                previous = byte_range.map(|range| (url.clone(), range));
                 segments.push(Segment {
-                    url: resolve(&base, line)?,
+                    url,
                     duration,
+                    byte_range,
                 });
                 total_duration += duration;
+            } else {
+                pending_range = None;
             }
             continue;
         }
@@ -558,6 +610,7 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                 let seconds = raw.trim().parse::<f64>().ok();
                 pending_duration = Some(seconds.filter(is_usable).unwrap_or(0.0));
             }
+            "EXT-X-BYTERANGE" => pending_range = Some(parse_byte_range(value)?),
             "EXT-X-ENDLIST" => ended = true,
             "EXT-X-TARGETDURATION" => {
                 target_duration = value.trim().parse::<f64>().ok().filter(is_usable);
@@ -574,9 +627,20 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                 // ekstensi keluaran.
                 let attrs = parse_attributes(value);
                 if let Some(uri) = attr(&attrs, "URI") {
+                    // Di `#EXT-X-MAP` rentangnya adalah atribut berkutip, dan
+                    // tanpa offset artinya dari byte pertama berkas: tidak ada
+                    // segmen sebelumnya untuk dilanjutkan.
+                    let byte_range = match attr(&attrs, "BYTERANGE") {
+                        Some(text) => {
+                            let (length, offset) = parse_byte_range(text)?;
+                            Some(resolve_byte_range(length, offset, uri, None)?)
+                        }
+                        None => None,
+                    };
                     init_segment = Some(Segment {
                         url: resolve(&base, uri)?,
                         duration: 0.0,
+                        byte_range,
                     });
                 }
             }
@@ -677,6 +741,63 @@ fn parse_key(base: &Url, value: &str) -> Result<Option<KeyMethod>> {
         }
         "SAMPLE-AES" | "SAMPLE-AES-CTR" => Ok(Some(KeyMethod::SampleAes)),
         other => Ok(Some(KeyMethod::Other(other.to_string()))),
+    }
+}
+
+/// `#EXT-X-BYTERANGE:<panjang>[@<offset>]` → `(panjang, offset)`.
+///
+/// Angka yang rusak ditolak, bukan diabaikan: offset yang salah berarti
+/// mengambil byte milik segmen lain, dan itu menghasilkan video yang
+/// terpotong di tempat yang tidak bisa ditebak user.
+fn parse_byte_range(value: &str) -> Result<(u64, Option<u64>)> {
+    let text = value.trim();
+    let (length, offset) = match text.split_once('@') {
+        Some((length, offset)) => (length, Some(offset)),
+        None => (text, None),
+    };
+    let length = range_number(length, text)?;
+    let offset = match offset {
+        Some(offset) => Some(range_number(offset, text)?),
+        None => None,
+    };
+    Ok((length, offset))
+}
+
+/// Satu angka di dalam `#EXT-X-BYTERANGE`. Pesannya menyebut seluruh tag-nya,
+/// karena "bukan angka" saja tidak memberi tahu baris mana yang rusak.
+fn range_number(part: &str, whole: &str) -> Result<u64> {
+    part.trim()
+        .parse::<u64>()
+        .with_context(|| format!("#EXT-X-BYTERANGE bukan angka: {whole}"))
+}
+
+/// Jadikan `#EXT-X-BYTERANGE` rentang byte mutlak.
+///
+/// Offset boleh tidak ditulis; artinya "mulai dari byte sesudah sub-range
+/// segmen sebelumnya" dan hanya sah kalau URI-nya sama dengan URI segmen
+/// sebelumnya (RFC 8216 §4.3.2.2). Menebak untuk URI yang berbeda berarti
+/// mengambil byte dari berkas lain, jadi lebih baik gagal dengan pesan.
+fn resolve_byte_range(
+    length: u64,
+    offset: Option<u64>,
+    url: &str,
+    previous: Option<&(String, ByteRange)>,
+) -> Result<ByteRange> {
+    if length == 0 {
+        bail!("#EXT-X-BYTERANGE dengan panjang 0 tidak bisa diunduh");
+    }
+    if let Some(offset) = offset {
+        return Ok(ByteRange { offset, length });
+    }
+    match previous {
+        Some((previous_url, range)) if previous_url == url => Ok(ByteRange {
+            offset: range.end(),
+            length,
+        }),
+        _ => bail!(
+            "#EXT-X-BYTERANGE tanpa offset hanya sah untuk segmen yang \
+             melanjutkan URI segmen sebelumnya"
+        ),
     }
 }
 
@@ -834,6 +955,17 @@ seg-00003.m4s
             Playlist::Media(playlist) => playlist,
             Playlist::Master(_) => panic!("diharapkan media playlist"),
         }
+    }
+
+    /// Rentang byte untuk assertion: `range(offset, length)`.
+    fn range(offset: u64, length: u64) -> ByteRange {
+        ByteRange { offset, length }
+    }
+
+    /// Parse playlist yang HARUS ditolak, dan kembalikan alasannya.
+    fn rejected(text: &str) -> anyhow::Error {
+        parse_playlist(text, "https://cdn.test/hls/index.m3u8")
+            .expect_err("playlist harus ditolak")
     }
 
     fn master(text: &str) -> MasterPlaylist {
@@ -1303,6 +1435,112 @@ clean-1080p.m3u8
     fn an_empty_master_has_nothing_to_pick() {
         assert!(pick_variant(&[], None).is_none());
         assert!(pick_variant(&[], Some(1000)).is_none());
+    }
+
+    // ── #EXT-X-BYTERANGE ───────────────────────────────────────────────
+
+    /// Satu berkas besar dipotong tiga segmen; yang kedua tanpa offset.
+    const SHARED_FILE: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@0
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:6
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@10
+movie.ts
+#EXT-X-ENDLIST
+";
+
+    #[test]
+    fn byte_ranges_are_absolute_and_can_continue_from_the_previous_one() {
+        let playlist = media(SHARED_FILE);
+        let ranges: Vec<ByteRange> = playlist
+            .segments
+            .iter()
+            .map(|segment| segment.byte_range.expect("ada rentang"))
+            .collect();
+        // Offset eksplisit, lalu lanjutan tanpa offset (0 + 4), lalu eksplisit
+        // lagi. Angka-angka ini yang jadi header Range, jadi salah satu byte
+        // berarti segmen kehilangan awal atau memakan ujung tetangganya.
+        assert_eq!(ranges[0], range(0, 4));
+        assert_eq!(ranges[1], range(4, 6));
+        assert_eq!(ranges[2], range(10, 4));
+        // Ketiga segmen menunjuk URL yang SAMA — itulah sebabnya rentangnya
+        // wajib dikirim; tanpa itu berkasnya diunduh tiga kali penuh.
+        for segment in &playlist.segments {
+            assert!(segment.url.ends_with("movie.ts"), "{}", segment.url);
+        }
+    }
+
+    #[test]
+    fn the_range_header_is_inclusive_on_both_ends() {
+        let satu = range(0, 1);
+        assert_eq!(satu.header_value(), "bytes=0-0");
+        let tengah = range(4, 6);
+        assert_eq!(tengah.header_value(), "bytes=4-9");
+    }
+
+    #[test]
+    fn a_range_without_offset_needs_the_same_uri_before_it() {
+        let text = "\
+#EXTM3U
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@0
+a.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:6
+b.ts
+";
+        let error = rejected(text);
+        assert!(error.to_string().contains("BYTERANGE"), "{error:#}");
+    }
+
+    #[test]
+    fn the_first_segment_has_nothing_to_continue_from() {
+        let text = "#EXTM3U\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:4\na.ts\n";
+        let error = rejected(text);
+        assert!(error.to_string().contains("BYTERANGE"), "{error:#}");
+    }
+
+    #[test]
+    fn a_broken_range_is_refused_instead_of_guessed() {
+        // Setiap nilai ini pernah muncul di playlist rusak. Menebak angka
+        // berarti mengambil byte milik segmen lain dan menghasilkan video yang
+        // patah di tempat yang tidak bisa ditebak user.
+        for value in ["abc", "4@", "@10", "0", "-4", "4@abc"] {
+            let text = format!("#EXTM3U\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:{value}\na.ts\n");
+            let error = rejected(&text);
+            assert!(error.to_string().contains("BYTERANGE"), "{value}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn the_init_segment_can_carry_its_own_range() {
+        let text = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"movie.mp4\",BYTERANGE=\"800@0\"
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@800
+movie.mp4
+#EXT-X-ENDLIST
+";
+        let playlist = media(text);
+        let init = playlist.init_segment.expect("ada init segment");
+        assert_eq!(init.byte_range, Some(range(0, 800)));
+        assert_eq!(playlist.segments[0].byte_range, Some(range(800, 4)));
+    }
+
+    #[test]
+    fn the_summary_says_when_segments_share_a_file() {
+        // Perubahan cara ambil (header Range wajib) harus terlihat di log.
+        let detail = media(SHARED_FILE).describe();
+        assert!(detail.contains("#EXT-X-BYTERANGE"), "{detail}");
+        assert!(!media(MEDIA).describe().contains("BYTERANGE"));
     }
 
     // ── ringkasan & alasan penolakan ───────────────────────────────────
