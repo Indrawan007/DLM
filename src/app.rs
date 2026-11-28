@@ -494,7 +494,10 @@ impl App {
         // berpengaruh sama sekali, dan user yang memasang batas berhak tahu
         // bahwa permintaannya diterima walau tidak ada tangga kualitas.
         if let Some(limit) = max_bandwidth {
-            diag::log(format!("🎚️  Batas bitrate diminta user: {} kbps", limit / 1000));
+            diag::log(format!(
+                "🎚️  Batas bitrate diminta user: {} kbps",
+                limit / 1000
+            ));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
@@ -1734,7 +1737,7 @@ pub fn format_speed(bps: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
+        ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
         remove_part_files, unique_filename, DownloadTask, Status,
     };
     use std::fs;

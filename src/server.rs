@@ -335,8 +335,8 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request, MAX_LINE,
-        MAX_URL,
+        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request,
+        MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
@@ -591,7 +591,11 @@ mod tests {
         };
         assert_eq!(ceiling, Some(1_500_000));
         // URL polos (dialog, clipboard, `dlm <url>`) tidak membawa batas.
-        assert_eq!(request("https://cdn.test/v.m3u8").max_bandwidth, None);
+        let polos = match request("https://cdn.test/v.m3u8") {
+            ParsedLine::Valid(req) => req.max_bandwidth,
+            other => panic!("URL polos harus valid: {other:?}"),
+        };
+        assert_eq!(polos, None);
     }
 
     #[test]
@@ -609,9 +613,8 @@ mod tests {
 
     #[test]
     fn the_bandwidth_ceiling_has_an_upper_bound() {
-        let pas = format!(
-            r#"{{"url":"https://cdn.test/f.iso","max_bandwidth":{MAX_BANDWIDTH_LIMIT}}}"#
-        );
+        let pas =
+            format!(r#"{{"url":"https://cdn.test/f.iso","max_bandwidth":{MAX_BANDWIDTH_LIMIT}}}"#);
         let ceiling = match parse_request(&pas) {
             ParsedLine::Valid(request) => request.max_bandwidth,
             other => panic!("batas atas harus diterima: {other:?}"),

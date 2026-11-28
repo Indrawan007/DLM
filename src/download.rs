@@ -529,6 +529,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                     {
@@ -555,6 +556,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                 }
@@ -569,6 +571,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                 }
@@ -584,6 +587,7 @@ impl Downloader {
         fallback_from_query: bool,
         referer: Option<&str>,
         cookie: Option<&Cookie>,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
         // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
@@ -3549,7 +3553,7 @@ frag1.m4s
         let base = serve(routes).await;
         // 1 Mbps: cukup untuk 640x360 (800 kbps), tidak untuk 720p (2,8 Mbps).
         let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1_000_000)).await;
-        let manifest = info.manifest.expect("manifest");
+        let manifest = info.manifest.as_ref().expect("manifest");
         let chosen = &manifest.playlist_url;
         assert!(chosen.ends_with("/hls/low.m3u8"), "{chosen}");
         assert_eq!(manifest.segment_count, 1);
@@ -3579,7 +3583,7 @@ frag1.m4s
         ];
         let base = serve(routes).await;
         let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1)).await;
-        let manifest = info.manifest.expect("manifest");
+        let manifest = info.manifest.as_ref().expect("manifest");
         assert_eq!(manifest.quality.as_deref(), Some("640x360 @ 800 kbps"));
         assert_eq!(manifest.segment_count, 1);
         assert_eq!(manifest.blocker(), None);
