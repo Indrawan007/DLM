@@ -1,12 +1,15 @@
 # Rencana teknis: fitur "Download Video" ala IDM
 
-> **Status:** M1 (Fase 1) **sudah diimplementasikan** dan dicatat sebagai `0.12.0`
-> di `CHANGELOG.md`. Fase 2 dan Fase 3 masih berupa usulan — belum ada kodenya.
-> **Versi DLM yang dibahas:** `0.12.0` (lihat `Cargo.toml`); bagian Fase 2/3 di
+> **Status:** M1 (Fase 1) **sudah diimplementasikan** sebagai `0.12.0`, dan M2
+> (Fase 2 — deteksi stream HLS/DASH) **sudah diimplementasikan** sebagai
+> `0.13.0`; keduanya dicatat di `CHANGELOG.md`. Fase 3 masih berupa usulan —
+> belum ada kodenya, dan keputusan Opsi A/B (§6) masih ditunda.
+> **Versi DLM yang dibahas:** `0.13.0` (lihat `Cargo.toml`); bagian Fase 3 di
 > bawah masih ditulis terhadap kondisi `0.11.0`.
-> Penyimpangan dari rencana saat M1 dikerjakan dicatat di
-> [§4.6](#46-penyimpangan-dari-rencana-saat-implementasi) — rencananya sendiri
-> sengaja tidak ditulis ulang, supaya alasan tiap perubahan tetap terlihat.
+> Penyimpangan dari rencana dicatat apa adanya, bukan dengan menulis ulang
+> rencananya: M1 di [§4.6](#46-penyimpangan-dari-rencana-saat-implementasi),
+> M2 di [§5.5](#55-penyimpangan-dari-rencana-saat-implementasi) — supaya
+> alasan tiap perubahan tetap terlihat.
 
 Dokumen ini menjawab satu pertanyaan: *mungkinkah DLM punya tombol "Download this
 video" yang muncul di atas player, seperti IDM?* Jawabannya **mungkin**, dan
@@ -391,6 +394,39 @@ stream sebagai "terdeteksi saja".**
 | Rust | **nol** |
 
 Estimasi: **2–4 hari kerja.**
+
+### 5.5 Penyimpangan dari rencana saat implementasi
+
+M2 sudah dikerjakan. Ukurannya: `sniffer.js` **919 baris** (perkiraan §5.4:
+250–350) dan `popup.html` + `popup.js` **771 baris** (perkiraan: 200–300),
+dengan **nol baris Rust** sesuai perkiraan. Melesetnya bukan karena listener
+`webRequest`-nya besar — itu cuma beberapa puluh baris — melainkan karena dua
+parser (playlist HLS dan ringkasan MPD), semua batas state, dan pemulihan dari
+`storage.session` ikut hidup di berkas yang sama. Rencananya mengira "deteksi"
+berarti mengenali URL; yang ternyata dibutuhkan adalah mengenali URL **lalu
+membaca isinya**, karena tanpa itu panel tidak bisa membedakan VOD dari live
+atau stream biasa dari yang ber-DRM.
+
+Yang berubah dari rencana:
+
+| Rencana | Yang dikerjakan | Alasan |
+| --- | --- | --- |
+| `types: ["media", "xmlhttprequest", "other"]` + bersihkan state pada `webNavigation.onCompleted` | `types` ditambah `"main_frame"`, dan navigasi utama itulah yang membersihkan state tab. `webNavigation` tidak dipakai | Sinyal "halaman berganti" sudah tersedia gratis di `onResponseStarted`; memakai `webNavigation` berarti menambah satu permission lagi untuk informasi yang sama. |
+| Popup berisi daftar stream **dan tombol "Kirim ke DLM"** | Panel melaporkan + menyalin URL manifest, tanpa tombol kirim untuk stream | §5.3 sendiri sudah memberi pilihan ini: selama Fase 3 belum ada, mengirim `.m3u8` hanya menyimpan berkas teks berisi playlist. Tombol kirim tetap ada, tapi hanya untuk video berkas langsung. |
+| Popup sebagai berkas baru, jalur toolbar M1 tidak disebut | `default_popup` dipasang dan handler `action.onClicked` **dihapus**; kemampuan "kirim video tab aktif" pindah ke tombol di panel | Sesudah `default_popup` ada, browser tidak pernah memicu `onClicked` lagi — mempertahankannya berarti meninggalkan satu jalur mati yang terlihat hidup. Di panel, user juga melihat dulu apa yang akan dikirim. |
+| Panel mendaftar **stream** saja | Panel mendaftar semua media yang terlihat di jaringan, dan berkas biasa (`video/mp4`, `audio/mpeg`) justru **diberi tombol kirim** | §5.3 hanya memikirkan manifest. Padahal respons `video/mp4` di jaringan adalah jalur Fase 1 yang sudah didukung penuh, dan inilah satu-satunya cara mengirim video yang tombol overlay-nya tertutup elemen halaman atau yang berada di dalam iframe — tanpa perlu menebak dari DOM. Konsekuensinya catatan "belum didukung" dipasang per jenis, bukan di atas seluruh daftar, dan tombol kirim pada berkas biasa ikut disembunyikan kalau jumlahnya lebih dari 4 dalam satu tab — segmen DASH dikirim sebagai `video/mp4` dan sering tanpa ekstensi, jadi yang datang berbondong hampir pasti potongan stream, bukan video utuh. |
+| `fetch()` manifest untuk membedakan master vs media | Tetap, tapi ditambah batas 512 KB yang dijaga **selama** body dibaca, timeout 8 detik, dan URL relatif diselesaikan terhadap `response.url` | `fetch` tanpa batas adalah cara satu URL nakal memaksa alokasi tak terbatas — alasan yang sama dengan `BufReader::take` di `src/server.rs`. Dan sesudah redirect, URI relatif di dalam manifest harus diselesaikan terhadap lokasi manifest final, bukan URL asal. |
+| Tabel klasifikasi §5.2: `video/mp2t`/`.ts`/`.m4s` = segmen, `video/mp4` = progresif | Segmen diperiksa **sebelum** aturan `video/*`, plus penyaring Content-Type non-media sebelum tebakan ekstensi | `video/mp2t` juga diawali `video/`, jadi aturan "progresif" yang diletakkan lebih dulu menamai tiap segmen sebagai berkas tersendiri: panel penuh "video" dan hitung segmennya nol. Ini bug nyata yang ketahuan dari tes, bukan dari membaca kode. `.ts` juga ekstensi TypeScript, dan `application/dash+xml` mengandung "xml" — dua arah jebakan yang saling meniadakan. |
+| DASH: cukup terdeteksi sebagai `.mpd` | Ditambah ringkasan MPD dangkal (static/dynamic, jumlah `Representation`, `SegmentTemplate`, `ContentProtection`, durasi ISO 8601) tanpa parser XML | Menandai kemungkinan DRM dan membedakan live/VOD lebih berguna bagi user daripada struktur lengkapnya. `DOMParser` tidak tersedia di service worker MV3, dan detail yang lebih dalam baru terpakai di Fase 3 (yang praktis selalu butuh ffmpeg untuk DASH). |
+| "Simpan di `chrome.storage.session`" tanpa angka | Batas eksplisit: 20 stream per tab, 40 tab, 24 variant per master; segmen **dihitung**, tidak disimpan; badge hanya diperbarui saat jumlah stream berubah | §5.2 menyebut "tumbuh tak terbatas" sebagai risiko tanpa menyebut angkanya. Satu film berisi ribuan segmen: menyimpan URL-nya tidak berguna, dan memperbarui badge untuk tiap segmen hanya membebani browser tanpa mengubah apa pun yang terlihat. |
+| §10 merencanakan tes manual untuk Fase 2 | Ditambah `tests/sniffer_logic_test.js` (249 assertion) + langkah CI baru, termasuk uji berpasangan dengan kalimat yang ditampilkan `popup.js` | Deteksi tidak punya compiler yang menolaknya. Salah urutan di `classify` atau salah baca master/media playlist baru ketahuan saat user melihat panel yang isinya keliru — dan itu persis kelas bug yang lolos review kode. Tesnya juga mengunci dua kebijakan: `storage.local` tidak pernah disentuh, dan tidak ada kata "cookie" yang ikut tertulis ke session. |
+| Tidak direncanakan | `tests/extension_files_check.sh` kini membaca target `importScripts()` dari service worker MV3, memeriksa keberadaan `default_popup`, dan melarang `innerHTML` di `popup.js` | MV3 hanya boleh menyebut satu berkas di manifest, jadi paritas Chrome/Firefox tidak bisa diperiksa dari manifest saja. Dan panel merender URL + judul dari lalu lintas jaringan: menyisipkannya sebagai HTML berarti memberi halaman jalan menyuntik markup ke dokumen ekstensi. |
+
+Yang **tidak** berubah dari rencana: tidak ada dependensi baru, **nol baris
+Rust**, tidak ada perubahan skema DB maupun config, `webRequest` tetap
+observasional (tidak ada `webRequestBlocking`, tidak ada request yang ditahan),
+cookie tidak pernah ditulis ke disk atau ke log, dan deteksi tidak pernah
+memicu unduhan dengan sendirinya.
 
 ---
 
@@ -799,18 +835,19 @@ Butuh keputusan sebelum M3 dimulai (M1 bisa jalan tanpa menjawab apa pun):
 
 ## Lampiran: peta berkas yang berubah per fase
 
-Kolom **F1 sudah dikerjakan** (rilis `0.12.0`); ✔ = selesai, dan catatan
-penyimpangannya ada di §4.6. Kolom F2/F3 masih rencana.
+Kolom **F1 dan F2 sudah dikerjakan** (rilis `0.12.0` dan `0.13.0`); ✔ =
+selesai, dan catatan penyimpangannya ada di §4.6 (F1) serta §5.5 (F2). Kolom F3
+masih rencana.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |
-| `browser/extension/manifest.json` | ✔ ✏️ | ✏️ | — |
-| `browser/extension/manifest.firefox.json` | ✔ ✏️ | ✏️ | — |
-| `browser/extension/content.js` | ✔ ➕ | ✏️ | — |
+| `browser/extension/manifest.json` | ✔ ✏️ | ✔ ✏️ | — |
+| `browser/extension/manifest.firefox.json` | ✔ ✏️ | ✔ ✏️ | — |
+| `browser/extension/content.js` | ✔ ➕ | ✔ ✏️ | — |
 | ~~`browser/extension/overlay.css`~~ | ✔ dibatalkan (§4.6) | — | — |
-| `browser/extension/background.js` | ✔ ✏️ | ✏️ | — |
-| `browser/extension/sniffer.js` | — | ➕ | — |
-| `browser/extension/popup.html` + `popup.js` | — | ➕ | ✏️ |
+| `browser/extension/background.js` | ✔ ✏️ | ✔ ✏️ | — |
+| `browser/extension/sniffer.js` | — | ✔ ➕ | — |
+| `browser/extension/popup.html` + `popup.js` | — | ✔ ➕ | ✏️ |
 | `browser/dlm-host.py` | ✔ ✏️ | — | ✏️ |
 | `src/server.rs` | ✔ ✏️ | — | ✏️ |
 | `src/download.rs` | ✔ ✏️ | — | ✏️ |
@@ -822,10 +859,11 @@ penyimpangannya ada di §4.6. Kolom F2/F3 masih rencana.
 | `src/diag.rs` | — | — | ✏️ |
 | `install.sh` | — | — | ✏️ |
 | `packaging/PKGBUILD` (+ jalankan `make-aur.sh`) | — | — | ✏️ |
-| `.github/workflows/ci.yml` | ✔ ✏️ | ✏️ | ✏️ |
+| `.github/workflows/ci.yml` | ✔ ✏️ | ✔ ✏️ | ✏️ |
 | `tests/dlm_host_test.py`, `tests/mock_dlm_server.py` | ✔ ✏️ | — | ✏️ |
-| `tests/extension_files_check.sh` | ✔ ➕ (tidak direncanakan) | ✏️ | ✏️ |
+| `tests/extension_files_check.sh` | ✔ ➕ (tidak direncanakan) | ✔ ✏️ | ✏️ |
 | `tests/extension_logic_test.js` | ✔ ➕ (tidak direncanakan) | — | — |
-| `README.md`, `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock` | ✔ ✏️ | ✏️ | ✏️ |
+| `tests/sniffer_logic_test.js` | — | ✔ ➕ (tidak direncanakan) | ✏️ |
+| `README.md`, `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock` | ✔ ✏️ | ✔ ✏️ | ✏️ |
 
 Keterangan: ➕ berkas baru, ✏️ diubah, — tidak tersentuh, ✔ sudah dikerjakan.

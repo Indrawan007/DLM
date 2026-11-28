@@ -237,7 +237,9 @@ membuat link dari situs dengan hotlink protection tidak langsung kena `403`.
 Buka halaman yang memutar video berupa **berkas langsung** (`.mp4`, `.webm`,
 dst.) — tombol `⬇ Download with DLM` muncul di sudut kanan atas player, dan
 satu klik mengirimnya ke antrian. Jalur alternatif: klik ikon DLM di toolbar
-browser.
+browser, yang membuka [panel](#stream-hlsdash-panel) — di sana video berkas
+langsung yang terdeteksi bisa dikirim dengan satu tombol, sekaligus melihat
+stream apa yang terekam di tab itu.
 
 Tombolnya hanya penanda, bukan pemicu otomatis: **tidak ada yang diunduh
 sebelum Anda klik**. Deteksi boleh otomatis, unduh tidak — sama seperti
@@ -258,15 +260,16 @@ perlu tombol unduh. Maksimal 4 tombol per halaman.
 
 | Jenis | Kenapa |
 | --- | --- |
-| Stream `blob:` / MSE (HLS `.m3u8`, DASH `.mpd`) | URL blob hanya berarti di dalam proses browser; diunduh dari luar tidak bisa. Ini yang dipakai mayoritas situs streaming besar. |
-| Video ber-DRM (Widevine, PlayReady) | Kunci dekripsinya tidak pernah diekspos ke halaman. Bukan keterbatasan DLM — IDM juga tidak bisa. |
+| Stream `blob:` / MSE (HLS `.m3u8`, DASH `.mpd`) | URL blob hanya berarti di dalam proses browser; diunduh dari luar tidak bisa. Ini yang dipakai mayoritas situs streaming besar. Sejak 0.13.0 manifest-nya **terdeteksi** dan dilaporkan di panel, tapi belum bisa diunduh — lihat [Stream HLS/DASH](#stream-hlsdash-panel). |
+| Video ber-DRM (Widevine, PlayReady) | Kunci dekripsinya tidak pernah diekspos ke halaman. Bukan keterbatasan DLM — IDM juga tidak bisa. Panel menandai stream yang membawa `ContentProtection` atau metode kunci non-`AES-128` supaya tidak ada harapan yang keliru. |
 
-Keduanya butuh pekerjaan di sisi aplikasi (sniffing `webRequest`, downloader
-segmen, dan muxing), bukan di sisi ekstensi. Rencananya terpetakan per fase di
+Sisanya butuh pekerjaan di sisi aplikasi (downloader segmen dan muxing), bukan
+di sisi ekstensi. Rencananya terpetakan per fase di
 [`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md).
 
-**Mematikan deteksi.** Preferensi disimpan di `chrome.storage.sync` dengan kunci
-`dlmVideoSettings`:
+**Mematikan deteksi.** Paling gampang lewat panel: klik ikon DLM → *Matikan
+deteksi di situs ini*. Preferensinya disimpan di `chrome.storage.sync` dengan
+kunci `dlmVideoSettings`, jadi bisa juga diubah langsung:
 
 ```js
 // lewat DevTools halaman ekstensi (chrome://extensions → "service worker")
@@ -278,7 +281,66 @@ chrome.storage.sync.set({ dlmVideoSettings: {
 }});
 ```
 
-Nilainya dibaca ulang saat itu juga tanpa perlu memuat ulang halaman.
+Nilainya dibaca ulang saat itu juga tanpa perlu memuat ulang halaman. Sakelar
+di panel menulis ke kunci yang sama, dan `minDurationSecs` / `minWidthPx` yang
+tidak ditampilkan panel tetap ikut tersimpan — panel hanya mengubah
+`disabledSites`.
+
+### Stream HLS/DASH (panel)
+
+Klik ikon DLM di toolbar browser. Panelnya memisahkan dua jalur deteksi, karena
+yang dilihatnya beda:
+
+- **Video di halaman** — `<video>` yang sumbernya berkas http(s) langsung,
+  ditemukan di DOM halaman. Ini jalur tombol overlay; di panel ada tombol
+  *Kirim ke DLM*-nya.
+- **Media di jaringan** — yang terlihat lewat `webRequest`, yaitu manifest HLS
+  (`.m3u8`) / DASH (`.mpd`) lengkap dengan ringkasannya (jumlah segmen, durasi,
+  VOD atau live, kualitas di master playlist, metode enkripsi, tanda kemungkinan
+  ber-DRM), **dan** berkas media biasa (`video/mp4`, `audio/mpeg`) yang
+  diminta halaman. Berkas biasa itu bisa langsung dikirim ke DLM — berguna
+  untuk player yang tombol overlay-nya tertutup elemen halaman atau video di
+  dalam iframe.
+
+**Manifest stream belum bisa diunduh, dan panel sengaja tidak menawarkannya.**
+DLM belum punya downloader segmen maupun muxer, jadi mengirim `.m3u8` ke antrian
+hanya akan menyimpan berkas TEKS berisi playlist. Yang tersedia untuk stream:
+menyalin URL manifest. Downloader segmennya adalah Fase 3 di
+[`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md).
+Catatan "belum didukung" itu hanya dipasang kalau daftar memang memuat manifest
+— mengklaim ketidakmampuan di atas berkas `.mp4` yang justru bisa diunduh sama
+menyesatkannya dengan menjanjikan unduhan yang gagal.
+
+Sebaliknya, tombol kirim pada berkas biasa juga tidak selalu dipasang. DASH
+mengirim tiap segmen sebagai `video/mp4` dan URL-nya sering tanpa ekstensi, jadi
+potongan seperti itu sampai di panel sebagai "berkas". Kalau lebih dari 4 berkas
+media terlihat dalam satu tab, tombol kirim disembunyikan dan alasannya
+dijelaskan — mengunduh satu potongan hanya menghasilkan beberapa detik video.
+
+Cara kerjanya: `webRequest.onResponseStarted` **diamati** (tidak ada yang
+diblokir atau diubah — `webRequestBlocking` memang tidak tersedia untuk
+ekstensi MV3 biasa), lalu manifest-nya dibaca sendiri oleh ekstensi untuk
+membedakan master playlist dari media playlist. Konsekuensi yang perlu
+diketahui:
+
+- Membaca manifest berarti **satu request tambahan per manifest** ke server
+  situs itu, dikirim dengan cookie origin-nya (`credentials: "include"`) karena
+  banyak situs menolak melayani manifest tanpa sesi login.
+- Permission **`webRequest`** diminta sejak 0.13.0, jadi browser akan
+  menampilkan persetujuan baru saat ekstensi diperbarui. `<all_urls>` memang
+  sudah diminta untuk cookie.
+- Daftar stream **tidak pernah ditulis ke disk**: state disimpan di
+  `chrome.storage.session` (hilang saat sesi browser berakhir) supaya service
+  worker MV3 yang dimatikan browser bisa memulihkannya. Jejak tontonan di
+  profil Anda sama tidak diinginkannya dengan cookie di `downloads.db`. Di
+  browser tanpa `storage.session` (Firefox < 101), daftar itu hanya hidup di
+  memori dan hilang saat halaman background dimuat ulang — panel memberitahu
+  kalau ini yang terjadi.
+- Daftar dibuang saat tab ditutup atau saat tab berpindah halaman, dan
+  dibatasi 20 stream per tab. Segmen tidak disimpan, hanya dihitung: satu film
+  berisi ribuan segmen dan URL-nya tidak berguna bagi Anda.
+- Stream dari situs yang dikecualikan (`disabledSites`) tidak dicatat sama
+  sekali, dan deteksi bisa dimatikan seluruhnya lewat `enabled: false`.
 
 ### Cookie (situs yang butuh login)
 
@@ -315,10 +377,13 @@ semua download browser" di `background.js` masih berupa komentar, dan meminta
 hak yang tidak dipakai hanya memperbesar permukaan serangan. Sejak 0.12.0
 ekstensi juga meminta `storage` untuk menyimpan preferensi deteksi video
 (`dlmVideoSettings`); permission ini tidak memicu peringatan browser, dan
-`<all_urls>` memang sudah diminta untuk cookie. Browser akan menampilkan peringatan permission baru saat
-ekstensi diperbarui — itu memang konsekuensi fitur ini. Kalau Anda tidak
-membutuhkannya, hapus `"cookies"` dan `"<all_urls>"` dari manifest: pengambilan
-cookie gagal dengan anggun dan unduhan tetap jalan seperti sebelumnya.
+`<all_urls>` memang sudah diminta untuk cookie. Sejak 0.13.0 ada satu lagi,
+`webRequest`, untuk [deteksi stream](#stream-hlsdash-panel) — dan inilah yang
+memunculkan persetujuan baru di browser saat ekstensi diperbarui. Hak itu
+dipakai untuk menonton saja: tidak ada request yang diblokir, diubah, atau
+ditahan. Kalau Anda tidak membutuhkan cookie, hapus `"cookies"` dan
+`"<all_urls>"` dari manifest: pengambilan cookie gagal dengan anggun dan
+unduhan tetap jalan seperti sebelumnya.
 
 Cookie yang cacat dibuang satu per satu, bukan membuat seluruh request ditolak:
 bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
@@ -406,6 +471,7 @@ dicatat di log `[l]` dan DLM tetap jalan.
 cargo test -- --test-threads=1       # unit test Rust
 python3 tests/dlm_host_test.py       # uji end-to-end native messaging host
 node tests/extension_logic_test.js   # logika murni ekstensi (batas byte, kontrol)
+node tests/sniffer_logic_test.js     # deteksi stream HLS/DASH + ringkasan panel
 bash tests/extension_files_check.sh  # berkas & konsistensi manifest ekstensi
 bash tests/version_check.sh          # versi seragam di semua tempat
 ```
@@ -422,9 +488,11 @@ merapikan format lalu meng-commit hasilnya balik ke branch.
 CI (`.github/workflows/ci.yml`) menjalankan `cargo fmt --check`,
 `cargo test`, `cargo clippy -D warnings`, build release, pemeriksaan
 integrasi browser (Python compile + E2E native host, `node --check` untuk
-**semua** berkas JS lewat glob, konsistensi kedua manifest, uji logika murni
-ekstensi, validasi JSON manifest, dan `bash -n` untuk skrip shell), serta
-`tests/version_check.sh` untuk konsistensi versi.
+**semua** berkas JS lewat glob, konsistensi kedua manifest termasuk target
+`importScripts()` di sisi MV3, uji logika murni ekstensi, uji pengendus stream
+dan panel, larangan `innerHTML` di `popup.js`, validasi JSON manifest, dan
+`bash -n` untuk skrip shell), serta `tests/version_check.sh` untuk konsistensi
+versi.
 
 Laporan lengkap tiap run diposting sebagai komentar commit dan diunggah
 sebagai artifact `rust-check-report`; kalau fmt gagal, potongan diff-nya

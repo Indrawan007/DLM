@@ -146,6 +146,12 @@ jobs:
       - name: Uji logika murni ekstensi browser
         run: node tests/extension_logic_test.js
 
+      # Deteksi stream (Fase 2) tidak punya compiler yang menolaknya: salah
+      # urutan di classify() atau salah baca master/media playlist baru
+      # ketahuan saat user melihat panel yang isinya keliru.
+      - name: Uji pengendus stream HLS/DASH + panel
+        run: node tests/sniffer_logic_test.js
+
       - name: Manifest & native host JSON valid
         run: |
           for f in browser/extension/manifest.json \

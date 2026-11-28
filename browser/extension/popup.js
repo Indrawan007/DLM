@@ -1,0 +1,686 @@
+// DLM Download Manager — panel stream (popup)
+//
+// Menampilkan apa yang terdeteksi di tab aktif dan menjadi satu-satunya tempat
+// mengatur deteksi. Dua golongan ditampilkan terpisah, karena statusnya beda:
+//
+//   - Video berkas langsung → SUDAH bisa dikirim ke DLM (Fase 1).
+//   - Stream HLS/DASH       → baru TERDETEKSI (Fase 2). DLM belum punya
+//                             downloader segmen maupun muxer, jadi tidak ada
+//                             tombol unduh di sini. Menawarkan tombol yang
+//                             menghasilkan berkas teks berisi playlist jauh
+//                             lebih menyesatkan daripada berkata terus terang.
+//
+// Keamanan render: URL, judul, dan Content-Type yang ditampilkan di sini
+// berasal dari lalu lintas jaringan, yaitu masukan yang tidak tepercaya.
+// Semuanya masuk lewat `textContent` / `createElement`, tidak pernah
+// `innerHTML` — menyisipkannya sebagai HTML akan memberi halaman jalan
+// menyuntik markup ke dokumen ekstensi.
+
+"use strict";
+
+// Jenis pesan. String yang sama ditulis di sniffer.js dan content.js; panel
+// sengaja tidak memuat kedua berkas itu, karena memuat sniffer.js di sini akan
+// mendaftarkan listener webRequest kedua di konteks panel.
+const QUERY_STREAMS = "dlm-streams-query";
+const RELOAD_STREAMS = "dlm-streams-reload";
+const VIDEO_MESSAGE = "dlm-video";
+const VIDEO_QUERY = "dlm-video-query";
+const SETTINGS_KEY = "dlmVideoSettings";
+
+const DEFAULT_SETTINGS = {
+    enabled: true,
+    minWidthPx: 200,
+    minDurationSecs: 10,
+    disabledSites: []
+};
+
+// Nilai bawaan yang sama dengan `DEFAULTS` di content.js dan dijepit dengan
+// aturan yang sama. Dibuat lewat fungsi, bukan objek bersama: `disabledSites`
+// adalah array, dan salinan dangkal akan membuat state panel berbagi array
+// dengan konstanta ini.
+function defaultSettings() {
+    return {
+        enabled: DEFAULT_SETTINGS.enabled,
+        minWidthPx: DEFAULT_SETTINGS.minWidthPx,
+        minDurationSecs: DEFAULT_SETTINGS.minDurationSecs,
+        disabledSites: DEFAULT_SETTINGS.disabledSites.slice()
+    };
+}
+
+const state = {
+    tab: null,
+    host: "",
+    direct: null,
+    directError: "",
+    streams: null,
+    segments: 0,
+    hasSessionStorage: true,
+    settings: defaultSettings()
+};
+
+document.addEventListener("DOMContentLoaded", init);
+
+function init() {
+    try {
+        chrome.tabs.query({ active: true, currentWindow: true }, (found) => {
+            if (chrome.runtime.lastError || !found || !found.length) {
+                renderAll();
+                return;
+            }
+            state.tab = found[0];
+            state.host = hostOf(state.tab.url);
+            const hostNode = document.getElementById("host");
+            hostNode.textContent = state.host || "tab ini";
+            hostNode.title = state.tab.url || "";
+            loadDirectVideo();
+            loadStreams();
+            loadSettings();
+        });
+    } catch (error) {
+        renderAll();
+    }
+    renderAll();
+}
+
+function hostOf(url) {
+    try {
+        return new URL(url).hostname.toLowerCase();
+    } catch (error) {
+        return "";
+    }
+}
+
+// ── ambil data ─────────────────────────────────────────────────────────────
+
+function loadDirectVideo() {
+    if (!state.tab || typeof state.tab.id !== "number") {
+        state.directError = "Tab tidak dikenal.";
+        renderDirect();
+        return;
+    }
+    try {
+        chrome.tabs.sendMessage(state.tab.id, { type: VIDEO_QUERY }, (response) => {
+            if (chrome.runtime.lastError) {
+                // Halaman yang tidak bisa disuntik content script: chrome://,
+                // Chrome Web Store, penampil PDF, tab kosong.
+                state.directError = "Halaman ini tidak bisa diperiksa (halaman browser atau tanpa konten web).";
+            } else if (!response || !response.url) {
+                state.directError = "Tidak ada video berkas langsung. Sumbernya mungkin stream (lihat di bawah).";
+            } else {
+                state.direct = response;
+            }
+            renderDirect();
+        });
+    } catch (error) {
+        state.directError = "Gagal bertanya ke halaman: " + messageOf(error);
+        renderDirect();
+    }
+}
+
+function loadStreams() {
+    try {
+        chrome.runtime.sendMessage(
+            { type: QUERY_STREAMS, tabId: state.tab ? state.tab.id : null },
+            (response) => {
+                if (chrome.runtime.lastError || !response) {
+                    state.streams = [];
+                    state.segments = 0;
+                } else {
+                    state.streams = Array.isArray(response.streams) ? response.streams : [];
+                    state.segments = Number(response.segments) || 0;
+                    state.hasSessionStorage = response.sessionStorage !== false;
+                }
+                renderStreams();
+                renderSettings();
+            }
+        );
+    } catch (error) {
+        state.streams = [];
+        renderStreams();
+    }
+}
+
+function loadSettings() {
+    if (!chrome.storage || !chrome.storage.sync) {
+        renderSettings();
+        return;
+    }
+    try {
+        chrome.storage.sync.get(SETTINGS_KEY, (stored) => {
+            if (!chrome.runtime.lastError && stored && stored[SETTINGS_KEY]) {
+                state.settings = normalizeSettings(stored[SETTINGS_KEY]);
+            }
+            renderSettings();
+        });
+    } catch (error) {
+        renderSettings();
+    }
+}
+
+// Nilai storage tetap diperlakukan sebagai masukan: dijepit ke rentang wajar,
+// mengikuti pola Config::sanitize di src/config.rs.
+//
+// Panel hanya mengubah `disabledSites`, tapi seluruh objek ditulis balik apa
+// adanya — `minDurationSecs` dan `minWidthPx` dipakai content.js dan tidak
+// boleh hilang hanya karena panel tidak menampilkannya.
+function normalizeSettings(value) {
+    const source = value && typeof value === "object" ? value : {};
+    const duration = Number(source.minDurationSecs);
+    const width = Number(source.minWidthPx);
+    const sites = Array.isArray(source.disabledSites) ? source.disabledSites : [];
+    return {
+        enabled: source.enabled !== false,
+        minDurationSecs:
+            Number.isFinite(duration) && duration >= 0
+                ? Math.min(duration, 3600)
+                : DEFAULT_SETTINGS.minDurationSecs,
+        minWidthPx:
+            Number.isFinite(width) && width > 0 ? Math.min(width, 4096) : DEFAULT_SETTINGS.minWidthPx,
+        disabledSites: sites
+            .filter((site) => typeof site === "string")
+            .map((site) => site.trim().toLowerCase().replace(/^\.+/, "").replace(/\/.*$/, ""))
+            .filter((site) => site !== "")
+            .slice(0, 200)
+    };
+}
+
+// ── render ─────────────────────────────────────────────────────────────────
+
+function make(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== null && text !== undefined) {
+        node.textContent = String(text);
+    }
+    if (className) {
+        node.className = className;
+    }
+    return node;
+}
+
+function clear(node) {
+    while (node.firstChild) {
+        node.removeChild(node.firstChild);
+    }
+    return node;
+}
+
+function renderAll() {
+    renderDirect();
+    renderStreams();
+    renderSettings();
+}
+
+function renderDirect() {
+    const box = clear(document.getElementById("direct"));
+    if (state.direct && state.direct.url) {
+        const row = make("div", null, "row");
+        const name = make("span", state.direct.filename_hint || state.direct.url, "name");
+        name.title = state.direct.url;
+        row.appendChild(name);
+        const button = make("button", "Kirim ke DLM", "primary");
+        button.addEventListener("click", () => sendDirect());
+        row.appendChild(button);
+        box.appendChild(row);
+        box.appendChild(make("div", state.direct.url, "url"));
+        return;
+    }
+    box.appendChild(make("p", state.directError || "Memeriksa halaman…", "empty"));
+}
+
+// Batas berkas media yang masih dianggap "video utuh". DASH mengirim tiap
+// segmen sebagai `video/mp4` dan URL-nya sering tanpa ekstensi, jadi segmen
+// seperti itu sampai di sini sebagai berkas biasa — dan menawarkan tombol
+// kirim untuk tiap potongannya berarti user mengunduh beberapa detik video
+// lalu mengira fiturnya rusak. Melebihi batas ini, tombolnya disembunyikan dan
+// alasannya dijelaskan.
+//
+// Angka 4 dipilih karena satu halaman wajar memuat sedikit berkas utuh (video
+// utama + satu audio + mungkin cuplikan), sedangkan segmen selalu datang
+// puluhan.
+const MAX_SENDABLE_FILES = 4;
+
+function renderStreams() {
+    const box = clear(document.getElementById("streams"));
+    const note = document.getElementById("stream-note");
+    const streams = Array.isArray(state.streams) ? state.streams : [];
+
+    if (!streams.length) {
+        box.appendChild(
+            make("p", "Belum ada media yang terlihat di tab ini.", "empty")
+        );
+        note.hidden = true;
+        return;
+    }
+
+    // Dua catatan yang berbeda sifatnya, dan keduanya hanya dipasang kalau
+    // memang berlaku: mengklaim "belum didukung" di atas berkas `.mp4` yang
+    // justru bisa diunduh sama menyesatkannya dengan menjanjikan unduhan yang
+    // gagal.
+    const notes = [];
+    if (countKind(streams, "hls") + countKind(streams, "dash") > 0) {
+        notes.push(
+            "Stream bertanda HLS/DASH di bawah baru TERDETEKSI: pengunduhannya butuh " +
+                "downloader segmen dan muxer (Fase 3 di " +
+                "docs/rencana-fitur-download-video.md), jadi yang bisa dilakukan " +
+                "sekarang menyalin URL manifest-nya."
+        );
+    }
+    const files = countKind(streams, "file") + countKind(streams, "audio");
+    if (files > MAX_SENDABLE_FILES) {
+        notes.push(
+            files +
+                " berkas media terlihat di tab ini — hampir pasti potongan stream, " +
+                "bukan video utuh, jadi tombol kirim disembunyikan. Mengirim satu " +
+                "potongan hanya mengunduh beberapa detik video."
+        );
+    }
+    if (!state.hasSessionStorage && notes.length > 0) {
+        notes.push(
+            "Browser ini tidak menyediakan storage.session, jadi daftar ini hilang " +
+                "kalau halaman background dimuat ulang."
+        );
+    }
+
+    note.hidden = notes.length === 0;
+    clear(note);
+    for (const text of notes) {
+        note.appendChild(make("p", text));
+    }
+
+    for (const stream of streams) {
+        box.appendChild(renderStream(stream, streams));
+    }
+    if (state.segments > 0) {
+        box.appendChild(
+            make(
+                "p",
+                state.segments + " respons segmen tercatat (URL segmen tidak disimpan).",
+                "muted"
+            )
+        );
+    }
+}
+
+function countKind(streams, kind) {
+    if (!Array.isArray(streams)) {
+        return 0;
+    }
+    return streams.filter((stream) => stream && stream.kind === kind).length;
+}
+
+// Boleh dikirim ke DLM kalau ia berkas media biasa — jalur Fase 1, URL http(s)
+// langsung yang memang bisa diunduh apa adanya — dan jumlahnya masih masuk
+// akal untuk satu halaman. Manifest HLS/DASH tidak pernah boleh: mengunduhnya
+// butuh downloader segmen yang belum ada.
+function canSend(stream, streams) {
+    if (!stream || (stream.kind !== "file" && stream.kind !== "audio")) {
+        return false;
+    }
+    if (!Array.isArray(streams)) {
+        return true;
+    }
+    return countKind(streams, "file") + countKind(streams, "audio") <= MAX_SENDABLE_FILES;
+}
+
+function renderStream(stream, streams) {
+    const card = make("div", null, "stream");
+
+    const head = make("div", null, "row");
+    head.appendChild(make("span", kindLabel(stream.kind), "badge " + kindClass(stream.kind)));
+    head.appendChild(make("span", streamLabel(stream), "name"));
+    if (canSend(stream, streams)) {
+        const send = make("button", "Kirim ke DLM", "primary");
+        send.addEventListener("click", () => sendStream(stream));
+        head.appendChild(send);
+    }
+    const copy = make("button", "Salin URL");
+    copy.addEventListener("click", () => copyText(stream.url, "URL disalin"));
+    head.appendChild(copy);
+    card.appendChild(head);
+
+    card.appendChild(make("div", stream.url, "url"));
+
+    const detail = manifestSummary(stream);
+    if (detail.length) {
+        const table = make("table");
+        for (const row of detail) {
+            const tr = make("tr");
+            tr.appendChild(make("th", row[0]));
+            tr.appendChild(make("td", row[1]));
+            table.appendChild(tr);
+        }
+        card.appendChild(table);
+    }
+
+    const warning = manifestWarning(stream);
+    if (warning) {
+        const box = make("div", null, "row");
+        box.appendChild(make("span", warning, "badge warn"));
+        card.appendChild(box);
+    }
+    return card;
+}
+
+function kindLabel(kind) {
+    if (kind === "hls") return "HLS";
+    if (kind === "dash") return "DASH";
+    if (kind === "file") return "berkas";
+    if (kind === "audio") return "audio";
+    return String(kind || "?");
+}
+
+function kindClass(kind) {
+    if (kind === "dash") return "dash";
+    if (kind === "file" || kind === "audio") return "file";
+    return "";
+}
+
+function streamLabel(stream) {
+    // Berkas media biasa tidak punya manifest untuk dibaca; yang berguna di
+    // sini adalah jenisnya dan berapa kali ia diminta — satu video progresif
+    // yang di-seek menghasilkan banyak request ke URL yang sama.
+    if (stream.kind === "file" || stream.kind === "audio") {
+        const hits = Number(stream.hits) || 0;
+        return (stream.contentType || "media") + (hits > 1 ? " · " + hits + " request" : "");
+    }
+    const manifest = stream.manifest;
+    if (!manifest) {
+        return "manifest belum dibaca";
+    }
+    if (manifest.error) {
+        return "gagal dibaca";
+    }
+    if (stream.kind === "hls" && manifest.isMaster) {
+        return manifest.variants.length + " kualitas tersedia";
+    }
+    if (stream.kind === "hls") {
+        return manifest.ended ? "VOD" : "live";
+    }
+    return manifest.type === "dynamic" ? "live" : "VOD";
+}
+
+function manifestSummary(stream) {
+    const manifest = stream.manifest;
+    if (!manifest) {
+        return [];
+    }
+    if (manifest.error) {
+        return [["kesalahan", manifest.error]];
+    }
+    const rows = [];
+    if (stream.kind === "dash") {
+        rows.push(["representation", String(manifest.representations)]);
+        rows.push(["durasi", formatDuration(manifest.durationSecs) || "tidak disebut"]);
+        rows.push([
+            "segment",
+            manifest.segmentTemplate ? "SegmentTemplate" : manifest.segmentList ? "SegmentList" : "lainnya"
+        ]);
+        rows.push(["ContentProtection", String(manifest.contentProtections)]);
+        return rows;
+    }
+    if (manifest.isMaster) {
+        rows.push(["kualitas", variantList(manifest.variants)]);
+        return rows;
+    }
+    rows.push(["segmen", String(manifest.segmentCount)]);
+    rows.push(["durasi", formatDuration(manifest.totalDuration) || "tidak disebut"]);
+    rows.push(["tipe", manifest.ended ? "VOD (#EXT-X-ENDLIST)" : "live / belum berakhir"]);
+    if (manifest.playlistType) {
+        rows.push(["EXT-X-PLAYLIST-TYPE", manifest.playlistType]);
+    }
+    if (manifest.keyMethods.length) {
+        rows.push(["enkripsi", manifest.keyMethods.join(", ")]);
+    }
+    if (manifest.hasInitSegment) {
+        rows.push(["format", "fMP4 (ada #EXT-X-MAP)"]);
+    }
+    if (manifest.hasByteRange) {
+        rows.push(["EXT-X-BYTERANGE", "ya"]);
+    }
+    if (manifest.discontinuities > 0) {
+        rows.push(["discontinuity", String(manifest.discontinuities)]);
+    }
+    return rows;
+}
+
+function variantList(variants) {
+    if (!Array.isArray(variants) || !variants.length) {
+        return "tidak ada";
+    }
+    return variants
+        .slice(0, 6)
+        .map((variant) => {
+            const parts = [];
+            if (variant.resolution) {
+                parts.push(variant.resolution);
+            }
+            const speed = formatBandwidth(variant.bandwidth);
+            if (speed) {
+                parts.push(speed);
+            }
+            return parts.join(" ") || "tanpa label";
+        })
+        .join(", ");
+}
+
+function manifestWarning(stream) {
+    const manifest = stream.manifest;
+    if (!manifest || manifest.error) {
+        return "";
+    }
+    if (stream.kind === "dash" && manifest.contentProtections > 0) {
+        return "Ada ContentProtection — kemungkinan ber-DRM dan tidak bisa diunduh.";
+    }
+    const methods = Array.isArray(manifest.keyMethods) ? manifest.keyMethods : [];
+    if (methods.some((method) => method !== "AES-128" && method !== "NONE")) {
+        return "Enkripsi " + methods.join("/") + " — di luar cakupan downloader segmen biasa.";
+    }
+    if (stream.kind === "hls" && !manifest.ended && !manifest.isMaster) {
+        return "Stream live: tidak ada #EXT-X-ENDLIST, jadi tidak ada titik selesai.";
+    }
+    return "";
+}
+
+function renderSettings() {
+    const toggle = document.getElementById("site-toggle");
+    if (!toggle) {
+        return;
+    }
+    const blocked = state.settings.disabledSites.indexOf(state.host) >= 0;
+    toggle.checked = blocked;
+    toggle.disabled = !state.host;
+    toggle.onchange = () => toggleSite(toggle.checked);
+}
+
+// ── aksi ───────────────────────────────────────────────────────────────────
+
+function sendDirect() {
+    if (!state.direct || !state.direct.url) {
+        return;
+    }
+    // Referer dan nama usulan datang dari frame tempat video berada, yang
+    // lebih tahu daripada tab untuk video di dalam iframe.
+    sendUrl(state.direct.url, state.direct.referer, state.direct.filename_hint);
+}
+
+// Kirim berkas media yang terlihat di jaringan. Referer-nya URL tab: request
+// itu memang terjadi di halaman tersebut, dan banyak CDN menolak tanpa itu.
+//
+// TIDAK ada `filename_hint` di sini. Satu halaman bisa memuat beberapa berkas
+// media, dan memberi semuanya judul halaman yang sama hanya menghasilkan
+// bentrok nama di disk — nama turunan URL justru tetap berbeda satu sama lain.
+function sendStream(stream) {
+    if (!canSend(stream, state.streams)) {
+        return;
+    }
+    sendUrl(stream.url, state.tab ? state.tab.url : "", null);
+}
+
+function sendUrl(url, referer, filenameHint) {
+    try {
+        chrome.runtime.sendMessage(
+            { type: VIDEO_MESSAGE, url: url, referer: referer, filename_hint: filenameHint },
+            (response) => {
+                if (chrome.runtime.lastError) {
+                    setStatus("Gagal: " + chrome.runtime.lastError.message, true);
+                    return;
+                }
+                // background.js menjawab `ok` SEBELUM native host selesai
+                // bicara dengan DLM, jadi keberhasilan sesungguhnya muncul
+                // sebagai notifikasi. Bilang apa adanya di sini.
+                const ok = Boolean(response && response.ok);
+                setStatus(
+                    ok
+                        ? "Diteruskan ke DLM — hasilnya muncul sebagai notifikasi"
+                        : "Tidak dijawab background — coba muat ulang ekstensi",
+                    !ok
+                );
+            }
+        );
+    } catch (error) {
+        setStatus("Gagal: " + messageOf(error), true);
+    }
+}
+
+function toggleSite(blocked) {
+    if (!state.host) {
+        return;
+    }
+    const sites = state.settings.disabledSites.filter((site) => site !== state.host);
+    if (blocked) {
+        sites.push(state.host);
+    }
+    state.settings.disabledSites = sites;
+    persistSettings(() => {
+        // Beri tahu background supaya deteksi berhenti/lanjut saat itu juga,
+        // tanpa menunggu perubahan storage terbaca.
+        try {
+            chrome.runtime.sendMessage(
+                {
+                    type: RELOAD_STREAMS,
+                    tabId: state.tab ? state.tab.id : null,
+                    settings: state.settings
+                },
+                () => {
+                    if (chrome.runtime.lastError) {
+                        // Tidak fatal: perubahan storage tetap terbaca
+                        // belakangan. Daftar di panel dibiarkan apa adanya.
+                        return;
+                    }
+                    // Baca ulang supaya panel menampilkan keadaan yang sama
+                    // dengan background sesudah pengecualian diterapkan.
+                    loadStreams();
+                }
+            );
+        } catch (error) {
+            // Sama: storage adalah sumber kebenaran, pesan ini hanya percepatan.
+        }
+        setStatus(
+            blocked ? "Deteksi dimatikan untuk " + state.host : "Deteksi dinyalakan kembali"
+        );
+    });
+}
+
+function persistSettings(done) {
+    if (!chrome.storage || !chrome.storage.sync) {
+        setStatus("Browser ini tidak menyediakan penyimpanan preferensi", true);
+        return;
+    }
+    const payload = {};
+    payload[SETTINGS_KEY] = state.settings;
+    try {
+        chrome.storage.sync.set(payload, () => {
+            if (chrome.runtime.lastError) {
+                setStatus("Gagal menyimpan: " + chrome.runtime.lastError.message, true);
+                return;
+            }
+            if (typeof done === "function") {
+                done();
+            }
+        });
+    } catch (error) {
+        setStatus("Gagal menyimpan: " + messageOf(error), true);
+    }
+}
+
+function copyText(text, successMessage) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+            () => setStatus(successMessage),
+            () => {
+                const ok = fallbackCopy(text);
+                setStatus(ok ? successMessage : "Gagal menyalin", !ok);
+            }
+        );
+        return;
+    }
+    const ok = fallbackCopy(text);
+    setStatus(ok ? successMessage : "Gagal menyalin", !ok);
+}
+
+function fallbackCopy(text) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+        ok = document.execCommand("copy");
+    } catch (error) {
+        ok = false;
+    }
+    document.body.removeChild(area);
+    return ok;
+}
+
+function setStatus(text, isError) {
+    const node = document.getElementById("status");
+    if (!node) {
+        return;
+    }
+    node.textContent = text || "";
+    node.style.color = isError ? "#c92a2a" : "";
+}
+
+// ── format ─────────────────────────────────────────────────────────────────
+
+function pad(value) {
+    return value < 10 ? "0" + value : String(value);
+}
+
+function formatDuration(seconds) {
+    const total = Math.round(Number(seconds) || 0);
+    if (total <= 0) {
+        return "";
+    }
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) {
+        return hours + "j " + pad(minutes) + "m";
+    }
+    if (minutes > 0) {
+        return minutes + "m " + pad(secs) + "d";
+    }
+    return secs + " detik";
+}
+
+function formatBandwidth(bps) {
+    const value = Number(bps) || 0;
+    if (value <= 0) {
+        return "";
+    }
+    const mbps = value / 1000000;
+    return (mbps >= 10 ? mbps.toFixed(0) : mbps.toFixed(1)) + " Mbps";
+}
+
+function messageOf(error) {
+    if (error && error.message) {
+        return error.message;
+    }
+    return String(error);
+}

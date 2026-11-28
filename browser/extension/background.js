@@ -1,6 +1,22 @@
 // DLM Download Manager — background service worker (Chrome) / event page (Firefox)
 // Mengirim URL download ke aplikasi DLM via native messaging.
 
+// Muat pengendus stream. Di MV3 (service worker) hanya satu berkas yang boleh
+// disebut manifest, jadi berkas tambahan harus lewat importScripts; di MV2
+// Firefox keduanya sudah terdaftar di "scripts" dan importScripts tidak ada.
+//
+// Panggilannya di top level dan hanya dijaga `typeof`: Chrome mensyaratkan
+// importScripts dipanggil saat script service worker dimuat, bukan dari dalam
+// handler. Alternatifnya (`"type": "module"` + import) tidak tersedia untuk
+// event page MV2 Firefox, jadi satu berkas ini yang melayani keduanya.
+if (typeof importScripts === "function") {
+    try {
+        importScripts("sniffer.js");
+    } catch (error) {
+        console.warn("DLM: sniffer.js gagal dimuat — deteksi stream nonaktif:", error);
+    }
+}
+
 const NATIVE_HOST = "com.dlm.downloader";
 const MENU_ID = "dlm-download";
 // Selaras dengan MAX_COOKIE_LEN di src/download.rs. Cookie sesi bisa besar,
@@ -11,9 +27,8 @@ const MAX_COOKIE = 32768;
 // banyak byte daripada karakternya, dan kalau lebihan itu lolos, DLM membuang
 // seluruh hint diam-diam.
 const MAX_HINT = 256;
-// Jenis pesan dari content script (content.js).
+// Jenis pesan dari content script (content.js) dan dari popup.js.
 const VIDEO_MESSAGE = "dlm-video";
-const VIDEO_QUERY = "dlm-video-query";
 
 // Buat context menu saat install/update. Tetap buat di startup juga (best-effort)
 // karena MV3 service worker bisa restart tanpa onInstalled → menu hilang.
@@ -47,46 +62,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // `sender.url` diisi browser, bukan halaman, jadi lebih bisa dipercaya
     // daripada referer kiriman content script. Untuk video di dalam iframe
     // nilainya URL iframe itu — dan memang itu Referer yang benar.
-    const referer = (sender && sender.url) || message.referer;
+    //
+    // Tapi pesan ini juga bisa datang dari panel ekstensi sendiri, dan di sana
+    // `sender.url` adalah URL popup (chrome-extension://…). Tanpa penyaring
+    // ini, nilai itu akan MENIMPA referer halaman yang benar — lalu dibuang
+    // sendToDLM karena bukan http(s), jadi unduhan dikirim tanpa Referer.
+    const senderUrl = sender && typeof sender.url === "string" ? sender.url : "";
+    const referer = /^https?:\/\//i.test(senderUrl) ? senderUrl : message.referer;
     sendToDLM(message.url, referer, message.filename_hint);
     sendResponse({ ok: true });
     // `false` = tidak ada balasan asinkron; sendToDLM berjalan di belakang.
     return false;
 });
 
-// Klik ikon toolbar: kirim video dari tab aktif. Jalur cadangan untuk tombol
-// overlay yang tertutup elemen halaman, dan untuk halaman yang menolak
-// disuntik script.
-//
-// BATAS: `chrome.tabs.sendMessage` tanpa frameId disiarkan ke semua frame dan
-// frame yang menjawab LEBIH DULU yang menang. Untuk video di dalam iframe,
-// frame utama bisa menjawab "tidak ada" lebih dulu — pakai tombol overlay di
-// dalam player-nya, yang selalu menempel pada frame tempat video berada.
-const actionApi = chrome.action || chrome.browser_action;
-if (actionApi && actionApi.onClicked) {
-    actionApi.onClicked.addListener((tab) => {
-        if (!tab || typeof tab.id !== "number") {
-            return;
-        }
-        try {
-            chrome.tabs.sendMessage(tab.id, { type: VIDEO_QUERY }, (response) => {
-                // lastError wajib dibaca: tab tanpa content script (chrome://,
-                // Web Store, PDF viewer) selalu membalas dengan error.
-                if (chrome.runtime.lastError || !response || !response.url) {
-                    notify(
-                        "DLM",
-                        "Tidak ada video berkas langsung yang terdeteksi di halaman ini. " +
-                            "Stream (HLS/DASH) dan video ber-DRM memang tidak didukung."
-                    );
-                    return;
-                }
-                sendToDLM(response.url, response.referer || tab.url, response.filename_hint);
-            });
-        } catch (error) {
-            notify("DLM", "Gagal bertanya ke halaman: " + error);
-        }
-    });
-}
+// Klik ikon toolbar TIDAK lagi ditangani di sini: sejak panel stream (popup)
+// ada, `default_popup` mengisi slot itu dan `onClicked` tidak pernah dipicu
+// lagi oleh browser. Kemampuan yang tadinya di onClicked — kirim video
+// berkas-langsung dari tab aktif — pindah ke tombol di dalam panel, yang
+// justru lebih jelas karena panel juga menampilkan apa yang terdeteksi.
 
 // Opsional: intercept SEMUA download browser dan paksa lewat DLM.
 // Hapus komentar blok di bawah untuk mengaktifkan.

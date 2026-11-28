@@ -9,6 +9,123 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.13.0] - 2026-11-28
+
+### Added
+
+- **Deteksi stream HLS/DASH.** Berkas baru `browser/extension/sniffer.js`
+  mengamati `webRequest.onResponseStarted` di konteks background, mengenali
+  manifest `.m3u8` / `.mpd` dari lalu lintas tab, lalu **membaca manifest-nya**
+  untuk membedakan master playlist (daftar kualitas) dari media playlist
+  (daftar segmen) dan melaporkan: jumlah segmen, durasi total, VOD atau live
+  (`#EXT-X-ENDLIST`), metode enkripsi (`EXT-X-KEY`), fMP4 (`EXT-X-MAP`), dan
+  untuk DASH jumlah representation serta ada tidaknya `ContentProtection`.
+  Badge toolbar menampilkan jumlah stream per tab.
+  - **Terdeteksi saja, belum diunduh.** DLM belum punya downloader segmen
+    maupun muxer (Fase 3 di `docs/rencana-fitur-download-video.md`), jadi tidak
+    ada tombol unduh untuk stream. Mengirim URL `.m3u8` ke antrian sekarang
+    akan menghasilkan berkas TEKS berisi playlist — jauh lebih menyesatkan
+    daripada berkata terus terang. Yang bisa dilakukan dari panel: menyalin URL
+    manifest.
+  - **`webRequest` dipakai observasional.** Tidak ada `webRequestBlocking`
+    (memang tidak tersedia untuk ekstensi MV3 biasa) dan tidak ada request
+    halaman yang ditahan atau diubah — ekstensi hanya menonton.
+  - **Klasifikasi mendahulukan Content-Type, bukan ekstensi URL.** `.ts` adalah
+    ekstensi berkas TypeScript juga, dan `application/dash+xml` mengandung
+    "xml", jadi urutan pemeriksaannya dikunci lewat tes: manifest → segmen
+    (`video/mp2t`, `video/iso.segment`, `.m4s`/`.m4f`) → berkas `video/*` →
+    audio → penyaring non-media → tebakan dari ekstensi.
+  - **State per tab dibatasi** (20 stream per tab, 40 tab, 24 variant per
+    master, manifest maksimal 512 KB) dan dibuang saat tab ditutup atau saat
+    navigasi utama. Batas ukuran dijaga SELAMA body dibaca, bukan sesudahnya —
+    alasan yang sama dengan `BufReader::take` di `src/server.rs`.
+  - **Segmen hanya dihitung, tidak disimpan.** Satu film berisi ribuan segmen;
+    menyimpan URL-nya tidak berguna bagi user dan hanya memenuhi memori. Badge
+    pun hanya diperbarui saat jumlah stream berubah, bukan per segmen.
+  - **Persistensi lewat `chrome.storage.session`, tidak pernah
+    `storage.local`.** Service worker MV3 bisa dimatikan browser kapan pun,
+    jadi state harus bisa dipulihkan; tapi `storage.local` akan menuliskan
+    jejak tontonan user ke profilnya di disk, dan repo ini sudah menolak
+    menyimpan cookie ke disk. Di browser tanpa `storage.session` (Firefox lama)
+    state hanya hidup di memori — keterbatasan ini dicatat di README, bukan
+    diakali dengan menulis ke disk.
+- **Panel di ikon toolbar** (`browser/extension/popup.html` + `popup.js`).
+  Isinya dua jalur deteksi: **video di halaman** (dari DOM, jalur tombol
+  overlay) dan **media di jaringan** (dari `webRequest`) — yang kedua memuat
+  manifest HLS/DASH beserta ringkasannya *dan* berkas media biasa
+  (`video/mp4`, `audio/mpeg`) yang diminta halaman. Berkas biasa itu diberi
+  tombol *Kirim ke DLM* karena memang sudah didukung sejak 0.12.0; manifest
+  tidak, dan catatan "belum didukung" hanya dipasang kalau daftar memang
+  memuat manifest — mengklaim ketidakmampuan di atas `.mp4` yang justru bisa
+  diunduh sama menyesatkannya dengan menjanjikan unduhan yang gagal.
+  - Pengiriman dari daftar jaringan memakai URL tab sebagai `Referer` tapi
+    **tanpa `filename_hint`**: satu halaman bisa memuat beberapa berkas, dan
+    memberi semuanya judul halaman yang sama hanya menghasilkan bentrok nama
+    di disk.
+  - Tombol itu disembunyikan kalau berkas media dalam satu tab lebih dari 4.
+    DASH mengirim tiap segmen sebagai `video/mp4` dan URL-nya sering tanpa
+    ekstensi, jadi yang datang berbondong hampir pasti potongan stream —
+    menawarkan tombol kirim di sana berarti user mengunduh beberapa detik
+    video lalu mengira fiturnya rusak.
+  - Ada juga sakelar "matikan deteksi di situs ini", yang di 0.12.0 hanya bisa
+    diubah lewat `chrome.storage.sync` secara manual.
+  - Semua data halaman dirender lewat `textContent` / `createElement`, tidak
+    pernah `innerHTML`: URL, judul, dan Content-Type datang dari lalu lintas
+    jaringan, jadi memperlakukannya sebagai HTML berarti memberi halaman jalan
+    menyuntik markup ke dokumen ekstensi.
+- **`tests/sniffer_logic_test.js`** — 249 assertion untuk `classify`,
+  `parsePlaylist`, `parseAttributes`, `summarizeMpd`, `parseIsoDuration`, mesin
+  state (penyaringan request, batas, badge, persistensi, pemulihan, pesan dari
+  panel), dan — berpasangan — kalimat yang ditampilkan `popup.js` dari ringkasan
+  sniffer. Parser juga diberi masukan rusak (playlist kosong, tag tanpa nilai,
+  CRLF, 5000 segmen, string 100 KB) untuk memastikan tidak ada yang melempar:
+  satu playlist rusak tidak boleh mematikan deteksi untuk seluruh sesi.
+  Tes ini memastikan `storage.local` tidak pernah disentuh dan tidak ada kata
+  "cookie" yang ikut tertulis ke session.
+
+### Changed
+
+- **Klik ikon toolbar sekarang membuka panel, bukan langsung mengirim video.**
+  Sejak `default_popup` dipasang, `action.onClicked` / `browser_action.onClicked`
+  tidak pernah dipicu browser lagi, jadi handler-nya dihapus dan kemampuannya
+  pindah ke tombol "Kirim ke DLM" di dalam panel. Jalur tombol overlay di atas
+  player tidak berubah.
+- **Permission baru: `webRequest` di kedua manifest.** Tanpa host permission
+  tambahan (`<all_urls>` sudah ada sejak 0.12.0). Saat memasang ulang ekstensi,
+  browser akan meminta persetujuan baru — wajar, karena deteksi stream memang
+  butuh melihat lalu lintas jaringan.
+- `background.js` memuat `sniffer.js` lewat `importScripts()` (MV3 hanya boleh
+  menyebut satu berkas di `background.service_worker`); di Firefox MV2 keduanya
+  terdaftar di `background.scripts`. Paritas ini diperiksa
+  `tests/extension_files_check.sh`, yang sekarang ikut membaca target
+  `importScripts()` dari service worker — kalau tidak, berkas yang hanya ada di
+  sisi MV3 tidak pernah dibandingkan dengan manifest Firefox.
+- **Perbaikan pemilihan Referer di `background.js`.** `sender.url` dipakai
+  hanya kalau berupa http(s): pesan `dlm-video` sekarang bisa datang dari panel
+  ekstensi sendiri, dan di sana `sender.url` adalah URL popup
+  (`chrome-extension://…`) yang akan menimpa referer halaman yang benar lalu
+  dibuang `sendToDLM` — hasilnya unduhan terkirim tanpa Referer.
+- `tests/extension_files_check.sh`: rujukan `default_popup` ikut diperiksa
+  keberadaannya, dan `popup.js` dilarang memakai `innerHTML` /
+  `insertAdjacentHTML` / `document.write` di luar komentar.
+- CI (job "Browser integration") menjalankan `tests/sniffer_logic_test.js`
+  sebagai langkah tersendiri, sesudah tes logika ekstensi yang sudah ada.
+
+### Known limitations
+
+- Membaca manifest berarti ekstensi mengirim **satu request tambahan per
+  manifest** ke server yang sama, dengan cookie origin tersebut
+  (`credentials: "include"`) karena banyak situs menolak melayani manifest
+  tanpa sesi login. Konsekuensinya terlihat di log server situs itu.
+- Stream yang terdeteksi belum bisa diunduh; menunggu Fase 3 (downloader
+  segmen + muxer) dan keputusan `ffmpeg` vs mesin segmen Rust asli.
+- Segmen DASH yang URL-nya tidak berekstensi dan dikirim sebagai `video/mp4`
+  akan tercatat sebagai berkas tersendiri. Membedakannya dari video utuh butuh
+  mencocokkan URL terhadap template di MPD, yang baru masuk akal dikerjakan
+  bersama Fase 3; sementara itu panel menyembunyikan tombol kirim kalau berkas
+  media dalam satu tab lebih dari 4, karena yang berbondong hampir pasti
+  potongan stream.
+
 ## [0.12.0] - 2026-11-28
 
 ### Added

@@ -351,9 +351,16 @@
         }
     }
 
-    // Permintaan dari background.js (klik ikon toolbar). Balasannya ikut
-    // membawa referer dan judul dari frame INI, bukan dari tab: untuk video
-    // di dalam iframe, Referer yang benar adalah URL iframe-nya.
+    // Permintaan dari popup.js (panel yang terbuka saat ikon toolbar diklik).
+    // Balasannya ikut membawa referer dan judul dari frame INI, bukan dari
+    // tab: untuk video di dalam iframe, Referer yang benar adalah URL
+    // iframe-nya.
+    //
+    // BATAS: pesan dari popup disiarkan ke semua frame dan frame yang menjawab
+    // LEBIH DULU yang menang. Untuk video di dalam iframe, frame utama bisa
+    // menjawab "tidak ada" lebih dulu — tombol overlay di dalam player tetap
+    // jalur yang paling andal, karena ia menempel pada frame tempat video
+    // berada dan tidak perlu ditanya.
     chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         if (!message || message.type !== "dlm-video-query") {
             return false;
