@@ -1814,7 +1814,8 @@ mod tests {
         assert_eq!(format_duration(65.0), "01:05");
         assert_eq!(format_duration(1861.234), "31:01");
         assert_eq!(format_duration(3600.0), "1:00:00");
-        assert_eq!(format_duration(3 * 3600.0 + 25 * 60.0 + 7.0), "3:25:07");
+        let long = 3.0 * 3600.0 + 25.0 * 60.0 + 7.0;
+        assert_eq!(format_duration(long), "3:25:07");
         // Nilai rusak dari `#EXTINF` tidak boleh berubah jadi format aneh.
         assert_eq!(format_duration(f64::NAN), "00:00");
         assert_eq!(format_duration(f64::INFINITY), "00:00");

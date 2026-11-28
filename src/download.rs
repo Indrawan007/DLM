@@ -1169,7 +1169,9 @@ impl Downloader {
             crate::ui::truncate(&info.filename, 28),
             crate::app::format_bytes(merged)
         ));
-        tx.send(DownloadEvent::Completed { task_id: tid }).await.ok();
+        tx.send(DownloadEvent::Completed { task_id: tid })
+            .await
+            .ok();
         Ok(())
     }
 
@@ -1189,10 +1191,7 @@ impl Downloader {
         let part_path = segment_part_path(destination);
         let mut attempt = 0u32;
         loop {
-            match self
-                .fetch_segment_once(url, &part_path, info, cancel)
-                .await
-            {
+            match self.fetch_segment_once(url, &part_path, info, cancel).await {
                 Ok(SegmentOutcome::Cancelled) => return Ok(SegmentOutcome::Cancelled),
                 Ok(SegmentOutcome::Complete(bytes)) => {
                     tokio::fs::rename(&part_path, destination).await?;
@@ -3135,7 +3134,12 @@ seg2.ts
     async fn a_content_type_recognises_a_manifest_without_an_extension() {
         // URL bertoken seperti `/manifest?token=…` tidak punya ekor `.m3u8`;
         // hanya Content-Type yang bisa mengenalinya.
-        let base = serve(vec![route("/manifest", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes())]).await;
+        let base = serve(vec![route(
+            "/manifest",
+            PLAYLIST_TYPE,
+            VOD_PLAYLIST.as_bytes(),
+        )])
+        .await;
         let info = probe_url(&format!("{base}/manifest?token=abc")).await;
         let manifest = info.manifest.expect("dikenali dari Content-Type");
         assert_eq!(manifest.segment_count, 3);

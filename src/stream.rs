@@ -105,12 +105,9 @@ pub fn manifest_kind(content_type: &str, url: &str) -> Option<Kind> {
     // Jenis non-media yang jelas: `.m3u8` di ujung URL tetap manifest walau
     // server mengirim HTML (halaman error), tapi `.mp4` yang dilayani sebagai
     // `text/html` bukan video.
-    for kind in [Kind::Hls, Kind::Dash] {
-        if kind.extensions().iter().any(|ext| path.ends_with(ext)) {
-            return Some(kind);
-        }
-    }
-    None
+    [Kind::Hls, Kind::Dash]
+        .into_iter()
+        .find(|&kind| kind.extensions().iter().any(|ext| path.ends_with(ext)))
 }
 
 // ═══════════════════════════════════════════
@@ -159,7 +156,11 @@ impl Variant {
             None => "resolusi tidak disebut".to_string(),
         };
         let rate = self.rate(by_average) / 1000;
-        let suffix = if by_average { " kbps rata-rata" } else { " kbps" };
+        let suffix = if by_average {
+            " kbps rata-rata"
+        } else {
+            " kbps"
+        };
         format!("{resolution} @ {rate}{suffix}")
     }
 
@@ -785,7 +786,10 @@ pub fn pick_variant(variants: &[Variant], max_bandwidth: Option<u64>) -> Option<
     // dijelaskan ke user.
     usable.sort_by_key(|v| (v.rate(by_average), v.height()));
     let affordable = match max_bandwidth {
-        Some(limit) => usable.iter().filter(|v| v.rate(by_average) <= limit).count(),
+        Some(limit) => usable
+            .iter()
+            .filter(|v| v.rate(by_average) <= limit)
+            .count(),
         None => usable.len(),
     };
     if affordable > 0 {
@@ -966,7 +970,8 @@ video.m3u8
     fn variant_count_is_capped() {
         let mut text = String::from("#EXTM3U\n");
         for index in 0..60 {
-            text.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}\n", (index + 1) * 1000));
+            let bandwidth = (index + 1) * 1000;
+            text.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}\n"));
             text.push_str(&format!("v{index}.m3u8\n"));
         }
         assert_eq!(master(&text).variants.len(), MAX_VARIANTS);
