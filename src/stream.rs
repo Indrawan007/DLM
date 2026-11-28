@@ -964,8 +964,7 @@ seg-00003.m4s
 
     /// Parse playlist yang HARUS ditolak, dan kembalikan alasannya.
     fn rejected(text: &str) -> anyhow::Error {
-        parse_playlist(text, "https://cdn.test/hls/index.m3u8")
-            .expect_err("playlist harus ditolak")
+        parse_playlist(text, "https://cdn.test/hls/index.m3u8").expect_err("playlist harus ditolak")
     }
 
     fn master(text: &str) -> MasterPlaylist {
@@ -1515,7 +1514,10 @@ b.ts
         for value in ["abc", "4@", "@10", "0", "-4", "4@abc"] {
             let text = format!("#EXTM3U\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:{value}\na.ts\n");
             let error = rejected(&text);
-            assert!(error.to_string().contains("BYTERANGE"), "{value}: {error:#}");
+            assert!(
+                error.to_string().contains("BYTERANGE"),
+                "{value}: {error:#}"
+            );
         }
     }
 
