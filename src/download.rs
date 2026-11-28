@@ -1202,7 +1202,7 @@ impl Downloader {
         // hasil `buffer_unordered` tidak dijamin `Unpin`, dan `StreamExt::next`
         // menuntutnya.
         let mut results = Box::pin(
-            futures_util::stream::iter(todo.into_iter())
+            futures_util::stream::iter(todo)
                 .map(|(position, url, destination, byte_range)| async move {
                     self.fetch_segment(&url, byte_range, &destination, info, token)
                         .await
