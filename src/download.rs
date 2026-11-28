@@ -446,14 +446,21 @@ impl Downloader {
     /// Probe metadata file. `referer` dan `cookie` dipasang sebagai header
     /// `Referer` / `Cookie` kalau link datang dari browser; `filename_hint`
     /// adalah nama berkas usulan dari halaman asal (lihat [`FilenameHint`]).
+    /// `max_bandwidth` adalah batas bitrate pilihan user dalam bit/detik —
+    /// `None` berarti "kualitas terbaik". Angkanya hanya berpengaruh pada
+    /// master playlist HLS: berkas tunggal tidak punya tangga kualitas, dan
+    /// media playlist langsung sudah berupa satu kualitas.
     pub async fn probe(
         &self,
         url: &str,
         referer: Option<&str>,
         cookie: Option<&Cookie>,
         filename_hint: Option<&FilenameHint>,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
-        let mut info = self.probe_headers(url, referer, cookie).await?;
+        let mut info = self
+            .probe_headers(url, referer, cookie, max_bandwidth)
+            .await?;
         apply_filename_hint(&mut info, filename_hint);
         Ok(info)
     }
@@ -470,6 +477,7 @@ impl Downloader {
         url: &str,
         referer: Option<&str>,
         cookie: Option<&Cookie>,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
@@ -496,7 +504,9 @@ impl Downloader {
                     if let Some(kind) = kind {
                         let target = head_info.url.clone();
                         drop(resp);
-                        return self.probe_manifest(&target, referer, cookie, kind).await;
+                        return self
+                            .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                            .await;
                     }
                     let filename_is_authoritative = head_info.filename_from_content_disposition
                         || head_info.filename_from_url_query;
@@ -646,7 +656,9 @@ impl Downloader {
         if let Some(kind) = kind {
             let target = info.url.clone();
             drop(resp);
-            return self.probe_manifest(&target, referer, cookie, kind).await;
+            return self
+                .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                .await;
         }
         drop(resp);
         Ok(info)
@@ -664,6 +676,7 @@ impl Downloader {
         referer: Option<&str>,
         cookie: Option<&Cookie>,
         kind: stream::Kind,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         if kind == stream::Kind::Dash {
             // MPD menaruh video dan audio di `Representation` terpisah dan
@@ -688,28 +701,45 @@ impl Downloader {
             )),
             stream::Playlist::Master(master) => {
                 let external_audio = master.external_audio;
-                let Some(variant) = stream::pick_variant(&master.variants, None) else {
+                let Some(variant) = stream::pick_variant(&master.variants, max_bandwidth) else {
                     anyhow::bail!("master playlist tidak memuat kualitas yang bisa dipilih");
                 };
                 let variant_url = variant.url.clone();
+                // Label kualitas dihitung lebih dulu: `variant` hanya pinjaman
+                // dari `master`, sedangkan labelnya harus bertahan sampai
+                // `FileInfo` dibangun sesudah playlist variant dibaca.
+                let by_average = stream::rate_basis(&master.variants);
+                let quality = variant.summarize(by_average);
+                let ceiling = match max_bandwidth {
+                    Some(limit) => format!(" (batas {} kbps)", limit / 1000),
+                    None => String::new(),
+                };
                 // Daftar kualitas dan pilihan DLM dicatat SEBELUM playlist
                 // variant diambil. Mengambilnya adalah permintaan jaringan yang
                 // bisa gagal (token kedaluwarsa, butuh cookie lain), dan kalau
                 // itu terjadi user tetap perlu tahu pilihan mana yang dicoba.
+                // Batas bitrate ikut disebut: tanpa itu "dipilih 640x360"
+                // terlihat seperti kesalahan, bukan seperti permintaan user.
                 crate::diag::log(format!(
-                    "🎬 HLS master: {}",
+                    "🎬 HLS master{ceiling}: {}",
                     crate::ui::truncate(&master.describe(Some(variant)), 240)
                 ));
                 let (body, media_url) = self.fetch_text(&variant_url, referer, cookie).await?;
                 match stream::parse_playlist(&body, &media_url)? {
-                    stream::Playlist::Media(media) => Ok(stream_file_info(
-                        &manifest_url,
-                        &media_url,
-                        &media,
-                        external_audio,
-                        referer,
-                        cookie,
-                    )),
+                    stream::Playlist::Media(media) => {
+                        let mut info = stream_file_info(
+                            &manifest_url,
+                            &media_url,
+                            &media,
+                            external_audio,
+                            referer,
+                            cookie,
+                        );
+                        if let Some(summary) = &mut info.manifest {
+                            summary.quality = Some(quality);
+                        }
+                        Ok(info)
+                    }
                     stream::Playlist::Master(_) => anyhow::bail!(
                         "kualitas yang dipilih ({}) ternyata master playlist juga",
                         crate::ui::truncate(&media_url, 72)
@@ -2876,6 +2906,7 @@ mod tests {
             external_audio,
             container: "ts",
             detail: format!("{segment_count} segmen; VOD"),
+            quality: None,
         });
         info
     }
@@ -3208,6 +3239,21 @@ movie.ts
 #EXT-X-ENDLIST
 ";
 
+    /// Master playlist dua kualitas. Angka bitratenya berjauhan supaya batas
+    /// apa pun di antaranya memilih dengan tegas, tidak bergantung pembulatan.
+    const TWO_QUALITY_MASTER: &str = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720
+vod.m3u8
+";
+
+    /// Media playlist varian rendah: SATU segmen dengan byte yang tidak mirip
+    /// segmen varian mana pun, jadi isi berkas hasilnya membuktikan varian
+    /// mana yang benar-benar diunduh.
+    const LOW_QUALITY_PLAYLIST: &str = "#EXTM3U\n#EXTINF:6.0,\nlow.ts\n#EXT-X-ENDLIST\n";
+
     /// Berkas yang dipotong `RANGED_PLAYLIST`. 20 byte, tapi hanya 14 byte
     /// pertamanya yang disebut playlist — selisih itu yang membuktikan Range
     /// benar-benar dikirim.
@@ -3221,7 +3267,27 @@ movie.ts
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
         downloader
-            .probe(url, Some("https://situs.test/nonton"), None, None)
+            .probe(url, Some("https://situs.test/nonton"), None, None, None)
+            .await
+            .expect("probe playlist berhasil")
+    }
+
+    /// Probe dengan batas bitrate pilihan user (bit/detik).
+    ///
+    /// `None` berarti "kualitas terbaik" dan itu yang dipakai seluruh tes lain,
+    /// jadi helper ini ada supaya batasnya diuji lewat jalur yang sama persis
+    /// dengan yang dilewati permintaan dari panel browser.
+    async fn probe_url_limited(url: &str, max_bandwidth: Option<u64>) -> FileInfo {
+        let limiter = std::sync::Arc::new(RateLimiter::new(0));
+        let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        downloader
+            .probe(
+                url,
+                Some("https://situs.test/nonton"),
+                None,
+                None,
+                max_bandwidth,
+            )
             .await
             .expect("probe playlist berhasil")
     }
@@ -3354,17 +3420,11 @@ movie.ts
         // Pemilihan kualitas terjadi saat probe: user melihat SATU unduhan,
         // bukan tiga pilihan, dan yang diambil adalah bitrate tertinggi. URI di
         // master playlist relatif, jadi penyelesaian URI ikut teruji.
-        let master = "\
-#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
-low.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720
-vod.m3u8
-";
-        let low = "#EXTM3U\n#EXTINF:6.0,\nlow.ts\n#EXT-X-ENDLIST\n";
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
         let routes = vec![
-            route("/hls/master.m3u8", PLAYLIST_TYPE, master.as_bytes()),
-            route("/hls/low.m3u8", PLAYLIST_TYPE, low.as_bytes()),
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
             route("/hls/low.ts", "video/mp2t", b"rendah"),
             route("/hls/vod.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
             route("/hls/seg0.ts", "video/mp2t", b"AAAA"),
@@ -3377,6 +3437,9 @@ vod.m3u8
         let manifest = info.manifest.expect("manifest");
         assert_eq!(manifest.segment_count, 3, "kualitas terbaik yang dipilih");
         assert!(manifest.playlist_url.ends_with("/hls/vod.m3u8"));
+        // Kualitas yang terpilih ikut dilaporkan, karena "terbaik" saja tidak
+        // bisa dipercaya begitu batas bitrate bisa dipasang user.
+        assert_eq!(manifest.quality.as_deref(), Some("1280x720 @ 2800 kbps"));
         // Nama berkas diturunkan dari manifest yang diminta user, bukan dari
         // playlist kualitas yang dipilih di belakang layar.
         assert_eq!(info.filename, "master.ts");
@@ -3463,6 +3526,63 @@ frag1.m4s
             b"INITfrag-nolfrag-satu"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_bandwidth_ceiling_picks_the_lower_variant() {
+        // Batas bitrate datang dari panel browser sebagai SATU angka. Yang
+        // diuji di sini bukan pemilihannya (sudah diuji di stream.rs) tapi
+        // bahwa angkanya benar-benar sampai ke sana: berhenti di socket, di
+        // host, atau di salah satu lapisan probe semuanya terlihat sama dari
+        // luar — unduhan berkualitas penuh.
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
+        let routes = vec![
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
+            route("/hls/low.ts", "video/mp2t", b"rendah"),
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/hls/seg0.ts", "video/mp2t", b"AAAA"),
+            route("/hls/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/hls/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let base = serve(routes).await;
+        // 1 Mbps: cukup untuk 640x360 (800 kbps), tidak untuk 720p (2,8 Mbps).
+        let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1_000_000)).await;
+        let manifest = info.manifest.expect("manifest");
+        let chosen = &manifest.playlist_url;
+        assert!(chosen.ends_with("/hls/low.m3u8"), "{chosen}");
+        assert_eq!(manifest.segment_count, 1);
+        assert_eq!(manifest.quality.as_deref(), Some("640x360 @ 800 kbps"));
+
+        let dir = work_dir_for_test("batas");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("stream dengan batas bitrate berhasil");
+        let merged = std::fs::read(dir.join(&info.filename)).unwrap();
+        assert_eq!(merged, b"rendah", "segmen 720p tidak boleh ikut");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_ceiling_below_every_variant_falls_back_instead_of_refusing() {
+        // Batas yang keketatan bukan alasan menolak unduhan: user tetap dapat
+        // kualitas terendah. Rute `vod.m3u8` sengaja TIDAK disediakan, jadi
+        // kalau pemilihannya meleset probe mati dengan 404 — tes ini sekaligus
+        // membuktikan yang diambil benar-benar varian terendah.
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
+        let routes = vec![
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
+            route("/hls/low.ts", "video/mp2t", b"rendah"),
+        ];
+        let base = serve(routes).await;
+        let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1)).await;
+        let manifest = info.manifest.expect("manifest");
+        assert_eq!(manifest.quality.as_deref(), Some("640x360 @ 800 kbps"));
+        assert_eq!(manifest.segment_count, 1);
+        assert_eq!(manifest.blocker(), None);
     }
 
     #[tokio::test]
@@ -3587,7 +3707,7 @@ frag1.m4s
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
         let error = downloader
-            .probe(&format!("{base}/vod/huge.m3u8"), None, None, None)
+            .probe(&format!("{base}/vod/huge.m3u8"), None, None, None, None)
             .await
             .expect_err("manifest raksasa ditolak");
         assert!(error.to_string().contains("melebihi batas"), "{error}");
@@ -3644,6 +3764,7 @@ frag1.m4s
             external_audio: false,
             container: "ts",
             detail: "12 segmen".into(),
+            quality: None,
         });
         let dir = work_dir_for_test("dash");
         let cancel = tokio_util::sync::CancellationToken::new();

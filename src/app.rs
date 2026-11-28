@@ -104,6 +104,13 @@ pub struct DownloadTask {
     /// ulang (retry) di sesi yang sama, supaya namanya tidak berubah jadi
     /// token CDN di percobaan kedua.
     pub filename_hint: Option<FilenameHint>,
+    /// Batas bitrate pilihan user untuk stream HLS (bit/detik), `None` berarti
+    /// kualitas terbaik.
+    ///
+    /// Berbeda dari cookie dan hint, pilihan ini DIPERSISTEN: ia bukan hasil
+    /// probe yang bisa dihitung ulang, melainkan permintaan user, dan task yang
+    /// antri lalu dijalankan sesudah restart harus tetap menghormatinya.
+    pub max_bandwidth: Option<u64>,
     pub filename: String,
     pub total_size: u64,
     pub downloaded: u64,
@@ -384,6 +391,7 @@ impl App {
                 // probe sudah tersimpan di kolom `filename`, jadi setelah
                 // restart hint tidak dibutuhkan lagi.
                 filename_hint: None,
+                max_bandwidth: ceiling_or_none(dt.max_bandwidth),
                 filename: dt.filename,
                 total_size: dt.total_size,
                 downloaded: dt.downloaded,
@@ -426,22 +434,24 @@ impl App {
     }
 
     fn add_url(&mut self, url: String) {
-        self.add_url_with_context(url, None, None, None);
+        self.add_url_with_context(url, None, None, None, None);
     }
 
     /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
     ///
     /// `referer` = halaman asal link, `cookie` = sesi login user,
-    /// `filename_hint` = nama berkas usulan dari halaman itu; ketiganya hanya
-    /// dikirim oleh browser. Cookie dipetakan ke task id di `self.cookies` dan
-    /// tidak pernah menyentuh SQLite; hint disimpan di task dan juga tidak
-    /// dipersisten.
+    /// `filename_hint` = nama berkas usulan dari halaman itu, `max_bandwidth` =
+    /// batas bitrate yang dipilih user di panel; semuanya hanya dikirim oleh
+    /// browser. Cookie dipetakan ke task id di `self.cookies` dan tidak pernah
+    /// menyentuh SQLite; hint disimpan di task dan juga tidak dipersisten.
+    /// Batas bitrate justru dipersisten — lihat [`DownloadTask::max_bandwidth`].
     fn add_url_with_context(
         &mut self,
         url: String,
         referer: Option<String>,
         cookie: Option<Cookie>,
         filename_hint: Option<FilenameHint>,
+        max_bandwidth: Option<u64>,
     ) {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
         // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
@@ -479,6 +489,13 @@ impl App {
                 ui::truncate(hint.as_str(), 60)
             ));
         }
+        // Batas bitrate dicatat di sini, bukan hanya saat master playlist
+        // dibaca: untuk berkas tunggal dan media playlist angkanya tidak
+        // berpengaruh sama sekali, dan user yang memasang batas berhak tahu
+        // bahwa permintaannya diterima walau tidak ada tangga kualitas.
+        if let Some(limit) = max_bandwidth {
+            diag::log(format!("🎚️  Batas bitrate diminta user: {} kbps", limit / 1000));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
@@ -498,6 +515,7 @@ impl App {
             kind: "file".into(),
             manifest_url: String::new(),
             duration_secs: 0.0,
+            max_bandwidth: max_bandwidth.unwrap_or(0),
         };
         let _ = self.db.insert(&db_task);
         self.tasks.insert(
@@ -508,6 +526,7 @@ impl App {
                 resolved_url: None,
                 referer,
                 filename_hint,
+                max_bandwidth,
                 filename: "probing...".to_string(),
                 total_size: 0,
                 downloaded: 0,
@@ -553,6 +572,7 @@ impl App {
         referer: Option<String>,
         cookie: Option<Cookie>,
         filename_hint: Option<FilenameHint>,
+        max_bandwidth: Option<u64>,
     ) {
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
@@ -574,11 +594,13 @@ impl App {
                     return;
                 }
             };
+            // Diikat lebih dulu: enam argumen dalam satu panggilan sudah
+            // melewati batas lebar rustfmt, dan memecah panggilan ini menjadi
+            // sembilan baris tidak membuatnya lebih mudah dibaca.
             let hint = filename_hint.as_ref();
-            match dl
-                .probe(&url, referer.as_deref(), cookie.as_ref(), hint)
-                .await
-            {
+            let referer = referer.as_deref();
+            let cookie = cookie.as_ref();
+            match dl.probe(&url, referer, cookie, hint, max_bandwidth).await {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }
@@ -611,13 +633,14 @@ impl App {
                         t.url.clone(),
                         t.referer.clone(),
                         t.filename_hint.clone(),
+                        t.max_bandwidth,
                     )
                 })
             };
             match next {
-                Some((id, url, referer, filename_hint)) => {
+                Some((id, url, referer, filename_hint, max_bandwidth)) => {
                     let cookie = self.cookies.get(&id).cloned();
-                    self.spawn_probe(id, url, referer, cookie, filename_hint)
+                    self.spawn_probe(id, url, referer, cookie, filename_hint, max_bandwidth)
                 }
                 None => break,
             }
@@ -888,6 +911,7 @@ impl App {
                     request.referer,
                     request.cookie,
                     request.filename_hint,
+                    request.max_bandwidth,
                 );
             }
 
@@ -1636,6 +1660,18 @@ pub fn cursor_byte_index(text: &str, char_index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+/// 0 di kolom `max_bandwidth` berarti "tidak dibatasi".
+///
+/// Angka itu tidak boleh ikut terbawa sebagai batas: `pick_variant` dengan
+/// batas 0 bit/detik tidak gagal, melainkan memilih kualitas TERENDAH, jadi
+/// seluruh riwayat lama diam-diam turun kualitasnya sesudah upgrade.
+fn ceiling_or_none(value: u64) -> Option<u64> {
+    match value {
+        0 => None,
+        limit => Some(limit),
+    }
+}
+
 /// Kolom TEXT kosong di DB dibaca sebagai `None`, bukan `Some("")`.
 fn non_empty(value: String) -> Option<String> {
     match value.trim() {
@@ -1784,6 +1820,7 @@ mod tests {
             resolved_url: None,
             referer: None,
             filename_hint: None,
+            max_bandwidth: None,
             filename: "index.ts".into(),
             total_size: 0,
             downloaded: 0,
@@ -1846,6 +1883,7 @@ mod tests {
             external_audio: false,
             container: "ts",
             detail: "3 segmen".into(),
+            quality: Some("1280x720 @ 2800 kbps".into()),
         });
         assert!(task.is_stream());
     }
@@ -1918,6 +1956,14 @@ mod tests {
         );
     }
 
+    // ── batas bitrate pilihan user ──
+
+    #[test]
+    fn a_zero_ceiling_means_unlimited_not_zero_bit_per_second() {
+        assert_eq!(ceiling_or_none(0), None);
+        assert_eq!(ceiling_or_none(1_500_000), Some(1_500_000));
+    }
+
     // ── Pesan error yang dipersisten (temuan #5) ──
 
     #[test]
@@ -1957,6 +2003,7 @@ mod tests {
                 resolved_url: None,
                 referer: None,
                 filename_hint: None,
+                max_bandwidth: None,
                 filename: "f".into(),
                 total_size: 0,
                 downloaded: 0,

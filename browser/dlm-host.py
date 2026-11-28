@@ -20,6 +20,7 @@ MAX_MESSAGE = 1024 * 1024  # 1 MB, batas keamanan ukuran pesan browser
 MAX_URL = 8192             # byte, selaras MAX_URL di src/server.rs
 MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
 MAX_HINT = 256             # byte, selaras MAX_HINT_LEN di src/download.rs
+MAX_BANDWIDTH = 2_000_000_000   # bit/detik, selaras MAX_BANDWIDTH_LIMIT di src/server.rs
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
 
 
@@ -210,7 +211,30 @@ def clean_filename_hint(value):
     return value
 
 
-def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None):
+def clean_max_bandwidth(value):
+    """Batas bitrate pilihan user (bit/detik), atau None kalau tak terpakai.
+
+    Panel browser mengirim satu angka sesudah user memilih kualitas maksimum
+    dari master playlist HLS. Hanya bilangan bulat positif sampai MAX_BANDWIDTH
+    yang diteruskan; sisanya dibuang DI SINI supaya DLM memakai kualitas
+    terbaik, bukan menolak permintaannya — aturan yang sama dengan
+    src/server.rs, jadi tidak ada nilai yang lolos di host lalu dibuang
+    diam-diam di DLM (atau sebaliknya).
+
+    Boolean ditolak lebih dulu karena di Python `isinstance(True, int)` benar,
+    dan batas 1 bit/detik sah bentuknya tapi jelas bukan maksud user. Pecahan
+    yang sebenarnya bulat (1500000.0) diterima dan dibulatkan: JavaScript tidak
+    punya tipe bilangan bulat, jadi bentuk itu wajar datang dari browser.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = int(value)
+    if number != value or number <= 0 or number > MAX_BANDWIDTH:
+        return None
+    return number
+
+
+def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandwidth=None):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
     payload = {"url": url}
     if referer:
@@ -219,6 +243,11 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None):
         payload["cookie"] = cookie
     if filename_hint:
         payload["filename_hint"] = filename_hint
+    # Tidak dikirim sama sekali kalau None: bagi DLM, tidak ada key berarti
+    # "kualitas terbaik", sedangkan 0 berarti "tidak ada kualitas yang cukup
+    # murah" dan hasilnya kualitas terendah.
+    if max_bandwidth:
+        payload["max_bandwidth"] = max_bandwidth
     last_error = None
     for path in candidate_socket_paths():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -284,6 +313,8 @@ def main():
         referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None
         cookie = clean_cookie(message.get("cookie")) if isinstance(message, dict) else None
         hint = clean_filename_hint(message.get("filename_hint")) if isinstance(message, dict) else None
+        raw_ceiling = message.get("max_bandwidth") if isinstance(message, dict) else None
+        ceiling = clean_max_bandwidth(raw_ceiling)
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
         if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
@@ -291,7 +322,7 @@ def main():
             continue
 
         try:
-            send_message(forward_to_dlm(url, referer, cookie, hint))
+            send_message(forward_to_dlm(url, referer, cookie, hint, ceiling))
         except Exception as e:
             send_message({"status": "error", "msg": describe_os_error(e)})
 

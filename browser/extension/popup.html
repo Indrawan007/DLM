@@ -61,6 +61,12 @@
   button.primary { background: #0b7285; border-color: #0b7285; color: #fff; }
   button.primary:hover { background: #0c8599; }
   button:disabled { opacity: .5; cursor: default; }
+  select {
+    font: inherit; color: inherit; background: #fff;
+    border: 1px solid #ced4da; border-radius: 4px; padding: 2px 4px; max-width: 15rem;
+  }
+  .quality { margin-top: 6px; align-items: center; gap: 6px; }
+  .quality label { white-space: nowrap; }
   .badge {
     display: inline-block; padding: 1px 6px; border-radius: 999px;
     font-size: 11px; font-weight: 600; background: #e7f5f7; color: #0b5563;
@@ -88,6 +94,7 @@
     section { border-color: #262a2d; }
     h2, .muted, .empty, header .host, th { color: #9aa4ad; }
     button { background: #262a2d; border-color: #3a4045; color: inherit; }
+    select { background: #1b1e20; border-color: #3a4045; }
     button:hover { background: #2f3438; }
     .stream { border-color: #2c3033; }
     .url { color: #c3cad1; }

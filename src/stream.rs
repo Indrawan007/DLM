@@ -150,7 +150,10 @@ impl Variant {
     /// "rata-rata" disebut eksplisit karena tidak sama dengan `BANDWIDTH` yang
     /// tertulis di playlist, dan user yang mencocokkan keduanya berhak tahu
     /// kenapa berbeda.
-    fn summarize(&self, by_average: bool) -> String {
+    ///
+    /// Publik karena dipakai di luar modul ini: label kualitas yang terpilih
+    /// ikut dilaporkan ke TUI lewat `ManifestSummary::quality`.
+    pub fn summarize(&self, by_average: bool) -> String {
         let resolution = match self.resolution {
             Some((width, height)) => format!("{width}x{height}"),
             None => "resolusi tidak disebut".to_string(),
@@ -434,6 +437,15 @@ pub struct ManifestSummary {
     pub container: &'static str,
     /// Ringkasan satu baris untuk log diagnostik.
     pub detail: String,
+    /// Kualitas yang dipilih dari master playlist, misalnya
+    /// `1920x1080 @ 4800 kbps rata-rata`. `None` kalau manifest-nya langsung
+    /// media playlist — tidak ada pilihan yang dibuat.
+    ///
+    /// Ini jawaban "DLM mengunduh yang mana?" tanpa harus membuka log: angka
+    /// yang ditulis di sini adalah angka yang dipakai memilih, jadi kalau user
+    /// membatasi bitrate dan hasilnya lebih rendah dari yang terbaik di
+    /// playlist, alasannya terlihat di baris yang sama.
+    pub quality: Option<String>,
 }
 
 impl ManifestSummary {
@@ -453,6 +465,7 @@ impl ManifestSummary {
             external_audio,
             container: media.output_extension(),
             detail: media.describe(),
+            quality: None,
         }
     }
 
@@ -1392,6 +1405,36 @@ clean-1080p.m3u8
     }
 
     #[test]
+    fn the_quality_label_names_the_number_that_was_used_to_pick_it() {
+        // Label inilah yang dilihat user di TUI, jadi satuannya harus angka
+        // yang benar-benar dipakai memilih — bukan angka lain yang kebetulan
+        // juga ada di playlist.
+        let playlist = master(MASTER);
+        let by_average = rate_basis(&playlist.variants);
+        // v1 tidak menyebut AVERAGE-BANDWIDTH, jadi seluruh peringkat (dan
+        // seluruh label) kembali ke puncak.
+        assert!(!by_average);
+        let rendah = &playlist.variants[0];
+        let tinggi = &playlist.variants[1];
+        assert_eq!(rendah.summarize(by_average), "640x360 @ 1280 kbps");
+        assert_eq!(tinggi.summarize(by_average), "1920x1080 @ 5000 kbps");
+
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,AVERAGE-BANDWIDTH=2600000,RESOLUTION=1280x720
+noisy-720p.m3u8
+";
+        let average = master(text);
+        assert!(rate_basis(&average.variants));
+        // Puncaknya 7000 kbps, tapi yang dipakai memilih — dan yang disebut di
+        // label — rata-ratanya.
+        assert_eq!(
+            average.variants[0].summarize(true),
+            "1280x720 @ 2600 kbps rata-rata"
+        );
+    }
+
+    #[test]
     fn peak_bandwidth_ranks_variants_that_declare_no_average() {
         // AVERAGE-BANDWIDTH opsional; tanpa itu BANDWIDTH satu-satunya dasar.
         let text = "\
@@ -1624,6 +1667,7 @@ video.m3u8
             external_audio: false,
             container: "ts",
             detail: String::new(),
+            quality: None,
         };
         let reason = summary.blocker().expect("stream terenkripsi ditolak");
         assert!(reason.contains("enkripsi"), "{reason}");
@@ -1641,6 +1685,7 @@ video.m3u8
             external_audio: true,
             container: "ts",
             detail: String::new(),
+            quality: None,
         };
         let reason = summary.blocker().expect("DASH ditolak");
         assert!(reason.contains("DASH"), "{reason}");
@@ -1658,6 +1703,7 @@ video.m3u8
             external_audio: true,
             container: "ts",
             detail: String::new(),
+            quality: None,
         };
         let reason = summary.blocker().expect("audio terpisah ditolak");
         assert!(reason.contains("bisu"), "{reason}");
@@ -1675,6 +1721,7 @@ video.m3u8
             external_audio: false,
             container: "ts",
             detail: String::new(),
+            quality: None,
         };
         assert!(summary.blocker().is_some());
     }
@@ -1691,6 +1738,7 @@ video.m3u8
             external_audio: false,
             container: "ts",
             detail: String::new(),
+            quality: None,
         };
         assert_eq!(summary.blocker(), None);
     }

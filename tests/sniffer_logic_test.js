@@ -313,8 +313,18 @@ function loadPopup() {
         },
         body: { appendChild() {}, removeChild() {} }
     };
+    // Pesan yang dikirim panel direkam, bukan dibalas: yang diuji adalah isi
+    // payload-nya (kontrak dengan background.js dan src/server.rs), dan
+    // memanggil callback-nya hanya akan menyentuh DOM yang tidak ada di sini.
+    const sent = [];
     const sandbox = {
-        chrome: {},
+        chrome: {
+            runtime: {
+                sendMessage(message) {
+                    sent.push(message);
+                }
+            }
+        },
         document: documentStub,
         navigator: {},
         URL: URL,
@@ -326,10 +336,13 @@ function loadPopup() {
             "\n;var __popup = { normalizeSettings, formatDuration, formatBandwidth, " +
             "kindLabel, kindClass, canSend, countKind, MAX_SENDABLE_FILES, " +
             "isDownloadableHls, activeKeyMethods, hintFor, streamLabel, " +
-            "manifestSummary, manifestWarning, variantList };",
+            "manifestSummary, manifestWarning, variantList, qualityOptions, " +
+            "qualityLabel, ceilingFor, sendUrl };",
         sandbox
     );
-    return sandbox.__popup;
+    const panel = sandbox.__popup;
+    panel.sent = sent;
+    return panel;
 }
 
 // Ringkasan manifest jadi satu string supaya assertion tidak rapuh terhadap
@@ -1185,6 +1198,59 @@ async function main() {
         check("objek kosong pakai nilai bawaan", panel.normalizeSettings({}).enabled, true);
         check("bukan objek pakai nilai bawaan", panel.normalizeSettings("x").minWidthPx, 200);
         check("nilai bawaan sama dengan content.js", panel.normalizeSettings(null).minDurationSecs, 10);
+    }
+
+    // ═══════════════════════════════════════════
+    console.log("\n— panel: pemilih kualitas —");
+    // ═══════════════════════════════════════════
+    {
+        const panel = loadPopup();
+        const base = "https://cdn.test/hls/master.m3u8";
+        const master = { kind: "hls", url: base, manifest: parsePlaylist(MASTER, base) };
+
+        // Tangga kualitas diurutkan tinggi lebih dulu: itulah urutan yang
+        // dibaca user sebagai "dari terbaik ke paling hemat", dan nilai tiap
+        // pilihan adalah bitrate yang dikirim ke DLM sebagai batas.
+        const options = panel.qualityOptions(master);
+        check("dua kualitas ditawarkan", options.length, 2);
+        check("kualitas tertinggi lebih dulu", options[0].value, 5000000);
+        check("labelnya menyebut resolusi dan bitrate", options[0].label, "1920x1080 5.0 Mbps");
+        check("kualitas terendah terakhir", options[1].value, 1280000);
+        check("label terendah ikut terbaca", options[1].label, "640x360 1.3 Mbps");
+
+        // Hanya master playlist yang punya pilihan. Media playlist langsung
+        // sudah satu kualitas, jadi menawarkan "pilihan" di sana adalah
+        // kebohongan yang membuat user menunggu kualitas yang tidak ada.
+        const vodUrl = "https://cdn.test/v.m3u8";
+        const vod = { kind: "hls", url: vodUrl, manifest: parsePlaylist(MEDIA, vodUrl) };
+        check("media playlist tidak menawarkan pilihan", panel.qualityOptions(vod).length, 0);
+        const file = { kind: "file", url: "https://cdn.test/a.mp4" };
+        check("berkas biasa tidak menawarkan pilihan", panel.qualityOptions(file).length, 0);
+        const gagal = { kind: "hls", manifest: { error: "403" } };
+        check("manifest gagal dibaca tidak menawarkan pilihan", panel.qualityOptions(gagal).length, 0);
+        check("stream tanpa manifest tidak menawarkan pilihan", panel.qualityOptions(null).length, 0);
+        const tanpaAngka = { kind: "hls", manifest: { isMaster: true, variants: [{ url: "a.m3u8" }] } };
+        check("variant tanpa bitrate tidak ditawarkan", panel.qualityOptions(tanpaAngka).length, 0);
+
+        // Yang dikirim ke DLM adalah BATAS, bukan index: DLM membaca master
+        // playlist-nya sendiri, jadi keduanya tidak perlu sepakat soal urutan.
+        // "Otomatis" (string kosong) harus jadi null, bukan 0 — 0 adalah batas
+        // yang tidak bisa dipenuhi variant mana pun dan hasilnya kualitas
+        // terendah, bukan terbaik.
+        check("pilihan jadi angka bitrate", panel.ceilingFor(master, "1280000"), 1280000);
+        check("otomatis jadi null", panel.ceilingFor(master, ""), null);
+        check("pilihan rusak jadi null", panel.ceilingFor(master, "abc"), null);
+        check("tanpa pilihan jadi null", panel.ceilingFor(master, undefined), null);
+        check("nol jadi null", panel.ceilingFor(master, "0"), null);
+        check("berkas biasa tidak pernah dibatasi", panel.ceilingFor(file, "1280000"), null);
+
+        // Payload yang benar-benar dikirim ke background.js.
+        panel.sendUrl(base, "https://situs.test/nonton", null, 1280000);
+        check("payload membawa batas bitrate", panel.sent[0].max_bandwidth, 1280000);
+        check("payload tetap membawa url", panel.sent[0].url, base);
+        check("payload tetap membawa referer", panel.sent[0].referer, "https://situs.test/nonton");
+        panel.sendUrl(base, "https://situs.test/nonton", null, null);
+        checkTrue("tanpa pilihan: key-nya tidak ada sama sekali", !("max_bandwidth" in panel.sent[1]));
     }
 
     console.log(fails === 0 ? "\nSEMUA LULUS" : `\n${fails} GAGAL`);

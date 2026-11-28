@@ -9,6 +9,55 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.16.0] - 2026-11-28
+
+### Added
+
+- **Pemilih kualitas stream HLS.** Kartu stream di panel browser sekarang memuat
+  `<select>` berisi tangga kualitas master playlist (`1920x1080 5.0 Mbps`,
+  `1280x720 2.4 Mbps`, …) dengan pilihan default "Otomatis — kualitas terbaik".
+  Yang dikirim ke DLM adalah **batas bitrate** dalam bit/detik, bukan nomor
+  variant: DLM membaca master playlist-nya sendiri lalu mengambil kualitas
+  terbaik yang tidak melewati batas itu. Bentuk ini dipilih karena panel dan DLM
+  membaca playlist pada waktu yang berbeda dan isinya bisa berubah di antaranya
+  (token diperbarui, kualitas ditambah) — batas bitrate tetap berarti hal yang
+  sama walau daftarnya bergeser, dan tidak pernah gagal: batas di bawah semua
+  variant menghasilkan kualitas terkecil, bukan penolakan.
+- **Protokol socket mendapat key opsional `max_bandwidth`** (aditif: tanpa key
+  itu perilakunya persis seperti sebelumnya). Nilainya disaring di TIGA lapisan
+  dengan aturan yang sama — `popup.js` (`ceilingFor`), `background.js`
+  (`cleanBandwidth`), `browser/dlm-host.py` (`clean_max_bandwidth`) — lalu
+  sekali lagi di `src/server.rs`: hanya bilangan bulat positif sampai
+  `MAX_BANDWIDTH_LIMIT` (2 Gbps) yang diteruskan, sisanya dibuang tanpa membuat
+  request ditolak.
+- **Kualitas yang terpilih terlihat di TUI**, bukan hanya di log: baris detail
+  stream sekarang `🎬 HLS · 1920x1080 @ 4800 kbps · segmen 12/480 · durasi
+  48:10` (`ManifestSummary::quality`). Log master playlist ikut menyebut batasnya
+  — `🎬 HLS master (batas 1500 kbps): …` — supaya "dipilih 640x360" terbaca
+  sebagai permintaan user, bukan sebagai kesalahan DLM.
+- **Batas bitrate dipersisten** di kolom `max_bandwidth` (migrasi aditif ke-6):
+  pilihan user bukan hasil probe yang bisa dihitung ulang, jadi task yang antri
+  lalu dijalankan sesudah restart — atau di-`[r]` retry — tetap menghormatinya.
+
+### Fixed
+
+- **Angka 0 tidak pernah sampai ke pemilihan kualitas.** Bagi `pick_variant`,
+  "tidak ada batas" dan "batas 0 bit/detik" adalah dua hal yang sangat berbeda:
+  yang pertama mengambil kualitas terbaik, yang kedua mengambil kualitas
+  TERENDAH (ia memang tidak pernah menolak). Karena itu 0 dibuang di ketiga
+  lapisan browser dan di `src/server.rs`, dan `ceiling_or_none` di `src/app.rs`
+  menerjemahkan 0 dari kolom DB kembali menjadi "tidak dibatasi" — tanpa itu
+  seluruh riwayat lama diam-diam turun ke kualitas terendah sesudah upgrade.
+
+Tes: 9 tes Rust baru (label kualitas memakai angka yang benar-benar dipakai
+memilih; batas bitrate sampai ke variant yang lebih rendah dan isi berkasnya
+diperiksa; batas di bawah semua variant tetap mengunduh yang terkecil; parsing
+`max_bandwidth` termasuk batas atasnya; round-trip SQLite; `ceiling_or_none`;
+baris detail TUI) sehingga 190 tes Rust. Di sisi browser: 17 assertion
+`cleanBandwidth`, 20 assertion panel (tangga kualitas, "otomatis" = null, isi
+payload), dan 8 tes end-to-end native host terhadap mock server yang meniru
+`parse_request`.
+
 ## [0.15.0] - 2026-11-28
 
 ### Added

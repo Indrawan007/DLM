@@ -51,10 +51,11 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(
-    fs.readFileSync(BG, "utf8") + "\n;__exports = { cleanHint, truncateToBytes, MAX_HINT };",
+    fs.readFileSync(BG, "utf8") +
+        "\n;__exports = { cleanHint, truncateToBytes, MAX_HINT, cleanBandwidth, MAX_BANDWIDTH };",
     sandbox
 );
-const { cleanHint, truncateToBytes, MAX_HINT } = sandbox.__exports;
+const { cleanHint, truncateToBytes, MAX_HINT, cleanBandwidth, MAX_BANDWIDTH } = sandbox.__exports;
 
 const encoder = new TextEncoder();
 const bytes = (value) => encoder.encode(value).length;
@@ -156,6 +157,26 @@ check("pemeriksa surrogate yatim benar-benar mendeteksi", hasLoneSurrogate("🎬
 // ── 7. truncateToBytes tidak mengubah yang sudah muat ────────────────────
 check("teks pendek tidak berubah", truncateToBytes("kabar.mp4", 256), "kabar.mp4");
 check("tepat di batas tidak berubah", truncateToBytes("a".repeat(MAX_HINT), MAX_HINT), "a".repeat(MAX_HINT));
+
+// ── 8. batas bitrate pilihan user ────────────────────────────────────────
+// Panel mengirim SATU angka (bit/detik) sesudah user memilih kualitas
+// maksimum. Yang tidak masuk akal dibuang di sini, bukan diteruskan: bagi DLM
+// tidak ada key `max_bandwidth` berarti "kualitas terbaik", sedangkan 0
+// berarti "tidak ada variant yang cukup murah" dan hasilnya kualitas TERENDAH.
+// Salah terusan satu angka kecil itu berubah jadi unduhan yang jauh lebih jelek.
+check("angka bulat positif diteruskan", cleanBandwidth(1500000), 1500000);
+check("tepat di batas atas diteruskan", cleanBandwidth(MAX_BANDWIDTH), MAX_BANDWIDTH);
+check("di atas batas atas dibuang", cleanBandwidth(MAX_BANDWIDTH + 1), null);
+// Angka dari halaman bisa datang sebagai string; JavaScript tidak punya tipe
+// bilangan bulat, jadi yang diterima di sini selalu dinormalkan jadi number.
+check("string angka dinormalkan", cleanBandwidth("1500000"), 1500000);
+check("0 dibuang: itu batas terendah, bukan otomatis", cleanBandwidth(0), null);
+for (const value of [-1, 1.5, NaN, Infinity, null, undefined, "", {}, [], true, false]) {
+    check(`tidak masuk akal dibuang: ${String(value)}`, cleanBandwidth(value), null);
+}
+// Pembanding: kalau pemeriksaannya selalu mengembalikan null, semua di atas
+// lulus tanpa membuktikan apa pun.
+check("pemeriksa batas benar-benar bisa meloloskan angka", typeof cleanBandwidth(2500000), "number");
 
 console.log(fails === 0 ? "\nSEMUA LULUS" : `\n${fails} GAGAL`);
 process.exit(fails === 0 ? 0 : 1);

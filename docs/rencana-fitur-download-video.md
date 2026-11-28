@@ -581,12 +581,34 @@ angkanya tidak berarti hal yang sama di setiap playlist:
   lama), dan tanpa pemecah seri yang terpilih adalah yang kebetulan muncul
   terakhir — pilihan yang tidak bisa dijelaskan ke user.
 
-Dan karena pemilih interaktif belum ada, log-nya yang bicara. Satu baris
-`MasterPlaylist::describe()` memuat seluruh tangga kualitas (tinggi lebih dulu,
-codec hanya untuk yang terpilih supaya barisnya tidak terpotong batas log)
-diakhiri `dipilih …`, dan dicatat **sebelum** playlist variant diambil: kalau
-URL variant itu mati atau butuh cookie lain, user tetap bisa melihat pilihan
-mana yang sedang dicoba.
+Log-nya yang bicara lebih dulu. Satu baris `MasterPlaylist::describe()` memuat
+seluruh tangga kualitas (tinggi lebih dulu, codec hanya untuk yang terpilih
+supaya barisnya tidak terpotong batas log) diakhiri `dipilih …`, dan dicatat
+**sebelum** playlist variant diambil: kalau URL variant itu mati atau butuh
+cookie lain, user tetap bisa melihat pilihan mana yang sedang dicoba.
+
+Sejak `0.16.0` (M4 butir 4b) pemilih interaktifnya ada, dan bentuknya adalah
+**batas bitrate**, bukan indeks atau URL variant:
+
+- Panel browser sudah memuat tangga kualitas untuk ringkasan manifest, jadi
+  `<select>` di kartu stream tidak memerlukan request tambahan maupun state
+  baru; pilihan default-nya "Otomatis" yang berarti **tidak ada key
+  `max_bandwidth` sama sekali** di payload.
+- Indeks variant ditolak sebagai bentuk protokol: panel dan DLM membaca
+  playlist yang sama tapi pada waktu yang berbeda, dan master playlist bisa
+  berubah di antara keduanya (token diperbarui, kualitas ditambah). Batas
+  bitrate tetap berarti hal yang sama walau daftarnya bergeser, dan tidak
+  pernah gagal — kalau batasnya di bawah semua variant, `pick_variant`
+  mengambil yang terkecil, bukan menolak unduhan.
+- Batasnya dibandingkan dengan dasar yang sama seperti peringkatnya
+  (`AVERAGE-BANDWIDTH` bila seluruh variant menyatakannya, §6.5), jadi angka
+  yang dilihat user di panel dan angka yang dipakai memilih tidak pernah
+  berbeda satuan.
+- Kualitas yang terpilih sekarang juga muncul di baris detail TUI
+  (`🎬 HLS · 1920x1080 @ 4800 kbps · segmen 12/480 · durasi 48:10`) lewat
+  `ManifestSummary::quality`, dan batasnya ikut disebut di baris log master
+  (`🎬 HLS master (batas 1500 kbps): …`) supaya "dipilih 640x360" terbaca
+  sebagai permintaan user, bukan sebagai kesalahan.
 
 ---
 
@@ -605,7 +627,8 @@ Request:
   "url": "https://cdn.example.com/video.mp4?token=…",
   "referer": "https://example.com/halaman",
   "cookie": "sess=…",
-  "filename_hint": "Judul Video dari Halaman"
+  "filename_hint": "Judul Video dari Halaman",
+  "max_bandwidth": 1500000
 }
 ```
 
@@ -613,14 +636,25 @@ Request:
 | --- | --- |
 | `url`, `referer`, `cookie` | ada sejak sebelum dokumen ini |
 | `filename_hint` | **ada sejak `0.12.0`** (M1) |
+| `max_bandwidth` | **ada sejak `0.16.0`** (M4 butir 4b) — bit/detik, opsional; tidak ada key berarti kualitas terbaik |
 | `page_title` | **dibatalkan** — satu keperluan cukup satu field; lihat §4.6 |
-| `kind` (`file` / `hls` / `dash`) | usulan Fase 3, belum ada |
-| `duration_secs` | usulan Fase 3, belum ada |
+| `kind` (`file` / `hls` / `dash`) | usulan Fase 3, **tidak pernah ada** — DLM mengenali jenis dari jawaban server |
+| `duration_secs` | usulan Fase 3, **tidak pernah ada** — dihitung sendiri dari playlist |
 
 Respons tidak berubah: `{"status":"ok"}` atau `{"status":"error","msg":"…"}`.
 Batas `filename_hint` adalah `MAX_HINT_LEN = 256` **byte** di
 `src/download.rs`, dicerminkan `MAX_HINT` di `browser/dlm-host.py` dan di
 `background.js` — ketiganya dihitung dalam byte UTF-8, bukan jumlah karakter.
+
+`max_bandwidth` diperlakukan dengan pola yang sama: `MAX_BANDWIDTH_LIMIT =
+2_000_000_000` bit/detik di `src/server.rs`, dicerminkan `MAX_BANDWIDTH` di
+`browser/dlm-host.py` dan `background.js`. Nilainya bukan string jadi tidak ada
+permukaan injeksi baru, tapi aturannya tetap harus sama di tiga tempat — kalau
+host meloloskan angka yang ditolak DLM, user melihat pilihannya "terkirim" lalu
+diabaikan tanpa pesan. Di ketiga lapisan nilai yang tidak masuk akal (0,
+negatif, pecahan, di atas batas) DIBUANG, bukan membuat request ditolak:
+kehilangan batas kualitas berarti user dapat kualitas terbaik, sedangkan
+menolak request berarti user tidak dapat apa-apa.
 
 ### 7.2 Setiap field baru adalah permukaan injeksi baru
 
@@ -854,8 +888,8 @@ M3  Fase 3 — HLS  (keputusan: OPSI B MURNI, tanpa ffmpeg)
 M4  — sisa yang sadar ditunda di §6.5
     ├─ 4a  dekripsi AES-128 (crate `aes`+`cbc` tidak bisa ditambah offline;
     │      jalan lainnya menulis AES-128-CBC sendiri ~250 baris + vektor NIST)
-    ├─ 4b  pemilih kualitas di TUI/panel (sekarang: peringkat bitrate otomatis,
-    │      seluruh tangga kualitas + yang terpilih sudah dicatat di log)
+    ├─ 4b  ✔ pemilih kualitas — batas bitrate dari panel sampai ke     RILIS 0.16.0
+    │      pick_variant, kualitas terpilih tampil di baris detail TUI
     ├─ 4c  ✔ #EXT-X-BYTERANGE — satu URL, banyak segmen ber-offset     RILIS 0.15.0
     ├─ 4d  jendela unduhan paralel per segmen
     └─ 4e  DASH — hanya masuk akal kalau muxer MP4 sendiri ditulis
@@ -916,14 +950,20 @@ Masih terbuka untuk M4:
 7. **AES-128** — butuh crate `aes` + `cbc` (atau implementasi AES-128-CBC
    sendiri ~200 baris + tes vektor resmi). Sampai itu ada, stream terenkripsi
    ditolak, dan panel tidak menawarkan tombol kirimnya.
-8. **Pemilih kualitas** — peringkat otomatis sudah memakai dasar yang benar
-   (`AVERAGE-BANDWIDTH` bila ada, §6.5) dan keputusannya sudah terlihat di log,
-   tapi belum bisa diubah user. Perlu UI: master playlist bisa memuat 6 kualitas
-   dan user di koneksi meteran ingin memilih. `pick_variant` sudah menerima
-   `max_bandwidth: Option<u64>` dan tidak pernah menolak (batas keketatan →
-   kualitas terdekat di bawahnya), jadi yang kurang hanya jalur angkanya dari
-   panel ke DLM: protokol socket perlu diperluas (field `max_bandwidth` atau
-   indeks variant) — perubahan aditif, bukan breaking.
+8. **Pemilih kualitas** — ✔ dikerjakan di M4 (`0.16.0`). Jalur angkanya ternyata
+   memang satu-satunya yang kurang, dan dugaan di atas terbukti: protokol socket
+   diperluas secara aditif (`max_bandwidth`, §7.1) tanpa mengubah satu pun
+   perilaku lama. Bentuknya BATAS bitrate, bukan indeks variant — lihat alasan
+   lengkapnya di §6.5. Yang di luar dugaan: yang paling perlu dijaga justru
+   arti angka 0. "Tidak ada key" berarti kualitas terbaik, sedangkan
+   `max_bandwidth: 0` berarti "tidak ada variant yang cukup murah" dan
+   `pick_variant` menjawabnya dengan kualitas TERENDAH (ia memang tidak pernah
+   menolak). Jadi ketiga lapisan — popup, background/host, dan `src/server.rs` —
+   membuang 0, nilai negatif, pecahan, dan angka di atas 2 Gbps sebelum angka
+   itu sempat menjadi pilihan yang tidak dimaksudkan siapa pun. Kolom
+   `max_bandwidth` di SQLite memakai 0 untuk "tidak ada", dan `ceiling_or_none`
+   di `src/app.rs` yang menerjemahkannya balik; tanpa itu seluruh riwayat lama
+   diam-diam turun ke kualitas terendah sesudah upgrade.
 9. **Jendela unduhan paralel** — sekuensial dulu (§6.5). Format berkas di disk
    sudah mendukung paralel (satu part file per segmen), yang belum ada hanya
    penjadwalannya.
@@ -945,9 +985,13 @@ Masih terbuka untuk M4:
 
 **Ketiga kolom sudah dikerjakan** (rilis `0.12.0`, `0.13.0`, `0.14.0`):
 ✔ = selesai, ✏️ = diubah, ➕ = berkas baru, — = tidak tersentuh. Catatan
-penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 (`0.15.0`,
-`#EXT-X-BYTERANGE`) hanya menyentuh `src/stream.rs`, `src/download.rs`, dan
-dokumen ini — tidak ada berkas baru dan tidak ada perubahan protokol.
+penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh dua hal:
+`0.15.0` (`#EXT-X-BYTERANGE`) hanya mengubah `src/stream.rs` dan
+`src/download.rs` tanpa berkas baru dan tanpa perubahan protokol; `0.16.0`
+(pemilih kualitas) menambah field `max_bandwidth` di protokol socket dan
+menyentuh `src/{server,app,db,stats,ui,download,stream}.rs`,
+`browser/extension/{popup.js,popup.html,background.js}`, `browser/dlm-host.py`,
+dan kedua berkas tes browser — juga tanpa berkas baru.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |

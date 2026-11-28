@@ -125,6 +125,7 @@ mod tests {
             kind: "file".into(),
             manifest_url: String::new(),
             duration_secs: 0.0,
+            max_bandwidth: 0,
         }
     }
 

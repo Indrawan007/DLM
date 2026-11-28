@@ -8,6 +8,7 @@ MAX_URL = 8192       # src/server.rs  MAX_URL
 MAX_REFERER = 8192   # src/server.rs  MAX_REFERER
 MAX_COOKIE = 32768   # src/download.rs MAX_COOKIE_LEN
 MAX_HINT = 256       # src/download.rs MAX_HINT_LEN
+MAX_BANDWIDTH = 2_000_000_000   # src/server.rs MAX_BANDWIDTH_LIMIT
 
 path = sys.argv[1]
 try: os.unlink(path)
@@ -52,10 +53,24 @@ def clean_filename_hint(value):
     return leaf
 
 
+def clean_max_bandwidth(value):
+    """Meniru `as_u64()` + filter di src/server.rs.
+
+    serde_json hanya memberi u64 untuk bilangan bulat non-negatif yang muat,
+    jadi di Rust `1.5`, `"1500000"`, `-1`, dan `true` semuanya jadi None.
+    Di Python `isinstance(True, int)` benar, jadi bool ditolak eksplisit.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0 or value > MAX_BANDWIDTH:
+        return None
+    return value
+
+
 def parse_request(s):
     """Sama dengan `parse_request` di src/server.rs.
 
-    Kembalikan (url, referer, cookie, filename_hint).
+    Kembalikan (url, referer, cookie, filename_hint, max_bandwidth).
 
     Mock ini harus meniru parser aslinya (json.loads), bukan mencari substring
     '"url"' secara manual — parser naif seperti itu justru sudah dibuang dari
@@ -68,14 +83,14 @@ def parse_request(s):
     """
     s = s.strip()
     if not s:
-        return None, None, None, None
+        return None, None, None, None, None
     if s.startswith("{"):
         try:
             data = json.loads(s)
         except ValueError:
-            return None, None, None, None
+            return None, None, None, None, None
         if not isinstance(data, dict):
-            return None, None, None, None
+            return None, None, None, None, None
         url = data.get("url")
         url = url if isinstance(url, str) else None
         referer = data.get("referer")
@@ -85,12 +100,16 @@ def parse_request(s):
                 referer = None
         else:
             referer = None
-        return url, referer, clean_cookie(data.get("cookie")), clean_filename_hint(
-            data.get("filename_hint")
+        return (
+            url,
+            referer,
+            clean_cookie(data.get("cookie")),
+            clean_filename_hint(data.get("filename_hint")),
+            clean_max_bandwidth(data.get("max_bandwidth")),
         )
     if s.startswith(("http://", "https://")):
-        return s, None, None, None
-    return None, None, None, None
+        return s, None, None, None, None
+    return None, None, None, None, None
 
 
 def handle(c):
@@ -102,7 +121,7 @@ def handle(c):
         if len(line) > MAX_LINE:
             reply = {"status": "error", "msg": "url too long"}
         else:
-            url, referer, cookie, hint = parse_request(line.decode())
+            url, referer, cookie, hint, ceiling = parse_request(line.decode())
             if url and url.startswith(("http://", "https://")):
                 if len(url) > MAX_URL:
                     reply = {"status": "error", "msg": "url too long"}
@@ -122,6 +141,11 @@ def handle(c):
                     # komponen path dibuang, supaya traversal ikut teruji.
                     if hint:
                         reply["filename_hint"] = hint
+                    # Batas bitrate digema apa adanya: test E2E harus bisa
+                    # memastikan angka pilihan user sampai ke DLM, bukan hilang
+                    # di native host.
+                    if ceiling:
+                        reply["max_bandwidth"] = ceiling
             elif url:
                 reply = {"status": "error", "msg": "invalid url"}
             else:

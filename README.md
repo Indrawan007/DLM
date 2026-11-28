@@ -366,8 +366,19 @@ biasa, lalu disambung jadi satu berkas.
   ekstensi `.mp4`. Nama berkas turunan manifest (`index.m3u8`) diganti
   ekstensinya mengikuti container itu; judul halaman tempat video diputar tetap
   dipakai sebagai usulan nama seperti pada unduhan biasa.
-- **Kualitas dipilih otomatis, dan pilihannya disebut di log.** Dari master
-  playlist DLM mengambil variant ber-bitrate tertinggi. Angka yang dipakai
+- **Kualitas bisa dibatasi dari panel browser.** Kartu stream HLS di panel
+  memuat `<select>` berisi tangga kualitas master playlist — `1920x1080 5.0
+  Mbps`, `1280x720 2.4 Mbps`, dan seterusnya — dengan pilihan default
+  "Otomatis". Yang dikirim ke DLM adalah **batas bitrate** (bit/detik), bukan
+  nomor variant: DLM membaca master playlist-nya sendiri dan mengambil kualitas
+  terbaik yang tidak melewati batas itu. Bentuk ini tidak bergantung pada urutan
+  variant yang sama di kedua sisi (playlist bisa berubah antara panel membaca
+  dan DLM mengunduh), dan tidak pernah gagal — batas yang lebih rendah dari
+  semua variant menghasilkan kualitas terkecil, bukan penolakan. Batasnya ikut
+  tersimpan di `downloads.db`, jadi task yang antri lalu dijalankan sesudah
+  restart tetap menghormati pilihan itu. Kualitas yang benar-benar terpilih
+  muncul di baris detail TUI, dan tanpa pilihan apa pun perilakunya persis
+  seperti sebelumnya: variant ber-bitrate tertinggi. Angka yang dipakai
   adalah `AVERAGE-BANDWIDTH` kalau SELURUH variant menyatakannya, dan kembali ke
   `BANDWIDTH` kalau ada satu saja yang tidak: `BANDWIDTH` adalah laju puncak, dan
   encoder VBR justru menaruh puncak tinggi pada kualitas rendah (scene kompleks
@@ -376,9 +387,9 @@ biasa, lalu disambung jadi satu berkas.
   dengan puncak dalam satu perbandingan juga tidak adil, karena rata-rata pasti
   di bawah puncak. Seri dipecah oleh tinggi gambar, bukan oleh urutan di
   playlist. Baris `🎬 HLS master: …` di log diagnostik (`[l]`) memuat seluruh
-  tangga kualitas dan menutupnya dengan `dipilih …` beserta codec-nya, jadi tidak
-  perlu menebak dari ukuran berkas. Belum ada pemilih kualitas di TUI — itu
-  pekerjaan Fase berikutnya.
+  tangga kualitas dan menutupnya dengan `dipilih …` beserta codec-nya (dan
+  menyebut batasnya, `🎬 HLS master (batas 1500 kbps): …`, kalau user memasangnya),
+  jadi tidak perlu menebak dari ukuran berkas.
 - **Segmen yang berbagi satu berkas didukung.** Playlist `#EXT-X-BYTERANGE`
   memotong satu berkas besar menjadi banyak segmen (umum pada fMP4 dan arsip
   siaran). DLM mengirim header `Range` per segmen, menolak server yang
@@ -398,8 +409,9 @@ biasa, lalu disambung jadi satu berkas.
 - **Progress dan ETA.** Playlist tidak pernah menyebut ukuran byte, jadi angka
   "total" adalah perkiraan dari rata-rata segmen yang sudah masuk dan dikoreksi
   jadi ukuran berkas sebenarnya begitu penggabungan selesai. Yang pasti adalah
-  jumlah segmen dan durasi, dan keduanya ditampilkan di baris detail
-  (`🎬 HLS · segmen 120/900 · durasi 30:00`).
+  jumlah segmen dan durasi, dan keduanya ditampilkan di baris detail bersama
+  kualitas yang terpilih
+  (`🎬 HLS · 1920x1080 @ 4800 kbps · segmen 120/900 · durasi 30:00`).
 - **Playlist live diunduh sebagai snapshot.** Tanpa `#EXT-X-ENDLIST` tidak ada
   titik selesai, jadi DLM mengambil segmen yang terdaftar saat itu, mencatatnya
   di log diagnostik (`[l]`), lalu selesai. Mengekor live stream tanpa batas

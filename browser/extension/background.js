@@ -27,6 +27,11 @@ const MAX_COOKIE = 32768;
 // banyak byte daripada karakternya, dan kalau lebihan itu lolos, DLM membuang
 // seluruh hint diam-diam.
 const MAX_HINT = 256;
+// Batas bitrate tertinggi yang diteruskan ke DLM, dalam bit/detik. Selaras
+// MAX_BANDWIDTH_LIMIT di src/server.rs: angka di atas ini hampir pasti salah
+// kirim (Mbps tertulis sebagai bps, atau timestamp), dan DLM akan membuangnya
+// juga — jadi lebih baik tidak dikirim sama sekali.
+const MAX_BANDWIDTH = 2000000000;
 // Jenis pesan dari content script (content.js) dan dari popup.js.
 const VIDEO_MESSAGE = "dlm-video";
 
@@ -69,7 +74,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // sendToDLM karena bukan http(s), jadi unduhan dikirim tanpa Referer.
     const senderUrl = sender && typeof sender.url === "string" ? sender.url : "";
     const referer = /^https?:\/\//i.test(senderUrl) ? senderUrl : message.referer;
-    sendToDLM(message.url, referer, message.filename_hint);
+    sendToDLM(message.url, referer, message.filename_hint, message.max_bandwidth);
     sendResponse({ ok: true });
     // `false` = tidak ada balasan asinkron; sendToDLM berjalan di belakang.
     return false;
@@ -132,6 +137,26 @@ function cookiesFor(url) {
 // per request, jadi CR/LF di dalam field apa pun memecah satu request menjadi
 // dua dan bisa menyelundupkan URL lain ke antrian unduh. Alasannya persis
 // seperti cookie ditolak utuh alih-alih dirapikan.
+// Batas bitrate (bit/detik) yang layak diteruskan ke DLM, atau null.
+//
+// Pecahan ditolak walau DLM juga akan menolaknya: lebih baik satu aturan
+// di dua tempat daripada nilai yang "hampir" benar sampai ke pemilihan
+// kualitas. Boolean ditolak lebih dulu karena di JavaScript `Number(true)`
+// adalah 1 — batas 1 bit/detik yang sah bentuknya tapi jelas bukan maksud user.
+function cleanBandwidth(value) {
+    if (typeof value === "boolean" || value === null || value === "") {
+        return null;
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number) || number !== Math.floor(number)) {
+        return null;
+    }
+    if (number <= 0 || number > MAX_BANDWIDTH) {
+        return null;
+    }
+    return number;
+}
+
 function cleanHint(value) {
     if (typeof value !== "string") {
         return null;
@@ -166,7 +191,7 @@ function truncateToBytes(text, limit) {
     return result;
 }
 
-async function sendToDLM(url, referer, filenameHint) {
+async function sendToDLM(url, referer, filenameHint, maxBandwidth) {
     const message = { url: url };
     // pageUrl = halaman tempat link diklik. DLM meneruskannya sebagai header
     // Referer, karena banyak situs menolak request tanpa itu (hotlink
@@ -183,6 +208,14 @@ async function sendToDLM(url, referer, filenameHint) {
     const hint = cleanHint(filenameHint);
     if (hint) {
         message.filename_hint = hint;
+    }
+    // Batas bitrate pilihan user dari panel. Hanya dikirim kalau berupa
+    // bilangan bulat positif yang masuk akal: tanpa key ini DLM mengambil
+    // kualitas terbaik, sedangkan key bernilai 0 akan membuatnya mengambil
+    // kualitas TERENDAH — dua hal yang sangat berbeda bagi user.
+    const ceiling = cleanBandwidth(maxBandwidth);
+    if (ceiling) {
+        message.max_bandwidth = ceiling;
     }
     // Cookie sesi login: banyak situs baru mau melayani berkasnya kalau
     // request terautentikasi. DLM menyimpannya HANYA di memori — tidak pernah

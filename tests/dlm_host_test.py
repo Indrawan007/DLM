@@ -131,6 +131,39 @@ check("filename_hint ber-CR ditolak, bukan dirapikan", (rc, res), (0, [{"status"
 # (sanitize_filename di src/download.rs). Mock di sini meniru DLM, jadi gema
 # yang kembali adalah bentuk akhirnya. Aturan potongnya sendiri dijaga unit
 # test Rust `filename_hint_keeps_only_the_last_path_component`.
+# Batas bitrate pilihan user dari panel (M4 butir 4b). Angka ini satu-satunya
+# jalur kualitas dari browser ke DLM: kalau hilang di host, unduhannya tetap
+# jalan — hanya saja selalu berkualitas penuh, dan user tidak pernah diberi tahu
+# bahwa pilihannya tidak dipakai.
+rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": 1500000}), live)
+check("batas bitrate dari panel diteruskan", (rc, res),
+      (0, [{"status": "ok", "max_bandwidth": 1500000}]))
+
+rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": 2000000000}), live)
+check("batas atas persis masih diterima", (rc, res),
+      (0, [{"status": "ok", "max_bandwidth": 2000000000}]))
+
+rc, res = run(frame({"url": "https://a.test/v.m3u8", "referer": "https://situs.test/nonton",
+                     "filename_hint": "Judul", "max_bandwidth": 800000}), live)
+check("batas bitrate ikut bersama referer dan nama usulan", (rc, res),
+      (0, [{"status": "ok", "referer": "https://situs.test/nonton",
+            "filename_hint": "Judul", "max_bandwidth": 800000}]))
+
+# 0 bukan "tidak memilih": bagi DLM itu batas yang tidak bisa dipenuhi variant
+# mana pun, dan hasilnya kualitas TERENDAH. Jadi host tidak meneruskannya.
+rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": 0}), live)
+check("batas 0 dibuang, bukan diteruskan", (rc, res), (0, [{"status": "ok"}]))
+
+for junk in (-1, 1.5, "1500000", None, True, 5_000_000_000, [], {"a": 1}):
+    rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": junk}), live)
+    check(f"batas tidak masuk akal dibuang: {junk!r}", (rc, res), (0, [{"status": "ok"}]))
+
+# Pecahan yang sebenarnya bulat datang wajar dari JavaScript (tidak punya tipe
+# bilangan bulat), jadi host membulatkannya dan DLM menerima satu bilangan bulat.
+rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": 1500000.0}), live)
+check("pecahan bulat dibulatkan, bukan dibuang", (rc, res),
+      (0, [{"status": "ok", "max_bandwidth": 1500000}]))
+
 rc, res = run(frame({"url": "https://a.test/v", "filename_hint": "../../.bashrc"}), live)
 check("path traversal dipotong jadi nama polos oleh DLM", (rc, res),
       (0, [{"status": "ok", "filename_hint": ".bashrc"}]))

@@ -267,8 +267,9 @@ function renderStreams() {
     if (countKind(streams, "hls") > 0) {
         notes.push(
             "Stream HLS dikirim sebagai manifest-nya: DLM mengunduh segmen satu per " +
-                "satu sendiri (tanpa ffmpeg), memilih kualitas terbaik dari master " +
-                "playlist, dan menyimpan hasilnya sebagai .ts atau .mp4. Stream " +
+                "satu sendiri (tanpa ffmpeg), memilih kualitas dari master playlist — " +
+                "yang terbaik, atau yang terbaik di bawah batas yang Anda pilih di " +
+                "kartu stream — dan menyimpan hasilnya sebagai .ts atau .mp4. Stream " +
                 "terenkripsi ditolak DLM dengan alasannya, jadi tombolnya " +
                 "disembunyikan di sini."
         );
@@ -375,13 +376,22 @@ function activeKeyMethods(manifest) {
 
 function renderStream(stream, streams) {
     const card = make("div", null, "stream");
+    const sendable = canSend(stream, streams);
+    // Pemilihnya dibuat lebih dulu dari tombolnya: klik tombol harus membaca
+    // nilai yang sedang terpilih, dan satu-satunya cara jujur melakukannya
+    // adalah memegang elemen itu sendiri — bukan menyalin nilainya ke state,
+    // karena panel dirender ulang kapan saja oleh flush sniffer dan salinan
+    // itu akan kembali ke "otomatis" tanpa user tahu.
+    const picker = sendable ? renderQualityPicker(stream) : null;
 
     const head = make("div", null, "row");
     head.appendChild(make("span", kindLabel(stream.kind), "badge " + kindClass(stream.kind)));
     head.appendChild(make("span", streamLabel(stream), "name"));
-    if (canSend(stream, streams)) {
+    if (sendable) {
         const send = make("button", "Kirim ke DLM", "primary");
-        send.addEventListener("click", () => sendStream(stream));
+        // Dibaca saat klik, bukan saat render.
+        const chosen = () => (picker ? picker.select.value : "");
+        send.addEventListener("click", () => sendStream(stream, chosen()));
         head.appendChild(send);
     }
     const copy = make("button", "Salin URL");
@@ -403,6 +413,10 @@ function renderStream(stream, streams) {
         card.appendChild(table);
     }
 
+    if (picker) {
+        card.appendChild(picker.row);
+    }
+
     const warning = manifestWarning(stream);
     if (warning) {
         const box = make("div", null, "row");
@@ -410,6 +424,37 @@ function renderStream(stream, streams) {
         card.appendChild(box);
     }
     return card;
+}
+
+// Satu baris `<select>` untuk membatasi kualitas, atau null kalau stream ini
+// tidak punya tangga kualitas untuk dipilih (berkas biasa, media playlist
+// langsung, atau master yang variant-nya tidak menyebut bitrate).
+//
+// Pilihan default adalah "otomatis", dan itu bukan sekadar label: nilainya
+// string kosong, jadi tidak ada `max_bandwidth` yang dikirim dan DLM memilih
+// kualitas terbaik seperti sebelumnya.
+function renderQualityPicker(stream) {
+    const options = qualityOptions(stream);
+    if (!options.length) {
+        return null;
+    }
+    const row = make("div", null, "row quality");
+    const select = make("select");
+    const auto = make("option", "Otomatis — kualitas terbaik");
+    auto.value = "";
+    select.appendChild(auto);
+    for (const option of options) {
+        const node = make("option", option.label);
+        node.value = String(option.value);
+        select.appendChild(node);
+    }
+    const label = make("label", "Maksimum ");
+    label.appendChild(select);
+    row.appendChild(label);
+    row.appendChild(
+        make("span", "DLM mengambil kualitas terbaik yang tidak melewati batas ini.", "muted")
+    );
+    return { row: row, select: select };
 }
 
 function kindLabel(kind) {
@@ -500,17 +545,7 @@ function variantList(variants) {
     }
     return variants
         .slice(0, 6)
-        .map((variant) => {
-            const parts = [];
-            if (variant.resolution) {
-                parts.push(variant.resolution);
-            }
-            const speed = formatBandwidth(variant.bandwidth);
-            if (speed) {
-                parts.push(speed);
-            }
-            return parts.join(" ") || "tanpa label";
-        })
+        .map(qualityLabel)
         .join(", ");
 }
 
@@ -563,11 +598,62 @@ function sendDirect() {
 // Kirim berkas media atau manifest yang terlihat di jaringan. Referer-nya URL
 // tab: request itu memang terjadi di halaman tersebut, dan banyak CDN menolak
 // tanpanya.
-function sendStream(stream) {
+function sendStream(stream, choice) {
     if (!canSend(stream, state.streams)) {
         return;
     }
-    sendUrl(stream.url, state.tab ? state.tab.url : "", hintFor(stream, state.tab));
+    const referer = state.tab ? state.tab.url : "";
+    const hint = hintFor(stream, state.tab);
+    sendUrl(stream.url, referer, hint, ceilingFor(stream, choice));
+}
+
+// Batas bitrate (bit/detik) yang dikirim ke DLM, atau null untuk "otomatis".
+//
+// Panel mengirim SATU angka, bukan index atau URL variant: DLM membaca master
+// playlist-nya sendiri dan mengambil kualitas terbaik yang tidak melewati
+// angka itu. Bentuk ini tidak bergantung pada urutan variant yang sama di
+// kedua sisi, dan tidak pernah gagal — kalau angkanya di bawah semua variant,
+// DLM mengambil yang terkecil, bukan menolak unduhannya.
+function ceilingFor(stream, choice) {
+    if (!stream || stream.kind !== "hls") {
+        return null;
+    }
+    const value = Number(choice);
+    if (!Number.isFinite(value) || value <= 0) {
+        return null;
+    }
+    return Math.floor(value);
+}
+
+// Tangga kualitas satu stream HLS, tinggi lebih dulu. [] berarti tidak ada
+// yang bisa dipilih: bukan master playlist, manifest-nya gagal dibaca, atau
+// tidak satu pun variant-nya menyebut angka bitrate.
+function qualityOptions(stream) {
+    if (!stream || stream.kind !== "hls") {
+        return [];
+    }
+    const manifest = stream.manifest;
+    if (!manifest || !manifest.isMaster || !Array.isArray(manifest.variants)) {
+        return [];
+    }
+    return manifest.variants
+        .filter((variant) => Number(variant.bandwidth) > 0)
+        .map((variant) => ({ value: Number(variant.bandwidth), label: qualityLabel(variant) }))
+        .sort((a, b) => b.value - a.value);
+}
+
+// Label satu variant: `1920x1080 5,0 Mbps`, atau `tanpa label` kalau master
+// playlist-nya tidak menyebut resolusi maupun bitrate.
+function qualityLabel(variant) {
+    const parts = [];
+    if (variant.resolution) {
+        parts.push(variant.resolution);
+    }
+    const speed = formatBandwidth(variant.bandwidth);
+    if (speed) {
+        parts.push(speed);
+    }
+    return parts.join(" ") || "tanpa label";
 }
 
 // Nama usulan untuk stream yang dikirim ke DLM, atau null.
@@ -589,27 +675,36 @@ function hintFor(stream, tab) {
     return title || null;
 }
 
-function sendUrl(url, referer, filenameHint) {
+function sendUrl(url, referer, filenameHint, maxBandwidth) {
+    const message = {
+        type: VIDEO_MESSAGE,
+        url: url,
+        referer: referer,
+        filename_hint: filenameHint
+    };
+    // Batas bitrate hanya dikirim kalau user memilih. Mengirim 0 atau null
+    // tidak sama dengan "tidak memilih": 0 adalah batas yang tidak bisa
+    // dipenuhi variant mana pun, dan DLM akan turun ke kualitas terendah.
+    if (maxBandwidth) {
+        message.max_bandwidth = maxBandwidth;
+    }
     try {
-        chrome.runtime.sendMessage(
-            { type: VIDEO_MESSAGE, url: url, referer: referer, filename_hint: filenameHint },
-            (response) => {
-                if (chrome.runtime.lastError) {
-                    setStatus("Gagal: " + chrome.runtime.lastError.message, true);
-                    return;
-                }
-                // background.js menjawab `ok` SEBELUM native host selesai
-                // bicara dengan DLM, jadi keberhasilan sesungguhnya muncul
-                // sebagai notifikasi. Bilang apa adanya di sini.
-                const ok = Boolean(response && response.ok);
-                setStatus(
-                    ok
-                        ? "Diteruskan ke DLM — hasilnya muncul sebagai notifikasi"
-                        : "Tidak dijawab background — coba muat ulang ekstensi",
-                    !ok
-                );
+        chrome.runtime.sendMessage(message, (response) => {
+            if (chrome.runtime.lastError) {
+                setStatus("Gagal: " + chrome.runtime.lastError.message, true);
+                return;
             }
-        );
+            // background.js menjawab `ok` SEBELUM native host selesai bicara
+            // dengan DLM, jadi keberhasilan sesungguhnya muncul sebagai
+            // notifikasi. Bilang apa adanya di sini.
+            const ok = Boolean(response && response.ok);
+            setStatus(
+                ok
+                    ? "Diteruskan ke DLM — hasilnya muncul sebagai notifikasi"
+                    : "Tidak dijawab background — coba muat ulang ekstensi",
+                !ok
+            );
+        });
     } catch (error) {
         setStatus("Gagal: " + messageOf(error), true);
     }

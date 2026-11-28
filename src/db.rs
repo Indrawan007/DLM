@@ -26,6 +26,13 @@ pub struct DbTask {
     pub manifest_url: String,
     /// Durasi stream dalam detik (0 kalau tidak diketahui).
     pub duration_secs: f64,
+    /// Batas bitrate pilihan user untuk stream HLS, dalam bit/detik; 0 berarti
+    /// tidak dibatasi (kualitas terbaik).
+    ///
+    /// Dipersisten karena pilihan ini harus bertahan sampai restart: task yang
+    /// antri semalaman dan baru jalan besok pagi tidak boleh diam-diam pindah
+    /// ke kualitas penuh, dan retry sesudah error juga tidak.
+    pub max_bandwidth: u64,
 }
 
 /// Skema untuk database baru.
@@ -41,7 +48,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS downloads (
     referer TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'file',
     manifest_url TEXT NOT NULL DEFAULT '',
-    duration_secs REAL NOT NULL DEFAULT 0
+    duration_secs REAL NOT NULL DEFAULT 0,
+    max_bandwidth INTEGER NOT NULL DEFAULT 0
 );";
 
 /// Kolom yang ditambahkan setelah v0.6.0, beserta DDL-nya.
@@ -49,7 +57,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS downloads (
 /// Setiap entri adalah satu kolom: `init_schema` memeriksa `PRAGMA table_info`
 /// dan hanya menjalankan DDL untuk kolom yang belum ada, jadi database dari
 /// versi mana pun di antara rilis-rilis ini tetap terbaca.
-const MIGRATIONS: [(&str, &str); 5] = [
+const MIGRATIONS: [(&str, &str); 6] = [
     (
         "error_msg",
         "ALTER TABLE downloads ADD COLUMN error_msg TEXT NOT NULL DEFAULT ''",
@@ -69,6 +77,10 @@ const MIGRATIONS: [(&str, &str); 5] = [
     (
         "duration_secs",
         "ALTER TABLE downloads ADD COLUMN duration_secs REAL NOT NULL DEFAULT 0",
+    ),
+    (
+        "max_bandwidth",
+        "ALTER TABLE downloads ADD COLUMN max_bandwidth INTEGER NOT NULL DEFAULT 0",
     ),
 ];
 
@@ -113,13 +125,13 @@ impl Database {
 
     pub fn insert(&self, task: &DbTask) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs,max_bandwidth)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![task.id, task.url, task.filename, task.total_size,
                     task.downloaded, task.status, task.num_chunks,
                     task.accept_ranges as i32, task.created_at,
                     task.error_msg, task.referer, task.kind,
-                    task.manifest_url, task.duration_secs],
+                    task.manifest_url, task.duration_secs, task.max_bandwidth],
         )?;
         Ok(())
     }
@@ -213,7 +225,7 @@ impl Database {
 
     pub fn get_all(&self) -> Result<Vec<DbTask>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs
+            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs,max_bandwidth
              FROM downloads ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -232,6 +244,7 @@ impl Database {
                 kind: row.get(11)?,
                 manifest_url: row.get(12)?,
                 duration_secs: row.get(13)?,
+                max_bandwidth: row.get(14)?,
             })
         })?;
         let mut tasks = Vec::new();
@@ -325,6 +338,7 @@ mod tests {
             kind: "file".into(),
             manifest_url: String::new(),
             duration_secs: 0.0,
+            max_bandwidth: 0,
         }
     }
 
@@ -455,6 +469,9 @@ mod tests {
         assert_eq!(all[0].kind, "file", "baris lama adalah unduhan berkas");
         assert_eq!(all[0].manifest_url, "");
         assert_eq!(all[0].duration_secs, 0.0);
+        // Baris lama dibuat sebelum batas bitrate ada: 0 = tidak dibatasi,
+        // jadi riwayat lama tetap mengunduh kualitas terbaik seperti semula.
+        assert_eq!(all[0].max_bandwidth, 0);
 
         // Kolom baru benar-benar bisa dipakai setelah migrasi.
         db.update_error("lama", "DNS gagal").unwrap();
@@ -488,6 +505,23 @@ mod tests {
         // REAL di SQLite: jangan sampai durasi dipotong jadi bilangan bulat,
         // kalau tidak total durasi playlist selalu meleset beberapa detik.
         assert!((read.duration_secs - 1861.234).abs() < 1e-6);
+        assert_eq!(read.max_bandwidth, 0, "tidak dibatasi");
+    }
+
+    #[test]
+    fn the_bandwidth_ceiling_survives_the_round_trip() {
+        // Batas bitrate adalah PILIHAN user, jadi ia tidak boleh hilang saat
+        // restart: task yang antri dan baru jalan besok pagi harus tetap
+        // mengunduh kualitas yang diminta, bukan kualitas penuh.
+        let db = db();
+        let mut stream = task("dibatasi", 1, "queued");
+        stream.kind = "hls".into();
+        stream.max_bandwidth = 1_500_000;
+        db.insert(&stream).unwrap();
+
+        let read = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(read.max_bandwidth, 1_500_000);
+        assert_eq!(read.id, "dibatasi");
     }
 
     #[test]
