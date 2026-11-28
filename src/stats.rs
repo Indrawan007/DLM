@@ -122,6 +122,10 @@ mod tests {
             created_at: created_at.into(),
             error_msg: String::new(),
             referer: String::new(),
+            kind: "file".into(),
+            manifest_url: String::new(),
+            duration_secs: 0.0,
+            max_bandwidth: 0,
         }
     }
 

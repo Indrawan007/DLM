@@ -9,6 +9,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+use crate::aes;
+use crate::stream;
+
 // ═══════════════════════════════════════════
 //  DATA TYPES
 // ═══════════════════════════════════════════
@@ -29,6 +32,11 @@ pub struct FileInfo {
     /// Header `Cookie` untuk situs yang baru melayani berkasnya setelah login.
     /// HANYA hidup di memori — tidak pernah dipersisten ke SQLite.
     pub cookie: Option<Cookie>,
+    /// Ringkasan manifest, kalau URL-nya ternyata playlist HLS/DASH dan bukan
+    /// berkas tunggal. `Some` berarti jalur unduh biasa tidak berlaku: body-nya
+    /// teks playlist, dan menyimpannya apa adanya memberi user berkas berekstensi
+    /// video yang tidak bisa diputar.
+    pub manifest: Option<stream::ManifestSummary>,
 }
 
 /// Panjang maksimum header `Cookie` yang diterima, dalam byte.
@@ -131,6 +139,127 @@ impl std::fmt::Debug for Cookie {
     }
 }
 
+/// Panjang maksimum nama berkas usulan dari ekstensi browser, dalam byte.
+///
+/// Jauh lebih kecil daripada `MAX_COOKIE_LEN`, dan memang tidak perlu besar:
+/// ini calon nama berkas, dan batas kebanyakan filesystem adalah 255 byte per
+/// komponen nama. `truncate_filename` nanti memotongnya lagi ke 200 byte.
+pub const MAX_HINT_LEN: usize = 256;
+
+/// Nama berkas usulan dari halaman tempat unduhan berasal.
+///
+/// URL video hasil CDN sering tidak mengandung nama yang berarti
+/// (`https://cdn.example.com/a1b2c3d4?token=…` → `a1b2c3d4`), sementara judul
+/// halaman tempat video itu diputar justru deskriptif. Ekstensi browser
+/// mengirim judul tersebut sebagai usulan, dan DLM memakainya HANYA kalau
+/// server tidak menyebut nama sendiri lewat `Content-Disposition`.
+///
+/// Dibungkus tipe sendiri supaya nilainya tidak mungkin masuk ke jalur
+/// penamaan berkas tanpa lewat [`FilenameHint::parse`]:
+///
+/// - Karakter kontrol ditolak **sebelum** trim, meniru `Cookie::for_url`.
+///   Protokol socket DLM satu baris per request, jadi CR/LF di dalam field apa
+///   pun memecah satu request menjadi dua dan membuka jalan menyuntik URL lain
+///   ke antrian.
+/// - Isinya disaring `sanitize_filename`, yang mengambil komponen terakhir
+///   saja: `../../.bashrc` dari halaman jahat menjadi `.bashrc`, bukan path
+///   yang keluar dari `download_dir`.
+/// - Sengaja **tidak** diperlakukan sebagai nama otoritatif. Flag
+///   `filename_from_content_disposition` / `filename_from_url_query` di
+///   `FileInfo` menentukan apakah probe boleh berhenti di HEAD dan apakah
+///   `Accept-Ranges` hasilnya bisa dipercaya — usulan dari halaman tidak
+///   memberi informasi itu, jadi hint tidak boleh menyalakan keduanya.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilenameHint(String);
+
+impl FilenameHint {
+    /// Bangun hint dari nilai mentah kiriman browser.
+    ///
+    /// Mengembalikan `None` kalau cacat. Hint yang cacat DIBUANG tanpa membuat
+    /// seluruh request ditolak — sama seperti perlakuan `referer` dan `cookie`
+    /// di `server::parse_request`: unduhannya sendiri tetap sah.
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(|character| character.is_control()) {
+            return None;
+        }
+        if raw.len() > MAX_HINT_LEN {
+            return None;
+        }
+        Some(Self(sanitize_filename(raw)?))
+    }
+
+    /// Nama berkas usulan, sudah tersanitasi.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Hint ditambah ekstensi dari nama turunan URL, kalau hint tidak punya.
+    ///
+    /// Judul halaman hampir tidak pernah mengandung ekstensi, dan berkas video
+    /// tanpa `.mp4` tidak dikenali pemutar maupun file manager — hasilnya
+    /// terasa seperti bug walau isinya benar. Ekstensi hanya ditambahkan kalau
+    /// hint memang tidak punya DAN nama fallback punya yang masuk akal.
+    pub fn with_extension_from(&self, fallback: &str) -> String {
+        if extension_of(&self.0).is_some() {
+            return self.0.clone();
+        }
+        match extension_of(fallback) {
+            Some(ext) => truncate_filename(&format!("{}{}", self.0, ext)),
+            None => self.0.clone(),
+        }
+    }
+}
+
+/// Ekstensi berkas di ujung nama, kalau ada dan masuk akal.
+///
+/// Sengaja ketat. Judul halaman bisa mengandung titik di tengah kalimat
+/// ("Versi 2. Sekarang lebih cepat!"), dan tanpa aturan ini potongan "Versi 2."
+/// akan diperlakukan sebagai nama yang sudah berekstensi. Syaratnya: titik
+/// bukan karakter pertama (`.bashrc` adalah nama, bukan ekstensi), sisanya
+/// pendek, dan seluruhnya alfanumerik ASCII.
+fn extension_of(name: &str) -> Option<&str> {
+    let position = name.rfind('.')?;
+    if position == 0 {
+        return None;
+    }
+    let ext = &name[position..];
+    // Satu titik + 1..=10 karakter ekstensi.
+    if ext.len() < 2 || ext.len() > 11 {
+        return None;
+    }
+    if ext[1..]
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric())
+    {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+/// Terapkan nama berkas usulan dari browser ke hasil probe.
+///
+/// Hanya berlaku kalau server tidak menyebut nama sendiri — `Content-Disposition`
+/// selalu menang karena server yang tahu isi berkasnya, sementara judul halaman
+/// hanya tebakan dari tempat video itu diputar.
+///
+/// `filename_from_url_query` ikut dimatikan saat hint terpakai, karena namanya
+/// sekarang bukan lagi berasal dari query URL. Kedua flag itu dibaca
+/// `probe` untuk memutuskan apakah HEAD sudah cukup, dan dibaca `App` saat
+/// retry untuk memutuskan apakah nama lama boleh diganti — membiarkannya
+/// menyala akan membuat usulan dari halaman diperlakukan sebagai nama
+/// otoritatif, persis yang tidak boleh terjadi.
+fn apply_filename_hint(info: &mut FileInfo, filename_hint: Option<&FilenameHint>) {
+    let Some(hint) = filename_hint else {
+        return;
+    };
+    if info.filename_from_content_disposition {
+        return;
+    }
+    info.filename = hint.with_extension_from(&info.filename);
+    info.filename_from_url_query = false;
+}
+
 #[derive(Debug, Clone)]
 pub struct ChunkInfo {
     pub index: usize,
@@ -141,9 +270,17 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
+    /// Hasil probe satu URL.
+    ///
+    /// [`FileInfo`] dibungkus `Box`. Event ini lewat di channel yang sama
+    /// dengan `ChunkProgress` dan `StreamProgress` yang dikirim berpuluh kali
+    /// per detik; tanpa `Box` setiap event kecil itu ikut memindahkan seluruh
+    /// isi `FileInfo` (URL, nama berkas, ringkasan manifest) bersamanya. Sejak
+    /// 0.16.0 `FileInfo` memuat label kualitas terpilih, dan clippy menolak
+    /// perbedaan ukuran antar-variant sebesar itu.
     Probed {
         task_id: String,
-        info: FileInfo,
+        info: Box<FileInfo>,
     },
     ProbeFailed {
         task_id: String,
@@ -157,6 +294,20 @@ pub enum DownloadEvent {
         task_id: String,
         chunk_index: usize,
         downloaded: u64,
+    },
+    /// Kemajuan unduhan stream: ukuran total (perkiraan sampai penggabungan
+    /// selesai) dan jumlah segmen yang sudah lengkap.
+    ///
+    /// Playlist HLS tidak pernah menyebut ukuran byte, hanya jumlah segmen dan
+    /// durasi. Tanpa event ini progress bar stream selamanya 0% dan ETA tidak
+    /// pernah muncul, karena `total_size` hasil probe memang 0. Angkanya
+    /// perkiraan dari rata-rata segmen yang sudah masuk, dan dikoreksi jadi
+    /// ukuran berkas sebenarnya begitu penggabungan selesai.
+    StreamProgress {
+        task_id: String,
+        total_bytes: u64,
+        segments_done: usize,
+        segments_total: usize,
     },
     Merging {
         task_id: String,
@@ -181,6 +332,100 @@ pub enum DownloadEvent {
     WorkerExited {
         task_id: String,
     },
+}
+
+// ═══════════════════════════════════════════
+//  STREAM HLS: SEGMENT STATE
+// ═══════════════════════════════════════════
+
+/// Jumlah percobaan untuk SATU segmen sebelum kegagalan diteruskan ke atas.
+///
+/// Kecil dan cepat: segmen berukuran megabyte, jadi mengulang satu segmen jauh
+/// lebih murah daripada mengulang seluruh unduhan — tetapi retry tanpa batas
+/// akan menyembunyikan playlist yang memang sudah kedaluwarsa.
+const MAX_SEGMENT_ATTEMPTS: u32 = 4;
+
+/// Batas ukuran jawaban server kunci, dalam byte.
+///
+/// Kunci AES-128 SELALU 16 byte (RFC 8216 §4.3.4.4), jadi angka ini bukan
+/// kelonggaran melainkan pagar: URI kunci yang ternyata dilayani halaman login
+/// atau pesan galat CDN bisa mengirim ratusan kilobyte, dan body sebesar itu
+/// tidak perlu dibaca untuk tahu bahwa jawabannya bukan kunci.
+const MAX_KEY_BYTES: u64 = 65_536;
+
+/// Hasil satu percobaan mengunduh satu segmen.
+enum SegmentOutcome {
+    /// Seluruh segmen masuk dan sudah di-fsync; part file di-rename jadi
+    /// segmen lengkap. Isinya jumlah byte.
+    Complete(u64),
+    /// Dibatalkan user. Part file dibiarkan di disk dan TIDAK di-rename, jadi
+    /// resume tidak pernah menganggap segmen setengah jadi sebagai lengkap.
+    Cancelled,
+}
+
+/// Kemajuan unduhan stream yang dilaporkan ke TUI.
+struct StreamState {
+    /// Byte yang sudah ada di direktori kerja, termasuk dari sesi sebelumnya.
+    bytes: u64,
+    /// Segmen yang sudah lengkap.
+    done: usize,
+    /// Segmen yang harus ada (termasuk init segment kalau playlist memakainya).
+    total: usize,
+    last_report: Instant,
+}
+
+impl StreamState {
+    fn new(total: usize) -> Self {
+        StreamState {
+            bytes: 0,
+            done: 0,
+            total,
+            last_report: Instant::now(),
+        }
+    }
+
+    /// Perkiraan ukuran total dari rata-rata segmen yang sudah masuk.
+    ///
+    /// Playlist tidak pernah menyebut ukuran byte; satu-satunya angka pasti
+    /// adalah jumlah segmen. 0 berarti "belum ada dasar untuk memperkirakan",
+    /// dan itu yang membuat TUI menampilkan `--` alih-alih persentase bohong.
+    fn estimate(&self) -> u64 {
+        if self.done == 0 || self.total == 0 {
+            return 0;
+        }
+        let average = self.bytes / self.done as u64;
+        // `.max(self.bytes)`: perkiraan tidak boleh lebih kecil dari yang
+        // sudah benar-benar diunduh, kalau tidak progress bar bergerak mundur.
+        average.saturating_mul(self.total as u64).max(self.bytes)
+    }
+
+    /// Kirim kemajuan ke TUI.
+    ///
+    /// `ChunkProgress` dikirim setiap segmen (murah, dan itulah satuan kemajuan
+    /// yang sebenarnya), sedangkan `StreamProgress` di-throttle per waktu —
+    /// app.rs memakainya untuk memperbarui `total_size`, dan menulis perkiraan
+    /// baru puluhan kali per detik hanya membuat angkanya berkedip.
+    async fn report(&mut self, tx: &mpsc::Sender<DownloadEvent>, task_id: &str, force: bool) {
+        tx.send(DownloadEvent::ChunkProgress {
+            task_id: task_id.to_string(),
+            chunk_index: 0,
+            downloaded: self.bytes,
+        })
+        .await
+        .ok();
+        if !force && self.last_report.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_report = Instant::now();
+        tx.send(DownloadEvent::StreamProgress {
+            task_id: task_id.to_string(),
+            total_bytes: self.estimate(),
+            segments_done: self.done,
+            segments_total: self.total,
+        })
+        .await
+        .ok();
+    }
 }
 
 // ═══════════════════════════════════════════
@@ -216,12 +461,40 @@ impl Downloader {
     }
 
     /// Probe metadata file. `referer` dan `cookie` dipasang sebagai header
-    /// `Referer` / `Cookie` kalau link datang dari browser.
+    /// `Referer` / `Cookie` kalau link datang dari browser; `filename_hint`
+    /// adalah nama berkas usulan dari halaman asal (lihat [`FilenameHint`]).
+    /// `max_bandwidth` adalah batas bitrate pilihan user dalam bit/detik —
+    /// `None` berarti "kualitas terbaik". Angkanya hanya berpengaruh pada
+    /// master playlist HLS: berkas tunggal tidak punya tangga kualitas, dan
+    /// media playlist langsung sudah berupa satu kualitas.
     pub async fn probe(
         &self,
         url: &str,
         referer: Option<&str>,
         cookie: Option<&Cookie>,
+        filename_hint: Option<&FilenameHint>,
+        max_bandwidth: Option<u64>,
+    ) -> Result<FileInfo> {
+        let mut info = self
+            .probe_headers(url, referer, cookie, max_bandwidth)
+            .await?;
+        apply_filename_hint(&mut info, filename_hint);
+        Ok(info)
+    }
+
+    /// Seluruh kerja probe: HEAD, lalu GET ber-`Range` kalau jawaban HEAD
+    /// belum cukup.
+    ///
+    /// Dipisah dari `probe` supaya hint nama berkas diterapkan SEKALI di satu
+    /// tempat keluar. Fungsi ini punya empat jalur `return Ok(...)` yang
+    /// berbeda, dan menerapkan hint di masing-masingnya adalah cara pasti
+    /// untuk melupakan salah satunya.
+    async fn probe_headers(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
@@ -239,6 +512,19 @@ impl Downloader {
                         referer,
                         cookie,
                     );
+                    // Manifest HLS/DASH dikenali SEBELUM logika nama berkas dan
+                    // Range di bawah: body-nya teks playlist, jadi memperlakukan
+                    // respons ini sebagai berkas akan menyimpan playlist itu
+                    // sebagai hasil unduhan.
+                    let content_type = content_type_of(&resp);
+                    let kind = stream::manifest_kind(&content_type, &head_info.url);
+                    if let Some(kind) = kind {
+                        let target = head_info.url.clone();
+                        drop(resp);
+                        return self
+                            .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                            .await;
+                    }
                     let filename_is_authoritative = head_info.filename_from_content_disposition
                         || head_info.filename_from_url_query;
                     // HEAD yang sudah memberi nama pasti DAN sudah terbukti
@@ -260,6 +546,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                     {
@@ -286,6 +573,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                 }
@@ -300,6 +588,7 @@ impl Downloader {
                             fallback_from_query,
                             referer,
                             cookie,
+                            max_bandwidth,
                         )
                         .await
                 }
@@ -315,6 +604,7 @@ impl Downloader {
         fallback_from_query: bool,
         referer: Option<&str>,
         cookie: Option<&Cookie>,
+        max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
         // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
@@ -379,8 +669,151 @@ impl Downloader {
             // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
             info.total_size = content_range_total(&resp).unwrap_or(0);
         }
+        // HEAD sering gagal atau tidak dipakai sama sekali, jadi pengenalan
+        // manifest diulang di sini: server yang mengirim .m3u8 sebagai
+        // `application/octet-stream` baru ketahuan dari GET ini.
+        let content_type = content_type_of(&resp);
+        let kind = stream::manifest_kind(&content_type, &info.url);
+        if let Some(kind) = kind {
+            let target = info.url.clone();
+            drop(resp);
+            return self
+                .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                .await;
+        }
         drop(resp);
         Ok(info)
+    }
+
+    /// Baca manifest dan bangun [`FileInfo`] untuk stream.
+    ///
+    /// Kebalikan dari probe berkas: di sini body-nya justru yang dibutuhkan,
+    /// karena isinya daftar segmen. Untuk master playlist, kualitas terbaik
+    /// dipilih dulu lalu media playlist-nya dibaca — tanpa itu DLM tidak tahu
+    /// jumlah segmen, durasi, maupun container hasil penggabungan.
+    async fn probe_manifest(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+        kind: stream::Kind,
+        max_bandwidth: Option<u64>,
+    ) -> Result<FileInfo> {
+        if kind == stream::Kind::Dash {
+            // MPD menaruh video dan audio di `Representation` terpisah dan
+            // keduanya wajib di-mux. Jalur native belum punya muxer, jadi
+            // menolak di sini lebih baik daripada menyimpan XML-nya sebagai
+            // berkas video.
+            anyhow::bail!(
+                "{} adalah manifest DASH: video dan audionya terpisah dan harus \
+                 di-mux, yang belum didukung jalur native",
+                crate::ui::truncate(url, 72)
+            );
+        }
+        let (body, manifest_url) = self.fetch_text(url, referer, cookie).await?;
+        match stream::parse_playlist(&body, &manifest_url)? {
+            stream::Playlist::Media(media) => Ok(stream_file_info(
+                &manifest_url,
+                &manifest_url,
+                &media,
+                false,
+                referer,
+                cookie,
+            )),
+            stream::Playlist::Master(master) => {
+                let external_audio = master.external_audio;
+                let Some(variant) = stream::pick_variant(&master.variants, max_bandwidth) else {
+                    anyhow::bail!("master playlist tidak memuat kualitas yang bisa dipilih");
+                };
+                let variant_url = variant.url.clone();
+                // Label kualitas dihitung lebih dulu: `variant` hanya pinjaman
+                // dari `master`, sedangkan labelnya harus bertahan sampai
+                // `FileInfo` dibangun sesudah playlist variant dibaca.
+                let by_average = stream::rate_basis(&master.variants);
+                let quality = variant.summarize(by_average);
+                let ceiling = match max_bandwidth {
+                    Some(limit) => format!(" (batas {} kbps)", limit / 1000),
+                    None => String::new(),
+                };
+                // Daftar kualitas dan pilihan DLM dicatat SEBELUM playlist
+                // variant diambil. Mengambilnya adalah permintaan jaringan yang
+                // bisa gagal (token kedaluwarsa, butuh cookie lain), dan kalau
+                // itu terjadi user tetap perlu tahu pilihan mana yang dicoba.
+                // Batas bitrate ikut disebut: tanpa itu "dipilih 640x360"
+                // terlihat seperti kesalahan, bukan seperti permintaan user.
+                crate::diag::log(format!(
+                    "🎬 HLS master{ceiling}: {}",
+                    crate::ui::truncate(&master.describe(Some(variant)), 240)
+                ));
+                let (body, media_url) = self.fetch_text(&variant_url, referer, cookie).await?;
+                match stream::parse_playlist(&body, &media_url)? {
+                    stream::Playlist::Media(media) => {
+                        let mut info = stream_file_info(
+                            &manifest_url,
+                            &media_url,
+                            &media,
+                            external_audio,
+                            referer,
+                            cookie,
+                        );
+                        if let Some(summary) = &mut info.manifest {
+                            summary.quality = Some(quality);
+                        }
+                        Ok(info)
+                    }
+                    stream::Playlist::Master(_) => anyhow::bail!(
+                        "kualitas yang dipilih ({}) ternyata master playlist juga",
+                        crate::ui::truncate(&media_url, 72)
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Ambil body teks dengan batas byte, beserta URL final sesudah redirect.
+    ///
+    /// Batasnya dijaga SELAMA membaca, bukan sesudahnya — alasan yang sama
+    /// dengan `BufReader::take` di `src/server.rs`: satu URL nakal tidak boleh
+    /// memaksa alokasi tak terbatas.
+    async fn fetch_text(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+    ) -> Result<(String, String)> {
+        let resp = with_context_headers(self.client.get(url), url, referer, cookie)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .context("Gagal mengambil manifest")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            anyhow::bail!("HTTP {status} saat mengambil manifest");
+        }
+        // URL final dipakai sebagai dasar URI relatif di dalam playlist: kalau
+        // manifest berbelok ke CDN lain, segmennya berada di CDN itu.
+        let final_url = resp.url().to_string();
+        let limit = stream::MAX_MANIFEST_BYTES as u64;
+        if let Some(length) = resp.content_length().filter(|length| *length > limit) {
+            anyhow::bail!("manifest {length} byte, melebihi batas {limit} byte");
+        }
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunks = resp.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.context("Gagal membaca manifest")?;
+            buffer.extend_from_slice(&chunk);
+            if buffer.len() as u64 > limit {
+                buffer.truncate(limit as usize);
+                // Baris terakhir bisa terpotong di tengah URL segmen; buang
+                // supaya tidak mengunduh URL hasil potongan.
+                if let Some(newline) = buffer.iter().rposition(|byte| *byte == b'\n') {
+                    buffer.truncate(newline);
+                }
+                break;
+            }
+        }
+        Ok((String::from_utf8_lossy(&buffer).into_owned(), final_url))
     }
 
     // ── Download ──
@@ -395,6 +828,24 @@ impl Downloader {
     ) -> Result<()> {
         let output_path = output_dir.join(&info.filename);
         let tid = task_id.to_string();
+
+        // Manifest HLS/DASH bukan berkas tunggal: body-nya teks playlist.
+        // Mengunduhnya lewat jalur berkas akan menyimpan playlist itu dengan
+        // ekstensi video — hasilnya terlihat seperti unduhan berhasil tapi
+        // tidak bisa diputar, dan itu lebih buruk daripada gagal terang-terangan.
+        if let Some(manifest) = &info.manifest {
+            if let Some(reason) = manifest.blocker() {
+                anyhow::bail!(
+                    "{} ({} segmen): {}",
+                    manifest.kind.label(),
+                    manifest.segment_count,
+                    reason
+                );
+            }
+            return self
+                .download_stream(info, &output_path, &tid, tx, cancel)
+                .await;
+        }
 
         if !info.accept_ranges || info.total_size == 0 || info.total_size < 1_048_576 {
             tx.send(DownloadEvent::Started {
@@ -598,6 +1049,623 @@ impl Downloader {
         .await
         .ok();
         Ok(())
+    }
+
+    // ── Stream HLS: segmen demi segmen ──
+
+    /// Unduh stream HLS tanpa proses anak.
+    ///
+    /// Segmen diambil SATU PER SATU dalam urutan playlist. Bukan karena paralel
+    /// tidak mungkin, tapi karena dua hal yang justru diminta Opsi B — resume
+    /// per segmen dan `RateLimiter` global — paling mudah dibenarkan untuk satu
+    /// segmen pada satu waktu. Jendela unduhan paralel bisa menyusul tanpa
+    /// mengubah format berkas di disk.
+    ///
+    /// Hasil akhirnya concat byte: MPEG-TS memang dirancang supaya beberapa
+    /// segmen yang disambung tetap menjadi aliran TS yang sah, jadi tidak ada
+    /// muxer (dan tidak ada `ffmpeg`) yang dibutuhkan. Untuk fMP4, init segment
+    /// ditulis paling depan lalu fragmen-fragmennya mengikuti.
+    async fn download_stream(
+        &self,
+        info: &FileInfo,
+        output_path: &Path,
+        task_id: &str,
+        tx: mpsc::Sender<DownloadEvent>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let tid = task_id.to_string();
+        // `num_chunks` 1 bukan rencana chunk: app.rs memakai event ini untuk
+        // menyiapkan vektor `chunk_progress`, dan tanpa itu setiap
+        // ChunkProgress di bawah dibuang karena indeksnya di luar vektor kosong.
+        tx.send(DownloadEvent::Started {
+            task_id: tid.clone(),
+            num_chunks: 1,
+        })
+        .await
+        .ok();
+
+        // Playlist dibaca ULANG saat unduhan dimulai. Ringkasan dari probe
+        // sengaja tidak memuat daftar segmen: URL segmen bisa berubah (live),
+        // dan unduhan yang dilanjutkan berjam-jam kemudian butuh daftar yang
+        // masih berlaku, bukan hasil parse yang sudah basi.
+        let referer = info.referer.as_deref();
+        let cookie = info.cookie.as_ref();
+        let (body, playlist_url) = self.fetch_text(&info.url, referer, cookie).await?;
+        let media = match stream::parse_playlist(&body, &playlist_url)? {
+            stream::Playlist::Media(media) => media,
+            stream::Playlist::Master(_) => anyhow::bail!(
+                "URL playlist sekarang membalas master playlist, bukan daftar segmen; \
+                 coba probe ulang"
+            ),
+        };
+        let external_audio = info
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.external_audio)
+            .unwrap_or(false);
+        let summary = stream::ManifestSummary::from_media(&media, &playlist_url, external_audio);
+        // Penolakan diperiksa terhadap playlist yang BARU dibaca: stream yang
+        // saat probe belum terenkripsi bisa saja berubah, dan sebaliknya.
+        if let Some(reason) = summary.blocker() {
+            anyhow::bail!("{}: {reason}", summary.kind.label());
+        }
+        if !media.ended {
+            // Playlist live tidak pernah "selesai". Yang diunduh adalah snapshot
+            // segmen yang terdaftar sekarang, dan itu harus dikatakan — kalau
+            // tidak user menunggu 100% yang tidak akan pernah datang.
+            crate::diag::log(format!(
+                "🎬 {} belum berakhir (live): {} segmen saat ini diunduh sebagai snapshot",
+                crate::ui::truncate(&playlist_url, 48),
+                media.segments.len()
+            ));
+        }
+        if info
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.container)
+            .is_some_and(|container| container != summary.container)
+        {
+            // Nama berkas sudah tercatat di DB dan di TUI, jadi tidak diganti
+            // di tengah jalan; cukup diperingatkan.
+            crate::diag::log(format!(
+                "⚠ container playlist berubah jadi {}, nama berkas tetap {}",
+                summary.container, info.filename
+            ));
+        }
+
+        let work_dir = stream_work_dir(output_path);
+        tokio::fs::create_dir_all(&work_dir)
+            .await
+            .with_context(|| format!("Gagal membuat direktori kerja {}", work_dir.display()))?;
+
+        // Urutan berkas = urutan putar. Init segment (`#EXT-X-MAP`) wajib paling
+        // depan: tanpa header itu fragmen fMP4 sesudahnya tidak bisa diurai.
+        // Rentang byte ikut dibawa: banyak playlist memotong SATU berkas besar
+        // menjadi banyak segmen, dan tanpa header Range setiap segmen akan
+        // mengunduh berkas itu seluruhnya.
+        let mut plan: Vec<(String, &str, Option<stream::ByteRange>)> =
+            Vec::with_capacity(media.segments.len() + 1);
+        // Kunci tiap posisi, sejajar dengan `plan`. Disusun di sini karena IV
+        // bawaan bergantung pada NOMOR segmen, dan nomor itu = nilai
+        // `#EXT-X-MEDIA-SEQUENCE` + posisi segmen di dalam daftar `#EXTINF`.
+        let mut pending_keys: Vec<Option<SegmentKey>> = Vec::with_capacity(plan.capacity());
+        if let Some(init) = &media.init_segment {
+            plan.push((
+                stream::INIT_SEGMENT_NAME.to_string(),
+                init.url.as_str(),
+                init.byte_range,
+            ));
+            // Init segment tidak punya nomor urut sendiri, jadi kalau ia
+            // terenkripsi playlist WAJIB menyebut IV (RFC 8216 §4.3.4.4).
+            let request = segment_key(init.key.as_ref(), None)?;
+            pending_keys.push(request);
+        }
+        for (index, segment) in media.segments.iter().enumerate() {
+            plan.push((
+                stream::segment_name(index),
+                segment.url.as_str(),
+                segment.byte_range,
+            ));
+            let sequence = media.media_sequence.saturating_add(index as u64);
+            let request = segment_key(segment.key.as_ref(), Some(sequence))?;
+            pending_keys.push(request);
+        }
+
+        // Resume: segmen yang berkasnya sudah ada (tanpa akhiran `.part`) tidak
+        // diunduh ulang. Byte-nya dihitung lebih dulu supaya progress di TUI
+        // langsung benar, bukan mulai dari nol lalu melompat.
+        //
+        // Satu lintasan yang sama sekaligus menyusun daftar segmen yang masih
+        // harus diambil, lengkap dengan `position`-nya di dalam `plan` (init
+        // segment ikut terhitung). Nomor itulah yang disebut pesan error, jadi
+        // nomornya tidak boleh bergeser walau pengambilannya tidak berurutan.
+        let mut state = StreamState::new(plan.len());
+        let mut todo: Vec<PendingSegment> = Vec::with_capacity(plan.len());
+        for (position, (name, url, byte_range)) in plan.iter().enumerate() {
+            let destination = work_dir.join(name);
+            let size = file_size(&destination).await;
+            if size > 0 {
+                state.bytes += size;
+                state.done += 1;
+                continue;
+            }
+            // Isinya owned semua, termasuk URL yang di-`String` alih-alih
+            // dipinjam dari `plan`. Closure yang argumennya berisi pinjaman
+            // membuat future di dalamnya higher-ranked terhadap lifetime itu,
+            // dan rustc lalu gagal membuktikan `Send` untuk seluruh
+            // `download_stream` — errornya ("implementation of `FnOnce` is not
+            // general enough") muncul jauh dari sini, di setiap `tokio::spawn`
+            // yang membungkus unduhan. `cipher` diisi sesudah lintasan ini,
+            // karena kunci hanya perlu diambil untuk segmen yang belum ada.
+            todo.push(PendingSegment {
+                position,
+                url: (*url).to_string(),
+                destination,
+                byte_range: *byte_range,
+                cipher: None,
+            });
+        }
+        if state.done > 0 {
+            crate::diag::log(format!(
+                "↻ {} dari {} segmen sudah ada di disk, dilanjutkan",
+                state.done, state.total
+            ));
+        }
+        state.report(&tx, &tid, true).await;
+
+        // Kunci AES-128 diunduh sekarang, sebelum jendela dibuka, dan hanya
+        // untuk segmen yang benar-benar akan diunduh: unduhan yang dilanjutkan
+        // dengan seluruh segmen sudah di disk tidak boleh menyentuh server
+        // kunci sama sekali.
+        //
+        // Satu URI diambil SEKALI lalu dipakai bersama. Selain menghemat
+        // ratusan request identik, ini juga soal kebenaran: server kunci yang
+        // memakai nonce sekali pakai bisa membalas kunci BERBEDA (atau 403)
+        // untuk permintaan kedua, dan segmen yang tadinya sudah benar jadi
+        // tidak bisa dibuka.
+        //
+        // Cache-nya daftar kecil yang dipindai linear, bukan `HashMap`:
+        // playlist nyata menyebut satu atau dua URI kunci.
+        let mut cache: Vec<(String, [u8; aes::KEY_SIZE])> = Vec::new();
+        let mut terenkripsi = 0usize;
+        for pending in todo.iter_mut() {
+            // Pause harus berhenti DI SINI, bukan sesudah seluruh URI selesai.
+            // Playlist dengan rotasi kunci bisa menyebut puluhan URI, dan satu
+            // permintaan boleh memakan 30 detik dikali empat percobaan: tanpa
+            // pemeriksaan ini, menekan [p] saat fase kunci berjalan berarti
+            // menunggu semuanya lebih dulu, baru unduhannya benar-benar diam.
+            // Jalur keluarnya sama dengan jendela paralel di bawah — `Paused`,
+            // dan resume nanti mengambil kunci hanya untuk segmen yang belum
+            // ada di disk.
+            if cancel.is_cancelled() {
+                tx.send(DownloadEvent::Paused {
+                    task_id: tid.clone(),
+                })
+                .await
+                .ok();
+                return Ok(());
+            }
+            let Some(request) = &pending_keys[pending.position] else {
+                continue;
+            };
+            let uri = request.uri.clone();
+            let known = cache.iter().position(|(cached, _)| *cached == uri);
+            let key = match known {
+                Some(index) => cache[index].1,
+                None => {
+                    let fetched = self.fetch_key(&uri, referer, cookie, &cancel).await?;
+                    cache.push((uri.clone(), fetched));
+                    fetched
+                }
+            };
+            pending.cipher = Some(SegmentCipher {
+                key,
+                iv: request.iv,
+            });
+            terenkripsi += 1;
+        }
+        if terenkripsi > 0 {
+            crate::diag::log(format!(
+                "🔑 {} segmen AES-128, {} URI kunci diunduh",
+                terenkripsi,
+                cache.len()
+            ));
+        }
+
+        // Jendela paralel. Paralel aman di sini karena tiga hal yang sudah
+        // benar lebih dulu: nama part file diturunkan dari INDEKS segmen
+        // (`segment_name`), jadi tidak mungkin ada dua penulis untuk satu
+        // berkas, dan rename baru terjadi sesudah isinya utuh; penggabungan
+        // membaca berkas menurut URUTAN `plan`, bukan urutan selesai; dan
+        // `RateLimiter`-nya global — batas bandwidth pilihan user tetap satu
+        // angka untuk seluruh jendela, bukan dikalikan per segmen.
+        let window = segment_window(self.num_chunks);
+        // Diikat lebih dulu: blok `async move` menangkap dengan memindahkan,
+        // sementara token yang sama masih dibutuhkan `select!` di bawah.
+        let token = &cancel;
+        // Di-`Box::pin` supaya `next()` di bawah selalu bisa dipakai: stream
+        // hasil `buffer_unordered` tidak dijamin `Unpin`, dan `StreamExt::next`
+        // menuntutnya.
+        let mut results = Box::pin(
+            futures_util::stream::iter(todo)
+                .map(|segment| async move {
+                    // Disalin lebih dulu: closure pesan error tidak boleh
+                    // meminjam `segment` lagi sesudah await-nya selesai, dan
+                    // nomor segmen yang disebut pesan tetap nomor menurut
+                    // playlist walau segmennya selesai tidak berurutan.
+                    let nomor = segment.position + 1;
+                    self.fetch_segment(&segment, info, token)
+                        .await
+                        .with_context(|| format!("segmen ke-{nomor} gagal"))
+                })
+                .buffer_unordered(window),
+        );
+
+        // Segmen selesai dalam urutan apa pun, tapi yang dihitung di sini hanya
+        // "satu lagi selesai" — `state` tetap satu pemilik dan tidak perlu
+        // dikunci. `results.next()` menghasilkan `None` untuk dua hal berbeda
+        // (stream habis, atau token berbunyi lebih dulu), dan yang
+        // membedakannya adalah apakah seluruh segmen sudah masuk.
+        let mut dibatalkan = false;
+        while !dibatalkan {
+            let berikutnya = tokio::select! {
+                _ = cancel.cancelled() => None,
+                item = results.next() => item,
+            };
+            let Some(outcome) = berikutnya else {
+                dibatalkan = state.done < state.total;
+                break;
+            };
+            match outcome? {
+                SegmentOutcome::Complete(bytes) => {
+                    state.bytes += bytes;
+                    state.done += 1;
+                }
+                // Segmen ini melihat token di tengah body, sedikit lebih dulu
+                // daripada `select!` di atas. Akhir ceritanya sama.
+                SegmentOutcome::Cancelled => dibatalkan = true,
+            }
+            if !dibatalkan {
+                state.report(&tx, &tid, false).await;
+            }
+        }
+        if dibatalkan {
+            // Keluar dari loop menjatuhkan stream beserta seluruh segmen yang
+            // sedang terbang. Part file-nya tetap di disk dan TIDAK di-rename,
+            // jadi resume tidak pernah menganggap segmen setengah jadi sebagai
+            // segmen lengkap.
+            tx.send(DownloadEvent::Paused {
+                task_id: tid.clone(),
+            })
+            .await
+            .ok();
+            return Ok(());
+        }
+
+        tx.send(DownloadEvent::Merging {
+            task_id: tid.clone(),
+        })
+        .await
+        .ok();
+        let names: Vec<String> = plan.iter().map(|(name, _, _)| name.clone()).collect();
+        let merged = merge_segments(output_path, &work_dir, &names).await?;
+        // Ukuran PASTI, bukan perkiraan lagi. Tanpa kiriman ini, handler
+        // `Completed` di app.rs akan memakai angka perkiraan sebagai ukuran
+        // berkas yang ditampilkan ke user.
+        state.bytes = merged;
+        state.done = state.total;
+        state.report(&tx, &tid, true).await;
+        crate::diag::log(format!(
+            "🎬 {} segmen digabung jadi {} ({})",
+            names.len(),
+            crate::ui::truncate(&info.filename, 28),
+            crate::app::format_bytes(merged)
+        ));
+        tx.send(DownloadEvent::Completed { task_id: tid })
+            .await
+            .ok();
+        Ok(())
+    }
+
+    /// Unduh satu segmen sampai lengkap, dengan retry untuk kegagalan sementara.
+    ///
+    /// Part file hanya di-rename setelah seluruh segmen masuk dan di-fsync,
+    /// jadi berkas tanpa akhiran `.part` selalu berarti "segmen ini utuh" —
+    /// itulah penanda resume-nya, dan alasan satu segmen yang terpotong tidak
+    /// pernah masuk ke hasil penggabungan. Untuk segmen terenkripsi "utuh"
+    /// berarti juga sudah TERDEKRIPSI: isi direktori kerja selalu plaintext,
+    /// jadi resume tidak pernah menggabungkan ciphertext dengan plaintext.
+    async fn fetch_segment(
+        &self,
+        segment: &PendingSegment,
+        info: &FileInfo,
+        cancel: &CancellationToken,
+    ) -> Result<SegmentOutcome> {
+        let part_path = segment_part_path(&segment.destination);
+        let mut attempt = 0u32;
+        loop {
+            // Satu percobaan = satu future yang dibuat dari nol: part file
+            // ditulis ulang tiap percobaan, jadi tidak ada state yang dibawa
+            // antar percobaan kecuali nomor attempt di atas.
+            let percobaan = self.fetch_segment_once(segment, &part_path, info, cancel);
+            match percobaan.await {
+                Ok(SegmentOutcome::Cancelled) => return Ok(SegmentOutcome::Cancelled),
+                Ok(SegmentOutcome::Complete(bytes)) => {
+                    tokio::fs::rename(&part_path, &segment.destination).await?;
+                    return Ok(SegmentOutcome::Complete(bytes));
+                }
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Ok(SegmentOutcome::Cancelled);
+                    }
+                    attempt += 1;
+                    // 4xx permanen (403/404/410) pada segmen hampir selalu
+                    // berarti token URL-nya kedaluwarsa: retry hanya menunda
+                    // pesan error yang justru perlu dibaca user.
+                    if !is_transient_error(&error) || attempt >= MAX_SEGMENT_ATTEMPTS {
+                        return Err(error);
+                    }
+                    crate::diag::log(format!(
+                        "↻ {} dicoba ulang ({attempt}/{}): {error}",
+                        crate::ui::truncate(&segment.url, 48),
+                        MAX_SEGMENT_ATTEMPTS
+                    ));
+                    let backoff = Duration::from_secs(1u64 << attempt.min(4));
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = cancel.cancelled() => return Ok(SegmentOutcome::Cancelled),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Satu percobaan mengambil satu segmen ke part file-nya.
+    ///
+    /// Untuk segmen terenkripsi, byte yang datang dari jaringan adalah
+    /// ciphertext dan yang ditulis ke part file adalah plaintext-nya. Dekripsi
+    /// berjalan di dalam loop penerimaan yang sama, bukan dalam lintasan
+    /// terpisah sesudah segmen selesai, supaya segmen sebesar apa pun tidak
+    /// pernah perlu ditahan utuh di memori.
+    async fn fetch_segment_once(
+        &self,
+        segment: &PendingSegment,
+        part_path: &Path,
+        info: &FileInfo,
+        cancel: &CancellationToken,
+    ) -> Result<SegmentOutcome> {
+        let url = segment.url.as_str();
+        let byte_range = segment.byte_range;
+        let mut request = with_context_headers(
+            self.client.get(url),
+            url,
+            info.referer.as_deref(),
+            info.cookie.as_ref(),
+        );
+        if let Some(range) = byte_range {
+            request = request.header("Range", range.header_value());
+        }
+        let resp = request
+            .send()
+            .await
+            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            if is_retryable_status(status) {
+                return Err(transient(format!("HTTP {status}")));
+            }
+            anyhow::bail!("HTTP {status}");
+        }
+        // Segmen ber-Range wajib dibalas 206. Server yang mengabaikan Range
+        // mengirim SELURUH berkas dengan 200, dan menyimpannya berarti satu
+        // berkas besar ditulis sekali per segmen lalu digabung — hasilnya
+        // berukuran berlipat dan tidak bisa diputar. Menolak di sini jauh lebih
+        // murah daripada menjelaskan berkas raksasa itu sesudahnya.
+        if let Some(range) = byte_range {
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                anyhow::bail!(
+                    "server membalas {status} untuk Range {}, bukan 206; \
+                     segmen yang berbagi berkas tidak bisa dipisah",
+                    range.header_value()
+                );
+            }
+            // 206 untuk rentang yang BERBEDA sama buruknya dengan 200: byte
+            // yang ditulis bukan byte milik segmen ini.
+            if let Some(start) = content_range_start(&resp) {
+                if start != range.offset {
+                    anyhow::bail!(
+                        "server mengirim rentang mulai byte {start}, diminta {}",
+                        range.offset
+                    );
+                }
+            }
+        }
+
+        // Part file dibuat ulang setiap percobaan: segmen yang terpotong tidak
+        // boleh di-append, karena concat menuntut tiap segmen utuh.
+        let mut file = File::create(part_path).await?;
+        let mut chunks = resp.bytes_stream();
+        // Dua penghitung yang berbeda dan tidak boleh ditukar: `written` adalah
+        // byte CIPHERTEXT yang datang dari jaringan (dipakai memeriksa panjang
+        // `#EXT-X-BYTERANGE` dan batas bandwidth), `disimpan` adalah byte
+        // PLAINTEXT yang masuk part file (dipakai progress dan hasil akhir).
+        let mut written = 0u64;
+        let mut disimpan = 0u64;
+        let mut decryptor = segment.cipher.map(SegmentDecryptor::new);
+        // Dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
+        let mut buffer: Vec<u8> = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            if cancel.is_cancelled() {
+                drop(file);
+                return Ok(SegmentOutcome::Cancelled);
+            }
+            let data = chunk.context("koneksi segmen terputus")?;
+            match decryptor.as_mut() {
+                Some(decryptor) => {
+                    decryptor.push(&data, &mut buffer);
+                    file.write_all(&buffer).await?;
+                    disimpan += buffer.len() as u64;
+                }
+                None => {
+                    file.write_all(&data).await?;
+                    disimpan += data.len() as u64;
+                }
+            }
+            written += data.len() as u64;
+            // Limiter yang sama dengan unduhan berkas: batas di config berlaku
+            // untuk TOTAL bandwidth aplikasi, bukan per-unduhan. Yang dihitung
+            // adalah byte jaringan, jadi enkripsi tidak membuatnya lebih murah.
+            self.limiter.acquire(data.len() as u64).await;
+        }
+        if let Some(range) = byte_range {
+            // Panjang segmen diketahui persis dari playlist, jadi jawaban yang
+            // terputus dikenali di sini — bukan dari video yang patah sesudah
+            // ratusan segmen digabung.
+            if written != range.length {
+                return Err(transient(format!(
+                    "segmen terpotong: {written} dari {} byte",
+                    range.length
+                )));
+            }
+        }
+        if written == 0 {
+            // Segmen kosong hampir selalu jawaban server yang terpotong.
+            return Err(transient("server mengirim segmen kosong"));
+        }
+        // Blok terakhir baru bisa dikerjakan di sini: padding PKCS#7 ada di
+        // blok itu, jadi panjang plaintext yang sebenarnya baru diketahui
+        // sesudah seluruh ciphertext masuk.
+        if let Some(decryptor) = decryptor.as_mut() {
+            decryptor.finish(&mut buffer)?;
+            file.write_all(&buffer).await?;
+            disimpan += buffer.len() as u64;
+        }
+        // fsync SEBELUM rename. Tanpa ini, crash sesaat setelah rename bisa
+        // meninggalkan segmen 0 byte yang dianggap lengkap oleh resume dan
+        // ikut tergabung sebagai lubang di tengah video.
+        sync_file(&mut file).await?;
+        drop(file);
+        Ok(SegmentOutcome::Complete(disimpan))
+    }
+
+    /// Unduh kunci AES-128 untuk segmen terenkripsi, dengan retry untuk
+    /// kegagalan sementara.
+    ///
+    /// Kunci diambil SEKALI per URI, bukan sekali per segmen: playlist biasa
+    /// menyebut satu URI untuk ratusan segmen, dan beberapa server kunci memakai
+    /// nonce sekali pakai — permintaan kedua bisa dibalas kunci yang berbeda atau
+    /// 403, yang akan merusak segmen yang sudah benar.
+    async fn fetch_key(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; aes::KEY_SIZE]> {
+        let mut attempt = 0u32;
+        loop {
+            match self.fetch_key_once(url, referer, cookie).await {
+                Ok(key) => return Ok(key),
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Err(error);
+                    }
+                    attempt += 1;
+                    if !is_transient_error(&error) || attempt >= MAX_SEGMENT_ATTEMPTS {
+                        return Err(error);
+                    }
+                    crate::diag::log(format!(
+                        "↻ kunci {} dicoba ulang ({attempt}/{}): {error}",
+                        crate::ui::truncate(url, 48),
+                        MAX_SEGMENT_ATTEMPTS
+                    ));
+                    let backoff = Duration::from_secs(1u64 << attempt.min(4));
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = cancel.cancelled() => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Satu percobaan mengambil kunci.
+    ///
+    /// Batas ukuran jawabannya kecil dengan sengaja. Kunci AES-128 SELALU 16
+    /// byte, jadi jawaban yang jauh lebih besar hampir pasti bukan kunci:
+    /// halaman login, pesan galat CDN yang dibungkus HTTP 200, atau redirect ke
+    /// beranda. Menyimpan 200 KB hanya untuk mendapati kuncinya salah membuang
+    /// memori dan menutupi penyebabnya, karena 16 byte pertama HTML itu akan
+    /// dipakai sebagai kunci dan gejalanya jadi "padding rusak" di segmen.
+    async fn fetch_key_once(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+    ) -> Result<[u8; aes::KEY_SIZE]> {
+        let resp = with_context_headers(self.client.get(url), url, referer, cookie)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            if is_retryable_status(status) {
+                return Err(transient(format!("HTTP {status} saat mengambil kunci")));
+            }
+            anyhow::bail!("HTTP {status} saat mengambil kunci AES-128");
+        }
+        // Ditolak SEBELUM body-nya dibaca: server yang menjawab URI kunci
+        // dengan halaman login bisa mengirim ratusan kilobyte, dan mengunduh
+        // itu hanya untuk mendapati panjangnya bukan 16 byte membuang memori
+        // sekaligus menunda pesan error-nya sampai ke user.
+        //
+        // Tanpa header `Content-Length` pemeriksaan ini lolos sendiri dan
+        // panjang yang sebenarnya ketahuan dari pemeriksaan "harus 16 byte" di
+        // bawah — sama jelasnya, hanya saja sesudah body-nya sudah masuk.
+        let declared = resp.content_length().unwrap_or(0);
+        if declared > MAX_KEY_BYTES {
+            anyhow::bail!(
+                "server kunci mengaku mengirim {declared} byte, di atas batas \
+                 {MAX_KEY_BYTES} byte; kemungkinan halaman HTML, bukan kunci"
+            );
+        }
+        // `Content-Length` tidak selalu ada — jawaban `Transfer-Encoding:
+        // chunked` tidak menyebutkannya — jadi pagar di atas tidak selalu bisa
+        // dibaca sebelum body. Batas yang sama ditegakkan lagi sambil body
+        // diterima, persis pola `fetch_text` untuk manifest. Tanpa ini, URI
+        // kunci yang dibelokkan ke halaman error berukuran ratusan megabyte
+        // ditelan seluruhnya lebih dulu, dan memori itu tidak membeli apa pun:
+        // jawabannya tetap ditolak karena panjangnya bukan 16 byte.
+        let mut bytes: Vec<u8> = Vec::with_capacity(aes::KEY_SIZE);
+        let mut chunks = resp.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let data = chunk.context("gagal membaca kunci")?;
+            // Kunci ikut dihitung ke batas bandwidth: byte yang benar-benar
+            // lewat jaringan harus selalu terlihat oleh limiter, sekecil apa pun.
+            self.limiter.acquire(data.len() as u64).await;
+            bytes.extend_from_slice(&data);
+            if bytes.len() as u64 > MAX_KEY_BYTES {
+                anyhow::bail!(
+                    "jawaban server kunci sudah melewati {MAX_KEY_BYTES} byte dan \
+                     masih berlanjut; kemungkinan halaman HTML, bukan kunci"
+                );
+            }
+        }
+        if bytes.len() != aes::KEY_SIZE {
+            // Pesan ini menyebut ukuran apa adanya karena penyebabnya hampir
+            // selalu terlihat dari angkanya: 0 byte = kunci kosong, belasan
+            // sampai ribuan byte = halaman error atau JSON pembungkus.
+            anyhow::bail!(
+                "kunci dari {} berukuran {} byte, seharusnya {} byte",
+                crate::ui::truncate(url, 48),
+                bytes.len(),
+                aes::KEY_SIZE
+            );
+        }
+        let mut key = [0u8; aes::KEY_SIZE];
+        key.copy_from_slice(&bytes);
+        Ok(key)
     }
 
     // ── Chunked ──
@@ -1103,6 +2171,262 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Kunci + IV satu segmen, sudah dalam bentuk siap pakai.
+///
+/// `Copy` dan hanya 32 byte, jadi bisa ikut dipindahkan ke dalam closure
+/// jendela paralel tanpa pinjaman apa pun — alasan yang sama dengan `String`
+/// untuk URL segmen di M4 4d: argumen closure yang berisi referensi membuat
+/// rustc gagal membuktikan `Send` untuk seluruh `download_stream`.
+#[derive(Clone, Copy)]
+struct SegmentCipher {
+    key: [u8; aes::KEY_SIZE],
+    iv: [u8; aes::BLOCK_SIZE],
+}
+
+/// Satu segmen yang masih harus diunduh.
+///
+/// Struct, bukan tuple: isinya dipindahkan ke dalam closure jendela paralel dan
+/// seluruh field-nya owned. `position` ikut dibawa supaya pesan error tetap
+/// menyebut nomor segmen menurut playlist walau segmennya selesai tidak
+/// berurutan.
+struct PendingSegment {
+    /// Posisi di `plan`, termasuk init segment kalau ada.
+    position: usize,
+    url: String,
+    destination: PathBuf,
+    byte_range: Option<stream::ByteRange>,
+    /// `None` untuk segmen yang tidak terenkripsi.
+    cipher: Option<SegmentCipher>,
+}
+
+/// Kunci satu posisi di `plan` sebagaimana tertulis di playlist, sebelum URI-nya
+/// benar-benar diunduh.
+///
+/// `Debug` diturunkan karena tes menolak hasil yang salah lewat `expect_err`
+/// atas `Result<Option<SegmentKey>>`, dan `expect_err` menuntut sisi `Ok` bisa
+/// dicetak. Yang ikut tercetak hanya URI dan IV — byte kuncinya sendiri tidak
+/// pernah disimpan di struct ini, jadi tidak ada rahasia yang bocor ke log tes.
+#[derive(Debug)]
+struct SegmentKey {
+    uri: String,
+    iv: [u8; aes::BLOCK_SIZE],
+}
+
+/// Terjemahkan `#EXT-X-KEY` satu segmen menjadi kunci + IV yang pasti.
+///
+/// `sequence` adalah nomor urut segmen menurut `#EXT-X-MEDIA-SEQUENCE`. Untuk
+/// init segment nomornya `None`: init segment bukan bagian dari urutan `#EXTINF`,
+/// dan RFC 8216 §4.3.4.4 mewajibkan atribut `IV` tertulis kalau `#EXT-X-MAP`
+/// ikut terenkripsi. Tanpa IV tidak ada angka yang bisa dipakai menebak —
+/// memakai nomor segmen pertama atau nol sama-sama karangan, dan hasilnya
+/// berkas yang tidak bisa diputar.
+fn segment_key(
+    key: Option<&stream::KeyMethod>,
+    sequence: Option<u64>,
+) -> Result<Option<SegmentKey>> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let stream::KeyMethod::Aes128 { uri, iv } = key else {
+        // Sudah ditolak lebih dulu oleh `ManifestSummary::blocker`; cabang ini
+        // hanya tercapai kalau playlist berubah antara probe dan unduhan.
+        anyhow::bail!("metode kunci {} tidak bisa dibuka DLM", key.describe());
+    };
+    let iv_bytes = match (iv.as_deref(), sequence) {
+        (Some(text), _) => stream::parse_iv(text)?,
+        (None, Some(number)) => stream::sequence_iv(number),
+        (None, None) => anyhow::bail!(
+            "init segment terenkripsi AES-128 tanpa atribut IV; RFC 8216 §4.3.4.4 \
+             mewajibkannya untuk #EXT-X-MAP"
+        ),
+    };
+    Ok(Some(SegmentKey {
+        uri: uri.clone(),
+        iv: iv_bytes,
+    }))
+}
+
+/// Dekripsi AES-128-CBC yang berjalan sambil byte segmen tiba.
+///
+/// Segmen HLS berukuran ratusan kilobyte sampai beberapa megabyte, dan jendela
+/// paralel bisa memegang `num_chunks` segmen sekaligus — jadi menahan seluruh
+/// segmen di memori sebelum menulis apa pun akan mengalikan pemakaian memori
+/// dengan lebar jendela. CBC tidak menuntut itu: tiap blok hanya butuh blok
+/// ciphertext sebelumnya, jadi yang disimpan di sini cuma sisa yang belum genap
+/// satu blok (paling banyak 15 byte) dan IV yang sedang berjalan.
+///
+/// Blok TERAKHIR ditahan sampai aliran selesai, karena di situlah padding
+/// PKCS#7 berada dan hanya di situ panjang plaintext yang sebenarnya diketahui.
+struct SegmentDecryptor {
+    aes: aes::Aes128,
+    iv: [u8; aes::BLOCK_SIZE],
+    /// Ciphertext yang belum genap satu blok.
+    carry: Vec<u8>,
+    /// Byte plaintext yang sudah dikeluarkan sejauh ini.
+    emitted: u64,
+}
+
+impl SegmentDecryptor {
+    fn new(cipher: SegmentCipher) -> Self {
+        SegmentDecryptor {
+            aes: aes::Aes128::new(&cipher.key),
+            iv: cipher.iv,
+            carry: Vec::with_capacity(aes::BLOCK_SIZE * 2),
+            emitted: 0,
+        }
+    }
+
+    /// Masukkan ciphertext yang baru datang; plaintext yang sudah pasti
+    /// dikeluarkan lewat `out` (yang dikosongkan lebih dulu).
+    ///
+    /// `out` dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
+    fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        self.carry.extend_from_slice(data);
+        // SATU blok selalu ditahan di `carry`, yaitu blok terakhir dari apa
+        // yang sudah masuk. Blok itu baru boleh dibuka di `finish`: PKCS#7
+        // menaruh padding di sana, jadi sampai aliran benar-benar selesai
+        // tidak ada yang tahu berapa byte dari blok itu yang plaintext asli.
+        let ditahan = self.carry.len().saturating_sub(aes::BLOCK_SIZE);
+        let whole = ditahan - ditahan % aes::BLOCK_SIZE;
+        // `whole` kelipatan 16, jadi ekor yang dikembalikan `as_chunks` di sini
+        // selalu kosong: tidak ada ciphertext yang terlewat tanpa kabar.
+        for block in self.carry[..whole].as_chunks::<{ aes::BLOCK_SIZE }>().0 {
+            let plain = self.aes.cbc_decrypt_block(block, &mut self.iv);
+            out.extend_from_slice(&plain);
+        }
+        self.carry.drain(..whole);
+        self.emitted += out.len() as u64;
+    }
+
+    /// Dekripsi blok terakhir dan buang padding PKCS#7.
+    ///
+    /// Gagal di sini berarti kuncinya salah — bukan gangguan jaringan — jadi
+    /// kesalahannya tidak dibuat "sementara": mencoba lagi dengan kunci yang
+    /// sama tidak akan mengubah apa pun, dan user perlu tahu bahwa yang keliru
+    /// adalah kuncinya.
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        // `push` selalu menyisakan tepat satu blok, jadi sesudah seluruh
+        // ciphertext masuk `carry` harus berisi 16 byte persis. Sisa yang lebih
+        // panjang berarti panjang ciphertext-nya sendiri yang bukan kelipatan
+        // 16: jawaban server terpotong, atau segmennya bukan AES-128-CBC.
+        if self.carry.len() != aes::BLOCK_SIZE {
+            let total = self.emitted + self.carry.len() as u64;
+            // Pesannya menyebut kedua syaratnya, karena `total` nol juga bisa
+            // sampai ke sini dan nol JUSTRU kelipatan 16 — yang kurang adalah
+            // bloknya. (Produksi menolak segmen kosong lebih dulu sebagai
+            // kegagalan sementara; cabang ini pagar untuk pemanggil lain.)
+            anyhow::bail!(
+                "ciphertext {total} byte bukan AES-128-CBC yang utuh: panjangnya \
+                 harus kelipatan 16 dan sedikitnya satu blok"
+            );
+        }
+        let tail = self.carry.as_slice();
+        let block: [u8; aes::BLOCK_SIZE] = tail.try_into().expect("16 byte");
+        let plain = self.aes.cbc_decrypt_block(&block, &mut self.iv);
+        let keep = aes::strip_pkcs7(&plain).context("kunci atau IV salah untuk segmen ini")?;
+        out.extend_from_slice(&plain[..keep]);
+        self.emitted += keep as u64;
+        Ok(())
+    }
+}
+
+/// Lebar jendela unduhan segmen: berapa segmen diambil pada satu waktu.
+///
+/// Memakai `num_chunks` dari config — knob "berapa koneksi paralel untuk SATU
+/// unduhan" yang sudah ada, sudah di-clamp `1..=32`, dan sudah terdokumentasi di
+/// README — supaya unduhan stream tidak memperkenalkan angka ajaibnya sendiri
+/// maupun key config baru untuk hal yang sama.
+///
+/// `.max(1)` di sini bukan hiasan: `buffer_unordered(0)` tidak pernah
+/// menghasilkan item sama sekali, jadi jendela nol bukan "satu per satu"
+/// melainkan unduhan yang menggantung selamanya tanpa error. `Config` sudah
+/// meng-clamp nilainya, tapi `Downloader` bisa dibangun dari angka mana pun.
+fn segment_window(num_chunks: usize) -> usize {
+    num_chunks.max(1)
+}
+
+/// Direktori kerja segmen untuk satu unduhan stream.
+///
+/// Diturunkan dari nama berkas tujuan (bukan dari task id) supaya
+/// `remove_part_files` di app.rs bisa menemukannya lagi dari task yang sudah
+/// dimuat ulang setelah restart, dan prefix titik membuatnya tidak muncul di
+/// file manager sebagai folder biasa di tengah Downloads user.
+pub fn stream_work_dir(output_path: &Path) -> PathBuf {
+    let name = output_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "stream".to_string());
+    output_path.with_file_name(format!(".{name}.segments"))
+}
+
+/// Part file satu segmen: `<nama segmen>.part` di dalam direktori kerja.
+fn segment_part_path(destination: &Path) -> PathBuf {
+    let mut s = destination.as_os_str().to_os_string();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// Gabungkan segmen dalam urutan playlist menjadi satu berkas.
+///
+/// Concat byte, bukan muxing: MPEG-TS dirancang supaya beberapa segmen yang
+/// disambung tetap menjadi aliran TS yang sah, dan init segment fMP4 yang
+/// diikuti fragmen-fragmennya menghasilkan fragmented MP4 yang juga sah.
+/// Keduanya diputar VLC/mpv tanpa `ffmpeg` — itulah alasan jalur native ini
+/// dipilih (Opsi B di `docs/rencana-fitur-download-video.md`).
+///
+/// Pola keamanannya mengikuti `merge_chunks`: verifikasi dulu, gabung ke
+/// berkas sementara, rename di akhir, dan baru hapus direktori kerja setelah
+/// berkas final utuh. Kalau gagal di tengah, segmen-segmen masih ada di disk
+/// dan retry melanjutkan tanpa mengunduh ulang.
+async fn merge_segments(output_path: &Path, work_dir: &Path, names: &[String]) -> Result<u64> {
+    for name in names {
+        let path = work_dir.join(name);
+        if file_size(&path).await == 0 {
+            anyhow::bail!("segmen {name} hilang atau kosong — penggabungan dibatalkan");
+        }
+    }
+
+    let tmp_path = {
+        let mut s = output_path.as_os_str().to_os_string();
+        s.push(".merge-tmp");
+        PathBuf::from(s)
+    };
+    let mut output = File::create(&tmp_path).await?;
+    let mut total = 0u64;
+    for name in names {
+        let path = work_dir.join(name);
+        let expected = file_size(&path).await;
+        let mut segment = File::open(&path).await?;
+        let copied = tokio::io::copy(&mut segment, &mut output).await?;
+        if copied != expected {
+            drop(segment);
+            drop(output);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            anyhow::bail!(
+                "segmen {name} tersalin {copied} dari {expected} byte — \
+                 penggabungan dibatalkan"
+            );
+        }
+        total += copied;
+    }
+
+    sync_file(&mut output).await?;
+    drop(output);
+    tokio::fs::rename(&tmp_path, output_path).await?;
+    sync_dir(output_path).await;
+
+    // Segmen baru dihapus setelah berkas final utuh dan ter-rename.
+    if let Err(error) = tokio::fs::remove_dir_all(work_dir).await {
+        crate::diag::log(format!(
+            "⚠ direktori segmen {} tidak terhapus: {error}",
+            work_dir.display()
+        ));
+    }
+    Ok(total)
+}
+
 /// Paksa isi file keluar dari page cache ke media penyimpanan.
 async fn sync_file(file: &mut File) -> Result<()> {
     file.flush().await?;
@@ -1149,6 +2473,13 @@ fn transient(message: impl Into<String>) -> anyhow::Error {
 /// dari part file yang ada di disk, jadi tidak ada byte yang diunduh ulang.
 pub fn is_transient_error(err: &anyhow::Error) -> bool {
     if err.downcast_ref::<TransientError>().is_some() {
+        return true;
+    }
+    // Kegagalan satu segmen stream dibungkus konteks ("segmen ke-12 gagal"),
+    // jadi `TransientError`-nya bukan lagi error teratas. Tanpa pemeriksaan
+    // akar penyebab ini, segmen yang habis retry-nya tidak memicu retry
+    // unduhan di app.rs padahal melanjutkan dari segmen itu murah.
+    if err.root_cause().downcast_ref::<TransientError>().is_some() {
         return true;
     }
     // Kegagalan jaringan dari reqwest sering terbungkus `.context(...)`,
@@ -1314,6 +2645,61 @@ fn file_info_from_response(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         cookie: cookie.cloned(),
+        manifest: None,
+    }
+}
+
+/// Nilai header `Content-Type`, lowercase, kosong kalau tidak ada.
+///
+/// Header ini yang memutuskan apakah sebuah URL adalah manifest stream atau
+/// berkas biasa, dan pembandingnya (`application/vnd.apple.mpegurl`,
+/// `application/dash+xml`) tidak konsisten huruf besarnya antar server.
+fn content_type_of(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// `FileInfo` untuk stream HLS.
+///
+/// Ukuran total tidak diketahui (segmen diunduh satu per satu) dan Range tidak
+/// berlaku untuk playlist — dua hal yang justru dipakai jalur unduh berkas
+/// biasa untuk memutuskan single-stream atau multi-chunk.
+fn stream_file_info(
+    manifest_url: &str,
+    media_url: &str,
+    media: &stream::MediaPlaylist,
+    external_audio: bool,
+    referer: Option<&str>,
+    cookie: Option<&Cookie>,
+) -> FileInfo {
+    let (fallback, from_query) = extract_filename(manifest_url);
+    // Nama turunan manifest berakhiran `.m3u8`, padahal yang diunduh adalah
+    // segmennya. Ekstensi diganti dengan container hasil penggabungan: berkas
+    // video bernama `.m3u8` tidak dikenali pemutar maupun file manager.
+    let stem = match fallback.rfind('.') {
+        Some(dot) if dot > 0 => &fallback[..dot],
+        _ => fallback.as_str(),
+    };
+    let summary = stream::ManifestSummary::from_media(media, media_url, external_audio);
+    // Yang dicatat bentuk playlist-nya, bukan isi cookie maupun URL lengkapnya.
+    crate::diag::log(format!("🎬 HLS {stem}: {}", summary.detail));
+    FileInfo {
+        url: media_url.to_string(),
+        filename: format!("{stem}.{}", summary.container),
+        filename_from_content_disposition: false,
+        filename_from_url_query: from_query,
+        total_size: 0,
+        accept_ranges: false,
+        referer: referer
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        cookie: cookie.cloned(),
+        manifest: Some(summary),
     }
 }
 
@@ -1508,10 +2894,11 @@ fn extract_filename(url: &str) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        chunk_plan, content_disposition_filename, extract_filename, is_retryable_status,
-        is_transient_error, parse_content_range_start, parse_content_range_total,
-        parse_unsatisfied_content_range, refill_and_spend, sanitize_filename, supports_ranges,
-        transient, Cookie, FileInfo, RateLimiter, BURST_SECS,
+        apply_filename_hint, chunk_plan, content_disposition_filename, extract_filename,
+        is_retryable_status, is_transient_error, parse_content_range_start,
+        parse_content_range_total, parse_unsatisfied_content_range, refill_and_spend,
+        sanitize_filename, segment_key, segment_window, supports_ranges, transient, Cookie,
+        FileInfo, FilenameHint, RateLimiter, SegmentCipher, SegmentDecryptor, BURST_SECS,
     };
 
     #[test]
@@ -1527,6 +2914,7 @@ mod tests {
             accept_ranges: true,
             referer: Some("https://situs.test/halaman".into()),
             cookie: Cookie::for_url("sessionid=RAHASIA-USER", "https://cdn.test/f.zip"),
+            manifest: None,
         };
         let rendered = format!("{info:?}");
         assert!(!rendered.contains("RAHASIA"), "bocor: {rendered}");
@@ -1854,5 +3242,1971 @@ mod tests {
         assert!(!is_transient_error(&anyhow::anyhow!(
             "Part 0 ukurannya 5 byte, seharusnya 100 — merge dibatalkan"
         )));
+    }
+
+    /// FileInfo minimal untuk menguji penerapan hint, tanpa jaringan.
+    fn probed(filename: &str, from_content_disposition: bool, from_url_query: bool) -> FileInfo {
+        FileInfo {
+            url: "https://cdn.test/a1b2c3d4".into(),
+            filename: filename.into(),
+            filename_from_content_disposition: from_content_disposition,
+            filename_from_url_query: from_url_query,
+            total_size: 1_000,
+            accept_ranges: true,
+            referer: Some("https://situs.test/halaman".into()),
+            cookie: None,
+            manifest: None,
+        }
+    }
+
+    #[test]
+    fn filename_hint_keeps_only_the_last_path_component() {
+        // Halaman jahat bisa mengirim judul apa pun. Yang sampai ke jalur
+        // penamaan berkas harus selalu nama polos, bukan path.
+        for (raw, expected) in [
+            ("../../.bashrc", ".bashrc"),
+            ("/etc/passwd", "passwd"),
+            ("C:\\Users\\x\\video.mp4", "video.mp4"),
+            ("  Judul Video  ", "Judul Video"),
+        ] {
+            let hint = FilenameHint::parse(raw).expect("hint seharusnya diterima");
+            assert_eq!(hint.as_str(), expected, "hint {raw:?}");
+        }
+
+        // Nama yang tidak berarti ditolak seluruhnya, bukan disimpan.
+        for raw in ["", "   ", ".", "..", "/"] {
+            assert!(
+                FilenameHint::parse(raw).is_none(),
+                "hint {raw:?} harus ditolak"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_hint_with_control_characters_is_rejected() {
+        // Protokol socket DLM satu baris per request. CR/LF di dalam field apa
+        // pun akan memecah request menjadi dua dan menyelundupkan URL lain ke
+        // antrian — sama seperti alasan `Cookie::for_url` menolak karakter kontrol.
+        assert!(FilenameHint::parse("judul\r\n{\"url\":\"https://jahat.test\"}").is_none());
+        assert!(FilenameHint::parse("judul\n").is_none());
+        assert!(FilenameHint::parse("judul\r").is_none());
+        assert!(FilenameHint::parse("kolom\ttab").is_none());
+        // Karakter kontrol diperiksa, bukan dirapikan: nilai yang sesudah
+        // dibersihkan jadi sah pun tetap ditolak.
+        assert!(FilenameHint::parse("\u{7f}judul").is_none());
+    }
+
+    #[test]
+    fn oversized_filename_hint_is_rejected() {
+        let pas = "a".repeat(super::MAX_HINT_LEN);
+        assert!(
+            FilenameHint::parse(&pas).is_some(),
+            "tepat di batas harus diterima"
+        );
+        let lebih = "a".repeat(super::MAX_HINT_LEN + 1);
+        assert!(
+            FilenameHint::parse(&lebih).is_none(),
+            "lewat batas harus ditolak"
+        );
+    }
+
+    #[test]
+    fn filename_hint_borrows_the_extension_from_the_url_name() {
+        // Judul halaman hampir tidak pernah berekstensi, dan berkas video
+        // tanpa `.mp4` tidak dikenali pemutar maupun file manager.
+        let hint = FilenameHint::parse("Judul Video").expect("hint sah");
+        assert_eq!(hint.with_extension_from("a1b2c3d4.mp4"), "Judul Video.mp4");
+        assert_eq!(
+            hint.with_extension_from("a1b2c3d4.webm"),
+            "Judul Video.webm"
+        );
+
+        // Hint yang sudah berekstensi tidak ditimpa.
+        let punya = FilenameHint::parse("Klip.webm").expect("hint sah");
+        assert_eq!(punya.with_extension_from("a1b2c3d4.mp4"), "Klip.webm");
+
+        // Fallback tanpa ekstensi yang masuk akal tidak menyumbang apa pun.
+        assert_eq!(hint.with_extension_from("a1b2c3d4"), "Judul Video");
+        assert_eq!(hint.with_extension_from(".bashrc"), "Judul Video");
+        assert_eq!(hint.with_extension_from("download"), "Judul Video");
+    }
+
+    #[test]
+    fn a_dot_inside_a_title_is_not_an_extension() {
+        // Tanpa aturan ini "Versi 2." diperlakukan sudah berekstensi dan
+        // berkasnya tersimpan tanpa `.mp4`.
+        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat").expect("hint sah");
+        let dipakai = hint.with_extension_from("clip.mp4");
+        assert_eq!(dipakai, "Versi 2. Sekarang lebih cepat.mp4");
+    }
+
+    #[test]
+    fn content_disposition_beats_the_hint() {
+        // Server tahu isi berkasnya; halaman hanya menebak.
+        let mut info = probed("dari-server.mp4", true, false);
+        let hint = FilenameHint::parse("Judul Halaman").expect("hint sah");
+        apply_filename_hint(&mut info, Some(&hint));
+        assert_eq!(info.filename, "dari-server.mp4");
+        assert!(info.filename_from_content_disposition);
+    }
+
+    #[test]
+    fn hint_is_not_an_authoritative_filename() {
+        // `filename_from_url_query` harus MATI setelah hint terpakai. Flag itu
+        // yang membuat probe berhenti di HEAD dan yang membuat App berani
+        // mengganti nama saat retry — kalau menyala, usulan dari halaman
+        // diperlakukan sebagai nama otoritatif.
+        let mut info = probed("a1b2c3d4.mp4", false, true);
+        let hint = FilenameHint::parse("Judul Halaman").expect("hint sah");
+        apply_filename_hint(&mut info, Some(&hint));
+        assert_eq!(info.filename, "Judul Halaman.mp4");
+        assert!(!info.filename_from_url_query);
+        assert!(!info.filename_from_content_disposition);
+    }
+
+    #[test]
+    fn without_a_hint_the_probe_result_is_untouched() {
+        let mut info = probed("a1b2c3d4.mp4", false, true);
+        apply_filename_hint(&mut info, None);
+        assert_eq!(info.filename, "a1b2c3d4.mp4");
+        assert!(info.filename_from_url_query, "flag tidak boleh berubah");
+    }
+
+    // ── Stream HLS: ditolak, bukan disimpan sebagai berkas video ──
+
+    /// `FileInfo` berbentuk hasil probe sebuah playlist HLS.
+    fn hls(segment_count: usize, metode_kunci: Option<&str>, external_audio: bool) -> FileInfo {
+        let mut info = probed("index.ts", false, false);
+        info.manifest = Some(crate::stream::ManifestSummary {
+            kind: crate::stream::Kind::Hls,
+            playlist_url: "https://cdn.test/vod/index.m3u8".into(),
+            segment_count,
+            duration_secs: 1800.0,
+            ended: true,
+            encrypted: metode_kunci.is_some(),
+            unsupported_key: metode_kunci.map(str::to_string),
+            external_audio,
+            container: "ts",
+            detail: format!("{segment_count} segmen; VOD"),
+            quality: None,
+        });
+        info
+    }
+
+    /// Playlist media sederhana untuk menguji pembentukan `FileInfo`.
+    fn media_playlist(segments: usize, init_segment: bool) -> crate::stream::MediaPlaylist {
+        let init = if init_segment {
+            Some(crate::stream::Segment {
+                url: "https://cdn.test/vod/init.mp4".into(),
+                duration: 0.0,
+                byte_range: None,
+                key: None,
+            })
+        } else {
+            None
+        };
+        crate::stream::MediaPlaylist {
+            segments: (0..segments)
+                .map(|index| crate::stream::Segment {
+                    url: format!("https://cdn.test/vod/seg{index}.ts"),
+                    duration: 6.0,
+                    byte_range: None,
+                    key: None,
+                })
+                .collect(),
+            total_duration: 6.0 * segments as f64,
+            target_duration: Some(6.0),
+            media_sequence: 0,
+            ended: true,
+            playlist_type: Some("VOD".into()),
+            init_segment: init,
+            keys: vec![],
+            discontinuities: 0,
+        }
+    }
+
+    #[test]
+    fn the_output_name_uses_the_container_not_the_playlist_extension() {
+        // Menyimpan hasil penggabungan segmen sebagai `index.m3u8` menghasilkan
+        // berkas video yang tidak dikenali pemutar maupun file manager.
+        let url = "https://cdn.test/vod/index.m3u8?token=abc";
+        let info = super::stream_file_info(
+            url,
+            url,
+            &media_playlist(2, false),
+            false,
+            Some("https://situs.test/nonton"),
+            None,
+        );
+        assert_eq!(info.filename, "index.ts");
+        assert_eq!(info.url, url, "playlist yang diunduh tetap tercatat");
+        // Ukuran total tidak diketahui sebelum semua segmen masuk, dan Range
+        // tidak berlaku untuk playlist — keduanya harus terlihat dari hasil
+        // probe supaya jalur multi-chunk tidak dicoba.
+        assert_eq!(info.total_size, 0);
+        assert!(!info.accept_ranges);
+        assert!(!info.filename_from_content_disposition);
+        assert!(!info.filename_from_url_query);
+        assert_eq!(info.referer.as_deref(), Some("https://situs.test/nonton"));
+        assert!(info.cookie.is_none(), "cookie tidak pernah dibuat di sini");
+
+        let manifest = info.manifest.expect("ringkasan manifest terisi");
+        assert_eq!(manifest.kind, crate::stream::Kind::Hls);
+        assert_eq!(manifest.segment_count, 2);
+        assert_eq!(manifest.duration_secs, 12.0);
+        assert!(manifest.ended);
+        assert!(!manifest.encrypted);
+        assert!(!manifest.external_audio);
+        assert_eq!(manifest.container, "ts");
+        assert!(manifest.blocker().is_none(), "playlist ini bisa diunduh");
+    }
+
+    #[test]
+    fn an_fmp4_playlist_names_its_output_mp4() {
+        // `#EXT-X-MAP` berarti fragmen MP4, bukan TS: concat-nya tetap sah
+        // dengan ekstensi `.mp4`.
+        let info = super::stream_file_info(
+            "https://cdn.test/vod/master.m3u8",
+            "https://cdn.test/vod/1080p.m3u8",
+            &media_playlist(3, true),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(info.filename, "master.mp4");
+        assert_eq!(info.manifest.expect("manifest").container, "mp4");
+    }
+
+    #[test]
+    fn the_hint_from_the_page_can_rename_a_stream_too() {
+        // Halaman tahu judul videonya; manifest hanya tahu nama berkas CDN.
+        let url = "https://cdn.test/vod/a1b2c3d4.m3u8";
+        let mut info =
+            super::stream_file_info(url, url, &media_playlist(1, false), false, None, None);
+        let hint = FilenameHint::parse("Judul Video").expect("hint sah");
+        apply_filename_hint(&mut info, Some(&hint));
+        assert_eq!(info.filename, "Judul Video.ts");
+    }
+
+    #[test]
+    fn the_work_dir_is_hidden_and_derived_from_the_output_name() {
+        // `remove_part_files` di app.rs harus bisa menemukan sisa segmen dari
+        // task yang dimuat ulang setelah restart, jadi namanya diturunkan dari
+        // nama berkas tujuan, bukan dari task id yang tidak terlihat di disk.
+        let output = std::path::Path::new("/unduh/Film.ts");
+        let work = super::stream_work_dir(output);
+        assert_eq!(work, std::path::PathBuf::from("/unduh/.Film.ts.segments"));
+        let part = super::segment_part_path(&work.join("seg-00000"));
+        assert_eq!(
+            part,
+            std::path::PathBuf::from("/unduh/.Film.ts.segments/seg-00000.part")
+        );
+    }
+
+    #[test]
+    fn the_size_estimate_grows_from_the_average_segment() {
+        let mut state = super::StreamState::new(4);
+        assert_eq!(state.estimate(), 0, "belum ada dasar untuk memperkirakan");
+        state.bytes = 1_000;
+        state.done = 1;
+        assert_eq!(state.estimate(), 4_000);
+        state.bytes = 3_000;
+        state.done = 3;
+        assert_eq!(state.estimate(), 4_000, "rata-rata 1000 x 4 segmen");
+        // Selesai: tepat jumlah byte yang ada, bukan perkiraan lagi.
+        state.bytes = 12_000;
+        state.done = 4;
+        assert_eq!(state.estimate(), 12_000);
+        // Perkiraan tidak boleh lebih kecil dari yang sudah benar-benar
+        // diunduh, kalau tidak progress bar bergerak mundur.
+        state.bytes = 10_000;
+        state.done = 4;
+        assert_eq!(state.estimate(), 10_000);
+    }
+
+    /// Direktori sementara unik per test.
+    ///
+    /// Wajib unik: `cargo test` menjalankan test paralel secara default, jadi
+    /// direktori bersama akan saling dihapus di tengah test lain dan hasilnya
+    /// tidak bisa direproduksi.
+    fn work_dir_for_test(label: &str) -> std::path::PathBuf {
+        let name = format!("dlm-uji-stream-{}-{label}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("direktori sementara jadi");
+        dir
+    }
+
+    /// Jalankan `download` sampai selesai dan kumpulkan semua event-nya.
+    ///
+    /// Worker di-spawn supaya channel bisa dikuras bersamaan: `download`
+    /// mengirim satu `ChunkProgress` per segmen dan akan terblokir kalau tidak
+    /// ada yang membacanya — di aplikasi sungguhan yang membaca adalah event
+    /// loop `app.rs`. Direktori sengaja TIDAK dibuat di sini: test resume perlu
+    /// menyiapkan isinya lebih dulu.
+    ///
+    /// Jendela segmennya 1, jadi seluruh tes yang memakai helper ini menguji
+    /// jalur "satu segmen pada satu waktu" walau jalur kodenya sekarang bisa
+    /// paralel; tes jendela lebar memanggil [`run_download_window`].
+    async fn run_download(
+        info: &FileInfo,
+        dir: &std::path::Path,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> (anyhow::Result<()>, Vec<super::DownloadEvent>) {
+        run_download_window(info, dir, cancel, 1).await
+    }
+
+    /// Sama seperti [`run_download`] tetapi memilih lebar jendela segmen, yaitu
+    /// `num_chunks` yang dilihat `Downloader`.
+    async fn run_download_window(
+        info: &FileInfo,
+        dir: &std::path::Path,
+        cancel: tokio_util::sync::CancellationToken,
+        window: usize,
+    ) -> (anyhow::Result<()>, Vec<super::DownloadEvent>) {
+        let worker_dir = dir.to_path_buf();
+        let owned = info.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let limiter = std::sync::Arc::new(RateLimiter::new(0));
+        let downloader = super::Downloader::new(window, limiter, "dlm-uji").unwrap();
+        let handle = tokio::spawn(async move {
+            downloader
+                .download(&owned, &worker_dir, "t1", tx, cancel)
+                .await
+        });
+        let mut events = Vec::new();
+        // `recv()` berhenti sendiri begitu worker selesai dan `tx` jatuh.
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        let result = handle.await.expect("worker stream tidak boleh panic");
+        (result, events)
+    }
+
+    /// Pegangan ke server uji: alamatnya, plus dua hal yang bisa diamati dari
+    /// luar.
+    ///
+    /// `serve_with` hanya butuh alamatnya. Tes jalur paralel butuh keduanya,
+    /// karena "diunduh bersamaan" tidak terlihat dari berkas hasilnya: berkas
+    /// yang benar bisa datang dari unduhan sekuensial maupun paralel.
+    struct TestServer {
+        base: String,
+        /// Jumlah request yang dilayani bersamaan, tertinggi yang pernah
+        /// terlihat.
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Path yang jawabannya sudah dilepas, dalam urutan pelepasan.
+        finished: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Server HTTP/1.1 minimal di 127.0.0.1 untuk menguji jalur stream.
+    ///
+    /// Ditulis tangan karena yang dibutuhkan hanya "jawab request dengan body
+    /// ini, lalu tutup koneksi" — bukan dependensi test baru. Setiap jawaban
+    /// memakai `Connection: close` supaya keep-alive tidak perlu diurus, HEAD
+    /// dijawab tanpa body (seperti HTTP yang benar), dan path yang tidak dikenal
+    /// dibalas 404: test yang salah ketik gagal terang-terangan, bukan
+    /// diam-diam mengunduh sesuatu yang lain.
+    ///
+    /// Mengembalikan base URL server, misalnya `http://127.0.0.1:39211`.
+    async fn serve(routes: Vec<(String, String, Vec<u8>)>) -> String {
+        // Mengabaikan Range adalah DEFAULT, bukan kelalaian: seluruh tes
+        // unduhan berkas ditulis terhadap server uji yang seperti itu, dan
+        // membalik defaultnya diam-diam mengubah `accept_ranges` hasil probe
+        // (206 dibaca sebagai "server mendukung Range") sehingga unduhan yang
+        // tadinya satu arus pindah ke jalur chunk. Tes BYTERANGE meminta
+        // server yang patuh lewat [`serve_with`].
+        serve_with(routes, false).await
+    }
+
+    /// Seperti [`serve`], dengan pilihan untuk MENGHORMATI header `Range`
+    /// (206 + `Content-Range`). `honor_range = false` memainkan peran server
+    /// yang mengabaikannya.
+    ///
+    /// Server yang mengabaikan Range itu ada di dunia nyata, dan untuk playlist
+    /// `#EXT-X-BYTERANGE` jawabannya (200 berisi seluruh berkas) harus ditolak —
+    /// bukan disimpan sebagai satu segmen.
+    ///
+    /// `hold` menahan setiap jawaban menurut path-nya. Jeda itulah yang membuat
+    /// tes bisa membedakan unduhan sekuensial dari yang paralel: tanpa jeda dua
+    /// request di loopback hampir tidak pernah tumpang tindih, jadi puncak
+    /// in-flight selalu 1 walau jendelanya lebar.
+    ///
+    /// Mengembalikan [`TestServer`]: alamatnya di `base`, misalnya
+    /// `http://127.0.0.1:39211`.
+    async fn serve_holding<F>(
+        routes: Vec<(String, String, Vec<u8>)>,
+        honor_range: bool,
+        hold: F,
+    ) -> TestServer
+    where
+        // `Copy` karena tiap koneksi di-spawn sebagai task sendiri dan
+        // memerlukannya; `Send + 'static` karena `tokio::spawn` menuntutnya.
+        F: Fn(&str) -> std::time::Duration + Copy + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Di-clone lebih dulu: loop accept di bawah menangkap Arc-nya dengan
+        // memindahkan, padahal dua di antaranya harus ikut dikembalikan.
+        let peak_out = peak.clone();
+        let finished_out = finished.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let routes = routes.clone();
+                let hold_this = hold;
+                let in_flight = in_flight.clone();
+                let peak = peak.clone();
+                let finished = finished.clone();
+                tokio::spawn(async move {
+                    let berjalan = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(berjalan, Ordering::SeqCst);
+                    let mut buffer = [0u8; 8192];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let mut fields = request.split_whitespace();
+                    let method = fields.next().unwrap_or("GET").to_string();
+                    let target = fields.next().unwrap_or("/").to_string();
+                    // Query string bukan bagian dari path. Server sungguhan
+                    // mencocokkan path lebih dulu, dan tes pengenalan manifest
+                    // justru memakai URL bertoken (`/manifest?token=abc`) —
+                    // tanpa pemotongan ini rute tidak pernah cocok dan server
+                    // uji membalas 404 untuk request yang sebenarnya sah.
+                    let path = match target.split_once('?') {
+                        Some((path, _)) => path,
+                        None => target.as_str(),
+                    };
+                    let hit = routes.iter().find(|(route, _, _)| *route == path);
+                    let requested = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("Range") {
+                            return None;
+                        }
+                        Some(value.trim().to_string())
+                    });
+                    let (status, content_type, body, content_range) = match hit {
+                        Some((_, content_type, body)) => {
+                            let whole = body.as_slice();
+                            let wanted = if honor_range {
+                                requested
+                                    .as_deref()
+                                    .and_then(|header| byte_range_of(header, whole.len()))
+                            } else {
+                                None
+                            };
+                            match wanted {
+                                Some((start, end)) => (
+                                    "206 Partial Content",
+                                    content_type.as_str(),
+                                    &whole[start..=end],
+                                    Some(format!("bytes {start}-{end}/{}", whole.len())),
+                                ),
+                                None => ("200 OK", content_type.as_str(), whole, None),
+                            }
+                        }
+                        None => ("404 Not Found", "text/plain", [].as_slice(), None),
+                    };
+                    let jeda = hold_this(path);
+                    if !jeda.is_zero() {
+                        tokio::time::sleep(jeda).await;
+                    }
+                    // Dicatat dan dilepas SEBELUM body ditulis: begitu body
+                    // sampai, klien bebas memulai segmen berikutnya, dan
+                    // pencacah yang belum turun akan memperlihatkan puncak
+                    // "jendela + 1" yang sebenarnya tidak pernah terjadi.
+                    finished.lock().unwrap().push(path.to_string());
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    // Penanda "tanpa Content-Length" dilepas di sini dan
+                    // header panjangnya tidak ditulis. `Connection: close`
+                    // membuat klien membaca body sampai koneksi ditutup —
+                    // bentuk yang dilihat reqwest dari jawaban chunked.
+                    let (content_type, declare_length) =
+                        match content_type.strip_prefix(TANPA_CONTENT_LENGTH) {
+                            Some(sisa) => (sisa, false),
+                            None => (content_type, true),
+                        };
+                    let mut head = format!("HTTP/1.1 {status}\r\n");
+                    head.push_str(&format!("Content-Type: {content_type}\r\n"));
+                    if declare_length {
+                        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    }
+                    if let Some(range) = &content_range {
+                        head.push_str(&format!("Content-Range: {range}\r\n"));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
+                    socket.write_all(head.as_bytes()).await.ok();
+                    if method != "HEAD" {
+                        socket.write_all(body).await.ok();
+                    }
+                    socket.flush().await.ok();
+                });
+            }
+        });
+        TestServer {
+            base,
+            peak: peak_out,
+            finished: finished_out,
+        }
+    }
+
+    /// Bentuk yang dipakai hampir semua tes: menjawab tanpa jeda dan hanya
+    /// mengembalikan alamatnya.
+    async fn serve_with(routes: Vec<(String, String, Vec<u8>)>, honor_range: bool) -> String {
+        serve_holding(routes, honor_range, |_| std::time::Duration::ZERO)
+            .await
+            .base
+    }
+
+    /// Satu rute server uji: path, Content-Type, dan body.
+    fn route(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
+        (path.to_string(), content_type.to_string(), body.to_vec())
+    }
+
+    /// Penanda pada Content-Type rute: jawaban dikirim tanpa `Content-Length`.
+    /// Dititipkan ke Content-Type karena bentuk tuple rute sudah dipakai di
+    /// puluhan tes, dan menambah unsur berarti mengubah semuanya.
+    const TANPA_CONTENT_LENGTH: &str = "x-tanpa-panjang;";
+
+    /// Rute yang panjang jawabannya tidak diumumkan lebih dulu.
+    ///
+    /// Server sungguhan melakukan ini setiap kali menjawab dengan
+    /// `Transfer-Encoding: chunked`, jadi jalur kode yang tidak bisa membaca
+    /// `Content-Length` perlu tesnya sendiri.
+    fn route_streamed(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
+        (
+            path.to_string(),
+            format!("{TANPA_CONTENT_LENGTH}{content_type}"),
+            body.to_vec(),
+        )
+    }
+
+    /// Playlist VOD dengan `n` segmen bernama `s0.ts` sampai `s<n-1>.ts`.
+    ///
+    /// Tes jendela paralel butuh segmen lebih banyak daripada jendelanya,
+    /// supaya "beberapa sekaligus" bisa dibedakan dari "satu per satu".
+    fn playlist_of(n: usize) -> String {
+        let mut text = String::from("#EXTM3U\n");
+        text.push_str("#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        for index in 0..n {
+            text.push_str(&format!("#EXTINF:6.0,\ns{index}.ts\n"));
+        }
+        text.push_str("#EXT-X-ENDLIST\n");
+        text
+    }
+
+    /// `hold` untuk [`serve_holding`]: tahan jawaban segmen selama `ms`, jawab
+    /// manifest seketika.
+    ///
+    /// Manifest dilewatkan karena probe dan pembacaan ulang playlist terjadi
+    /// SEBELUM segmen pertama diminta: menahannya hanya memperlambat tes dan
+    /// menggeser saat pembatalan relatif terhadap segmen yang sedang terbang.
+    fn hold_segments(ms: u64) -> impl Fn(&str) -> std::time::Duration + Copy + Send + 'static {
+        move |path| {
+            if path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(ms)
+            }
+        }
+    }
+
+    /// Header `Range: bytes=<awal>-<akhir>` → pasangan inklusif, dipotong ke
+    /// panjang body. `None` kalau headernya tidak ada, rusak, atau tidak bisa
+    /// dipenuhi; server sungguhan membalas 416 untuk yang terakhir, tapi tes
+    /// tidak membutuhkan ketelitian sampai ke sana.
+    fn byte_range_of(header: &str, len: usize) -> Option<(usize, usize)> {
+        let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
+        let start: usize = start.trim().parse().ok()?;
+        let end: usize = end.trim().parse().ok()?;
+        if start > end || start >= len {
+            return None;
+        }
+        Some((start, end.min(len - 1)))
+    }
+
+    const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
+
+    /// Playlist VOD tiga segmen dengan isi yang mudah dikenali.
+    const VOD_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:6.0,
+seg0.ts
+#EXTINF:6.0,
+seg1.ts
+#EXTINF:4.5,
+seg2.ts
+#EXT-X-ENDLIST
+";
+
+    /// Playlist `#EXT-X-BYTERANGE`: SATU berkas besar dipotong tiga segmen, dan
+    /// segmen kedua tidak menyebut offset (melanjutkan ujung segmen pertama).
+    const RANGED_PLAYLIST: &[u8] = b"\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@0
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:6
+movie.ts
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@10
+movie.ts
+#EXT-X-ENDLIST
+";
+
+    /// Master playlist dua kualitas. Angka bitratenya berjauhan supaya batas
+    /// apa pun di antaranya memilih dengan tegas, tidak bergantung pembulatan.
+    const TWO_QUALITY_MASTER: &str = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720
+vod.m3u8
+";
+
+    /// Media playlist varian rendah: SATU segmen dengan byte yang tidak mirip
+    /// segmen varian mana pun, jadi isi berkas hasilnya membuktikan varian
+    /// mana yang benar-benar diunduh.
+    const LOW_QUALITY_PLAYLIST: &str = "#EXTM3U\n#EXTINF:6.0,\nlow.ts\n#EXT-X-ENDLIST\n";
+
+    /// Berkas yang dipotong `RANGED_PLAYLIST`. 20 byte, tapi hanya 14 byte
+    /// pertamanya yang disebut playlist — selisih itu yang membuktikan Range
+    /// benar-benar dikirim.
+    const SHARED_BODY: &[u8] = b"AAAABBBBBBCCCCDDDDEEEE";
+
+    /// Probe sungguhan (HEAD, lalu GET kalau perlu) terhadap server uji.
+    ///
+    /// Referer ikut dikirim karena stream justru membutuhkannya: banyak CDN
+    /// menolak request segmen tanpa `Referer` halaman pemutarnya.
+    async fn probe_url(url: &str) -> FileInfo {
+        let limiter = std::sync::Arc::new(RateLimiter::new(0));
+        let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        downloader
+            .probe(url, Some("https://situs.test/nonton"), None, None, None)
+            .await
+            .expect("probe playlist berhasil")
+    }
+
+    /// Probe dengan batas bitrate pilihan user (bit/detik).
+    ///
+    /// `None` berarti "kualitas terbaik" dan itu yang dipakai seluruh tes lain,
+    /// jadi helper ini ada supaya batasnya diuji lewat jalur yang sama persis
+    /// dengan yang dilewati permintaan dari panel browser.
+    async fn probe_url_limited(url: &str, max_bandwidth: Option<u64>) -> FileInfo {
+        let limiter = std::sync::Arc::new(RateLimiter::new(0));
+        let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        downloader
+            .probe(
+                url,
+                Some("https://situs.test/nonton"),
+                None,
+                None,
+                max_bandwidth,
+            )
+            .await
+            .expect("probe playlist berhasil")
+    }
+
+    /// Probe lalu unduh sampai selesai di direktori sementara berlabel `label`.
+    async fn probe_and_download(
+        routes: Vec<(String, String, Vec<u8>)>,
+        path: &str,
+        label: &str,
+    ) -> (
+        FileInfo,
+        anyhow::Result<()>,
+        std::path::PathBuf,
+        Vec<super::DownloadEvent>,
+    ) {
+        let base = serve(routes).await;
+        let info = probe_url(&format!("{base}{path}")).await;
+        let dir = work_dir_for_test(label);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download(&info, &dir, cancel).await;
+        (info, result, dir, events)
+    }
+
+    #[tokio::test]
+    async fn a_playlist_served_as_octet_stream_is_still_recognised() {
+        // Banyak server mengirim `.m3u8` sebagai `application/octet-stream`.
+        // Kalau pengenalan berhenti di Content-Type, DLM menyimpan playlist itu
+        // sebagai berkas video — persis kegagalan yang ingin dicegah.
+        let base = serve(vec![route(
+            "/vod/index.m3u8",
+            "application/octet-stream",
+            VOD_PLAYLIST.as_bytes(),
+        )])
+        .await;
+        let info = probe_url(&format!("{base}/vod/index.m3u8")).await;
+
+        let manifest = info.manifest.expect("manifest dikenali dari ekor URL");
+        assert_eq!(manifest.kind, crate::stream::Kind::Hls);
+        assert_eq!(manifest.segment_count, 3);
+        assert_eq!(manifest.duration_secs, 16.5);
+        assert!(manifest.ended);
+        assert!(!manifest.encrypted);
+        assert_eq!(manifest.container, "ts");
+        assert!(manifest.blocker().is_none());
+        // Nama berkas: ekstensi playlist diganti container hasil penggabungan.
+        assert_eq!(info.filename, "index.ts");
+        assert_eq!(info.total_size, 0, "ukuran total stream tidak diketahui");
+        assert!(!info.accept_ranges);
+        assert_eq!(info.referer.as_deref(), Some("https://situs.test/nonton"));
+        // URL segmen diselesaikan terhadap URL FINAL playlist, jadi yang
+        // tercatat adalah playlist-nya sendiri, bukan manifest induknya.
+        assert!(info.url.ends_with("/vod/index.m3u8"), "{}", info.url);
+    }
+
+    #[tokio::test]
+    async fn a_content_type_recognises_a_manifest_without_an_extension() {
+        // URL bertoken seperti `/manifest?token=…` tidak punya ekor `.m3u8`;
+        // hanya Content-Type yang bisa mengenalinya.
+        let base = serve(vec![route(
+            "/manifest",
+            PLAYLIST_TYPE,
+            VOD_PLAYLIST.as_bytes(),
+        )])
+        .await;
+        let info = probe_url(&format!("{base}/manifest?token=abc")).await;
+        let manifest = info.manifest.expect("dikenali dari Content-Type");
+        assert_eq!(manifest.segment_count, 3);
+        assert_eq!(info.filename, "manifest.ts");
+    }
+
+    #[tokio::test]
+    async fn hls_segments_are_downloaded_and_merged_in_playlist_order() {
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"AAAA"),
+            route("/vod/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/vod/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let (info, result, dir, events) =
+            probe_and_download(routes, "/vod/index.m3u8", "gabung").await;
+        result.expect("unduhan stream berhasil");
+
+        // Concat MPEG-TS tidak butuh muxer: byte segmen dalam urutan playlist
+        // sudah menjadi aliran yang sah. Urutan yang salah tidak terlihat dari
+        // ukuran berkas, jadi isinya diperiksa langsung.
+        let output = dir.join(&info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
+        // Direktori kerja dibersihkan setelah berkas final utuh.
+        assert!(!super::stream_work_dir(&output).exists(), "sisa segmen");
+
+        // Event yang dibutuhkan TUI. `Started` wajib lebih dulu: tanpa itu
+        // vektor `chunk_progress` di app.rs kosong dan semua ChunkProgress
+        // dibuang karena indeksnya di luar vektor.
+        let first = events.first().expect("ada event");
+        assert!(
+            matches!(first, super::DownloadEvent::Started { num_chunks: 1, .. }),
+            "event pertama: {first:?}"
+        );
+        let progress = events
+            .iter()
+            .filter(|event| matches!(event, super::DownloadEvent::ChunkProgress { .. }))
+            .count();
+        // Lima, bukan empat: laporan awal sebelum segmen pertama diambil, satu
+        // per segmen, lalu laporan akhir sesudah penggabungan. app.rs memakai
+        // ChunkProgress untuk memperbarui `downloaded`, jadi laporan akhir itulah
+        // yang membuat ukuran di TUI sama dengan berkas di disk.
+        assert_eq!(progress, 5, "awal + 3 segmen + akhir: {events:?}");
+        // Laporan terakhir harus memakai ukuran PASTI hasil penggabungan, bukan
+        // perkiraan: angka inilah yang ditampilkan sebagai ukuran berkas.
+        let final_report = events.iter().rev().find_map(|event| match event {
+            super::DownloadEvent::StreamProgress {
+                total_bytes,
+                segments_done,
+                segments_total,
+                ..
+            } => Some((*total_bytes, *segments_done, *segments_total)),
+            _ => None,
+        });
+        assert_eq!(final_report, Some((12, 3, 3)));
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Completed { .. }),
+            "event terakhir: {last:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_master_playlist_downloads_its_best_variant() {
+        // Pemilihan kualitas terjadi saat probe: user melihat SATU unduhan,
+        // bukan tiga pilihan, dan yang diambil adalah bitrate tertinggi. URI di
+        // master playlist relatif, jadi penyelesaian URI ikut teruji.
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
+        let routes = vec![
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
+            route("/hls/low.ts", "video/mp2t", b"rendah"),
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/hls/seg0.ts", "video/mp2t", b"AAAA"),
+            route("/hls/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/hls/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let (info, result, dir, _) = probe_and_download(routes, "/hls/master.m3u8", "master").await;
+        result.expect("stream dari master playlist berhasil");
+
+        let manifest = info.manifest.expect("manifest");
+        assert_eq!(manifest.segment_count, 3, "kualitas terbaik yang dipilih");
+        assert!(manifest.playlist_url.ends_with("/hls/vod.m3u8"));
+        // Kualitas yang terpilih ikut dilaporkan, karena "terbaik" saja tidak
+        // bisa dipercaya begitu batas bitrate bisa dipasang user.
+        assert_eq!(manifest.quality.as_deref(), Some("1280x720 @ 2800 kbps"));
+        // Nama berkas diturunkan dari manifest yang diminta user, bukan dari
+        // playlist kualitas yang dipilih di belakang layar.
+        assert_eq!(info.filename, "master.ts");
+        let merged = std::fs::read(dir.join(&info.filename)).unwrap();
+        assert_eq!(merged, b"AAAABBBBBBCC", "varian rendah tidak boleh ikut");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_stream_only_fetches_the_missing_segments() {
+        // Resume stream bukan "lanjut dari byte terakhir": satu berkas untuk
+        // 900 segmen tidak punya titik lanjut yang berarti. Satuannya segmen —
+        // yang sudah utuh di disk tidak diunduh ulang, dan yang setengah jadi
+        // (masih `.part`) diulang dari awal.
+        let dir = work_dir_for_test("resume");
+        let output_path = dir.join("index.ts");
+        let work_dir = super::stream_work_dir(&output_path);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("seg-00000"), b"AAAA").unwrap();
+        std::fs::write(work_dir.join("seg-00001.part"), b"BB").unwrap();
+
+        // Server sengaja menjawab seg0 dengan isi BERBEDA: kalau "XXXX" ikut
+        // tergabung, berarti segmen yang sudah ada diunduh ulang.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"XXXX"),
+            route("/vod/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/vod/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let base = serve(routes).await;
+        let mut info = probed("index.ts", false, false);
+        info.url = format!("{base}/vod/index.m3u8");
+        let playlist_url = info.url.clone();
+        info.manifest = Some(crate::stream::ManifestSummary::from_media(
+            &media_playlist(3, false),
+            &playlist_url,
+            false,
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download(&info, &dir, cancel).await;
+        result.expect("resume stream berhasil");
+
+        assert_eq!(
+            std::fs::read(dir.join("index.ts")).unwrap(),
+            b"AAAABBBBBBCC",
+            "segmen dari sesi sebelumnya dipakai apa adanya"
+        );
+        // Laporan pertama sudah menghitung segmen yang ada di disk, jadi TUI
+        // tidak menampilkan 0% untuk unduhan yang sebenarnya sudah 1/3 selesai.
+        let first_report = events.iter().find_map(|event| match event {
+            super::DownloadEvent::StreamProgress { segments_done, .. } => Some(*segments_done),
+            _ => None,
+        });
+        assert_eq!(first_report, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── jendela unduhan paralel per segmen (M4 butir 4d) ──
+
+    #[tokio::test]
+    async fn segments_are_fetched_in_parallel_up_to_the_window() {
+        // Enam segmen dengan jendela tiga. Yang dibuktikan di sini bukan
+        // hasilnya — berkas yang isinya benar bisa datang dari unduhan
+        // sekuensial maupun paralel — melainkan bahwa server benar-benar
+        // melayani beberapa segmen sekaligus, dan tidak pernah lebih banyak
+        // daripada jendelanya.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(6).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AA"),
+            route("/p/s1.ts", "video/mp2t", b"BBBB"),
+            route("/p/s2.ts", "video/mp2t", b"CC"),
+            route("/p/s3.ts", "video/mp2t", b"DDDDDD"),
+            route("/p/s4.ts", "video/mp2t", b"EE"),
+            route("/p/s5.ts", "video/mp2t", b"FFFF"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(40)).await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("paralel");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("stream dengan jendela paralel berhasil");
+
+        // Isi berkas mengikuti urutan playlist, walau segmen mana pun bisa
+        // selesai lebih dulu. Ukuran saja tidak cukup: susunan yang terbalik
+        // berukuran sama persis.
+        let output = dir.join(&info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AABBBBCCDDDDDDEEFFFF");
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Completed { .. }),
+            "event terakhir: {last:?}"
+        );
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak >= 2,
+            "segmen masih diambil satu per satu: puncak {peak}"
+        );
+        assert!(peak <= 3, "jendela dilewati: puncak {peak}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_completion_still_merges_in_playlist_order() {
+        // Jendela empat untuk empat segmen, dan segmen PERTAMA dilepas paling
+        // akhir (150 ms versus 10 ms). Menggabungkan menurut urutan selesai
+        // adalah godaan yang wajar begitu unduhannya paralel, dan hasilnya
+        // video yang rusak dengan ukuran berkas yang terlihat benar.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(4).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AAAA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s2.ts", "video/mp2t", b"CCCC"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+        ];
+        let server = serve_holding(routes, false, |path| {
+            if path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else if path.ends_with("s0.ts") {
+                std::time::Duration::from_millis(150)
+            } else {
+                std::time::Duration::from_millis(10)
+            }
+        })
+        .await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("acak");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        result.expect("stream dengan jendela empat berhasil");
+
+        // Urutan pelepasan diklaim lebih dulu, supaya tes ini tidak lulus
+        // diam-diam di mesin yang kebetulan menyelesaikan segmen berurutan.
+        let selesai = server.finished.lock().unwrap().clone();
+        let segmen: Vec<&str> = selesai
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with(".ts"))
+            .collect();
+        assert_eq!(segmen.len(), 4, "yang dilayani: {selesai:?}");
+        assert_eq!(segmen[3], "/p/s0.ts", "harus lepas terakhir: {selesai:?}");
+
+        let output = dir.join(&info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBCCCCDD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_window_drops_the_segments_in_flight() {
+        // Enam segmen, jendela tiga, setiap segmen ditahan 500 ms. Token
+        // dibatalkan sesudah puncak in-flight mencapai tiga, jadi yang diuji
+        // benar-benar "tiga segmen sedang terbang lalu user menjeda" — bukan
+        // tidur 100 ms lalu berharap mesinnya cukup cepat.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(6).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s2.ts", "video/mp2t", b"CC"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+            route("/p/s4.ts", "video/mp2t", b"EE"),
+            route("/p/s5.ts", "video/mp2t", b"FF"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(500)).await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("batal-jendela");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let pemantau = cancel.clone();
+        let puncak = server.peak.clone();
+        tokio::spawn(async move {
+            for _ in 0..2000 {
+                if puncak.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            pemantau.cancel();
+        });
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("pembatalan bukan kegagalan");
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak >= 3, "jendela tidak pernah penuh: puncak {peak}");
+
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Paused { .. }),
+            "event terakhir: {last:?}"
+        );
+        // Tidak ada berkas final, dan tidak ada segmen yang ditandai lengkap:
+        // rename baru terjadi sesudah seluruh byte masuk dan di-fsync. Part
+        // file yang tertinggal itulah penanda resume.
+        let output = dir.join(&info.filename);
+        assert!(!output.exists(), "tidak boleh ada berkas final");
+        let work = super::stream_work_dir(&output);
+        assert!(work.exists(), "direktori kerja dibiarkan untuk resume");
+        let lengkap = std::fs::read_dir(&work)
+            .expect("direktori kerja terbaca")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| !name.to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(lengkap, 0, "segmen setengah jadi terlihat lengkap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_failed_segment_aborts_the_whole_window() {
+        // Empat segmen dengan jendela empat. Segmen ke-3 tidak punya rute (404
+        // permanen, dijawab seketika) sementara tiga lainnya ditahan 300 ms,
+        // jadi kegagalannya datang saat tiga segmen lain masih terbang.
+        // Seluruh unduhan harus berhenti: video yang bolong di tengah lebih
+        // merusak daripada tidak ada video, dan ukurannya tidak mengkhianati.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(4).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AAAA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+            // /p/s2.ts sengaja tidak ada.
+        ];
+        let server = serve_holding(routes, false, |path| {
+            if path.ends_with("s2.ts") || path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(300)
+            }
+        })
+        .await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("gagal-jendela");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        let error = result.expect_err("segmen yang mati harus menggagalkan unduhan");
+        let message = format!("{error:#}");
+        assert!(message.contains("404"), "{message}");
+        // Nomornya tetap nomor di PLAYLIST, walau yang kembali lebih dulu ke
+        // loop adalah kegagalan itu dan bukan segmen pertama.
+        assert!(message.contains("segmen ke-3"), "{message}");
+        assert!(!is_transient_error(&error), "404 tidak di-retry: {message}");
+        assert!(!dir.join(&info.filename).exists(), "tanpa berkas final");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_stream_skips_existing_segments_in_parallel_too() {
+        // Resume dan jendela paralel bertemu di satu tempat yang mudah salah:
+        // daftar segmen yang harus diambil disusun SEKALI, sebelum jendelanya
+        // dibuka. Kalau segmen yang sudah utuh ikut masuk daftar, ia diunduh
+        // ulang dan puncak in-flight-nya bertambah satu.
+        let dir = work_dir_for_test("resume-paralel");
+        let output_path = dir.join("index.ts");
+        let work_dir = super::stream_work_dir(&output_path);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("seg-00000"), b"AAAA").unwrap();
+        std::fs::write(work_dir.join("seg-00001.part"), b"BB").unwrap();
+
+        // Server sengaja menjawab seg0 dengan isi BERBEDA: kalau "XXXX" ikut
+        // tergabung, berarti segmen yang sudah ada diunduh ulang.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"XXXX"),
+            route("/vod/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/vod/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(120)).await;
+        let mut info = probed("index.ts", false, false);
+        info.url = format!("{}/vod/index.m3u8", server.base);
+        let playlist_url = info.url.clone();
+        info.manifest = Some(crate::stream::ManifestSummary::from_media(
+            &media_playlist(3, false),
+            &playlist_url,
+            false,
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("resume dengan jendela paralel berhasil");
+
+        assert_eq!(
+            std::fs::read(dir.join("index.ts")).unwrap(),
+            b"AAAABBBBBBCC",
+            "segmen dari sesi sebelumnya dipakai apa adanya"
+        );
+        // Hanya dua segmen yang kurang, jadi puncaknya dua. Tiga berarti
+        // segmen yang sudah utuh di disk ikut diminta ulang.
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(peak, 2, "segmen yang sudah ada diminta ulang");
+        let first_report = events.iter().find_map(|event| match event {
+            super::DownloadEvent::StreamProgress { segments_done, .. } => Some(*segments_done),
+            _ => None,
+        });
+        assert_eq!(first_report, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_segment_window_is_never_zero() {
+        // `buffer_unordered(0)` tidak pernah menghasilkan item sama sekali,
+        // jadi jendela nol bukan "satu segmen pada satu waktu" melainkan
+        // unduhan yang menggantung selamanya tanpa error apa pun. `Config`
+        // sudah meng-clamp `num_chunks`, tapi `Downloader` bisa dibangun dari
+        // angka mana pun — termasuk oleh tes.
+        assert_eq!(segment_window(0), 1);
+        assert_eq!(segment_window(1), 1);
+        assert_eq!(segment_window(4), 4);
+        assert_eq!(segment_window(32), 32);
+    }
+
+    #[tokio::test]
+    async fn an_fmp4_playlist_writes_the_init_segment_first() {
+        // fMP4 tidak bisa diputar tanpa init segment di depan, dan hasilnya
+        // fragmented MP4 — jadi ekstensinya `.mp4`, bukan `.ts`.
+        let playlist = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:6.0,
+frag0.m4s
+#EXTINF:6.0,
+frag1.m4s
+#EXT-X-ENDLIST
+";
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, playlist.as_bytes()),
+            route("/vod/init.mp4", "video/mp4", b"INIT"),
+            route("/vod/frag0.m4s", "video/mp4", b"frag-nol"),
+            route("/vod/frag1.m4s", "video/mp4", b"frag-satu"),
+        ];
+        let (info, result, dir, _) = probe_and_download(routes, "/vod/index.m3u8", "fmp4").await;
+        result.expect("stream fMP4 berhasil");
+        assert_eq!(info.filename, "index.mp4");
+        assert_eq!(info.manifest.expect("manifest").container, "mp4");
+        assert_eq!(
+            std::fs::read(dir.join(&info.filename)).unwrap(),
+            b"INITfrag-nolfrag-satu"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_bandwidth_ceiling_picks_the_lower_variant() {
+        // Batas bitrate datang dari panel browser sebagai SATU angka. Yang
+        // diuji di sini bukan pemilihannya (sudah diuji di stream.rs) tapi
+        // bahwa angkanya benar-benar sampai ke sana: berhenti di socket, di
+        // host, atau di salah satu lapisan probe semuanya terlihat sama dari
+        // luar — unduhan berkualitas penuh.
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
+        let routes = vec![
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
+            route("/hls/low.ts", "video/mp2t", b"rendah"),
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/hls/seg0.ts", "video/mp2t", b"AAAA"),
+            route("/hls/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/hls/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let base = serve(routes).await;
+        // 1 Mbps: cukup untuk 640x360 (800 kbps), tidak untuk 720p (2,8 Mbps).
+        let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1_000_000)).await;
+        let manifest = info.manifest.as_ref().expect("manifest");
+        let chosen = &manifest.playlist_url;
+        assert!(chosen.ends_with("/hls/low.m3u8"), "{chosen}");
+        assert_eq!(manifest.segment_count, 1);
+        assert_eq!(manifest.quality.as_deref(), Some("640x360 @ 800 kbps"));
+
+        let dir = work_dir_for_test("batas");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("stream dengan batas bitrate berhasil");
+        let merged = std::fs::read(dir.join(&info.filename)).unwrap();
+        assert_eq!(merged, b"rendah", "segmen 720p tidak boleh ikut");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_ceiling_below_every_variant_falls_back_instead_of_refusing() {
+        // Batas yang keketatan bukan alasan menolak unduhan: user tetap dapat
+        // kualitas terendah. Rute `vod.m3u8` sengaja TIDAK disediakan, jadi
+        // kalau pemilihannya meleset probe mati dengan 404 — tes ini sekaligus
+        // membuktikan yang diambil benar-benar varian terendah.
+        let master = TWO_QUALITY_MASTER.as_bytes();
+        let low = LOW_QUALITY_PLAYLIST.as_bytes();
+        let routes = vec![
+            route("/hls/master.m3u8", PLAYLIST_TYPE, master),
+            route("/hls/low.m3u8", PLAYLIST_TYPE, low),
+            route("/hls/low.ts", "video/mp2t", b"rendah"),
+        ];
+        let base = serve(routes).await;
+        let info = probe_url_limited(&format!("{base}/hls/master.m3u8"), Some(1)).await;
+        let manifest = info.manifest.as_ref().expect("manifest");
+        assert_eq!(manifest.quality.as_deref(), Some("640x360 @ 800 kbps"));
+        assert_eq!(manifest.segment_count, 1);
+        assert_eq!(manifest.blocker(), None);
+    }
+
+    #[tokio::test]
+    async fn byterange_segments_are_cut_out_of_one_shared_file() {
+        // Bentuk yang umum pada fMP4 dan pada arsip TV: satu berkas besar,
+        // banyak segmen. Tanpa header Range setiap segmen mengunduh seluruh
+        // berkas dan hasil penggabungannya adalah pengulangan 20 byte tiga
+        // kali — berukuran tiga kali lipat dan tidak bisa diputar. Jadi yang
+        // diperiksa bukan "berhasil", tapi isinya.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, RANGED_PLAYLIST),
+            route("/vod/movie.ts", "video/mp2t", SHARED_BODY),
+        ];
+        // Server yang menghormati Range: ini satu-satunya tes yang butuh.
+        let base = serve_with(routes, true).await;
+        let info = probe_url(&format!("{base}/vod/index.m3u8")).await;
+        let dir = work_dir_for_test("rentang");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("stream BYTERANGE berhasil");
+        assert_eq!(info.manifest.expect("manifest").segment_count, 3);
+        let output = dir.join(&info.filename);
+        // AAAA + BBBBBB + CCCC: tiga rentang, berurutan, tanpa byte sisanya.
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCCCC");
+        assert!(!super::stream_work_dir(&output).exists(), "sisa segmen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_range_is_refused_for_shared_segments() {
+        // 200 berisi seluruh berkas BUKAN segmen ini. Menyimpannya diam-diam
+        // menghasilkan berkas berlipat yang terlihat seperti unduhan berhasil,
+        // jadi lebih baik gagal dengan pesan yang menyebut Range.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, RANGED_PLAYLIST),
+            route("/vod/movie.ts", "video/mp2t", SHARED_BODY),
+        ];
+        let base = serve_with(routes, false).await;
+        let info = probe_url(&format!("{base}/vod/index.m3u8")).await;
+        let dir = work_dir_for_test("range-diabaikan");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        let error = result.expect_err("harus ditolak");
+        // Worker mengirim `format!("{error:#}")` ke app.rs, jadi rantai penuh
+        // itulah yang dilihat user.
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan 206"), "{message}");
+        assert!(message.contains("segmen ke-1"), "{message}");
+        // Segmen tidak pernah ditulis, jadi tidak ada sisa yang bisa ikut
+        // tergabung pada percobaan berikutnya.
+        let work = super::stream_work_dir(&dir.join(&info.filename));
+        assert!(!work.join(crate::stream::segment_name(0)).exists(), "sisa");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_segment_fails_naming_its_position() {
+        // URL segmen yang kedaluwarsa adalah kegagalan paling umum. "HTTP 404"
+        // tanpa nomor segmen tidak memberi tahu apakah segmen pertama atau
+        // ke-800 yang mati, jadi posisinya ikut disebut.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"AAAA"),
+        ];
+        let (info, result, dir, _) = probe_and_download(routes, "/vod/index.m3u8", "hilang").await;
+        let error = result.expect_err("segmen hilang harus gagal");
+        // Worker mengirim `format!("{error:#}")` ke app.rs, jadi rantai penuhlah
+        // yang dilihat user: konteks posisi segmen DAN penyebabnya. Menguji
+        // `to_string()` saja berarti menguji kalimat yang tidak pernah
+        // ditampilkan ke siapa pun.
+        let message = format!("{error:#}");
+        assert!(message.contains("404"), "{message}");
+        assert!(message.contains("segmen ke-2"), "{message}");
+        // 404 permanen: tidak boleh di-retry diam-diam sampai tiga kali.
+        assert!(!is_transient_error(&error), "{message}");
+        assert!(!dir.join(&info.filename).exists(), "tanpa berkas final");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_the_first_segment_pauses_without_fetching() {
+        let playlist = "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, playlist.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"AAAA"),
+        ];
+        let base = serve(routes).await;
+        let mut info = probed("index.ts", false, false);
+        info.url = format!("{base}/vod/index.m3u8");
+        let playlist_url = info.url.clone();
+        info.manifest = Some(crate::stream::ManifestSummary::from_media(
+            &media_playlist(1, false),
+            &playlist_url,
+            false,
+        ));
+        let dir = work_dir_for_test("batal");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let (result, events) = run_download(&info, &dir, cancel).await;
+        result.expect("pembatalan bukan kegagalan");
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Paused { .. }),
+            "event terakhir: {last:?}"
+        );
+        assert!(!dir.join("index.ts").exists(), "tidak boleh ada berkas");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_manifest_is_refused_instead_of_read_whole() {
+        // Batasnya diperiksa dari Content-Length SEBELUM body dibaca: satu URL
+        // nakal tidak boleh memaksa DLM menelan ratusan megabyte playlist.
+        let huge = format!("#EXTM3U\n{}", "#EXTINF:6.0,\nseg.ts\n".repeat(30_000));
+        assert!(
+            huge.len() > crate::stream::MAX_MANIFEST_BYTES,
+            "test-nya sendiri yang salah: {}",
+            huge.len()
+        );
+        let routes = vec![route("/vod/huge.m3u8", PLAYLIST_TYPE, huge.as_bytes())];
+        let base = serve(routes).await;
+        let limiter = std::sync::Arc::new(RateLimiter::new(0));
+        let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        let error = downloader
+            .probe(&format!("{base}/vod/huge.m3u8"), None, None, None, None)
+            .await
+            .expect_err("manifest raksasa ditolak");
+        assert!(error.to_string().contains("melebihi batas"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_playlist_is_refused_before_any_segment_is_fetched() {
+        // Pesan yang menyalahkan jaringan akan membuat user menekan retry
+        // berulang kali untuk sesuatu yang tidak akan pernah berhasil.
+        let dir = work_dir_for_test("enkripsi");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let info = hls(10, Some("SAMPLE-AES"), false);
+        let (result, events) = run_download(&info, &dir, cancel).await;
+        let message = result.expect_err("stream terenkripsi ditolak").to_string();
+        assert!(message.contains("enkripsi"), "{message}");
+        assert!(events.is_empty(), "tidak boleh ada event: {events:?}");
+        assert!(!dir.join("index.ts").exists(), "tanpa berkas");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audio_in_a_separate_playlist_is_refused_because_the_result_would_be_silent() {
+        let dir = work_dir_for_test("audio");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&hls(10, None, true), &dir, cancel).await;
+        let message = result.expect_err("audio terpisah ditolak").to_string();
+        assert!(message.contains("bisu"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_playlist_is_refused() {
+        // Playlist kosong (live yang belum mulai) akan menghasilkan berkas
+        // 0 byte yang terlihat seperti unduhan berhasil.
+        let dir = work_dir_for_test("kosong");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&hls(0, None, false), &dir, cancel).await;
+        let message = result.expect_err("playlist kosong ditolak").to_string();
+        assert!(message.contains("tidak memuat segmen"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_dash_manifest_is_refused_because_muxing_is_not_available() {
+        // Menolak di depan lebih jujur daripada menyimpan XML MPD dengan
+        // ekstensi video: track video dan audio DASH terpisah dan wajib di-mux.
+        let mut info = probed("manifest.ts", false, false);
+        info.manifest = Some(crate::stream::ManifestSummary {
+            kind: crate::stream::Kind::Dash,
+            playlist_url: "https://cdn.test/dash/manifest.mpd".into(),
+            segment_count: 12,
+            duration_secs: 600.0,
+            ended: true,
+            encrypted: false,
+            unsupported_key: None,
+            external_audio: false,
+            container: "ts",
+            detail: "12 segmen".into(),
+            quality: None,
+        });
+        let dir = work_dir_for_test("dash");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        let message = result.expect_err("DASH ditolak").to_string();
+        assert!(message.contains("DASH"), "{message}");
+        assert!(message.contains("mux"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── AES-128: kunci, IV, dan dekripsi segmen HLS (M4 butir 4a) ──
+    //
+    // Seluruh ciphertext di bawah adalah FIXTURE: dibangkitkan pycryptodome
+    // (implementasi AES lain, bukan modul yang diuji) dan diverifikasi dua arah,
+    // enkripsi lalu dekripsi mengembalikan plaintext aslinya. Jadi tes di bagian
+    // ini tidak pernah membandingkan `src/aes.rs` dengan keluarannya sendiri —
+    // kalau ada yang keliru di S-box, di inversinya, atau di urutan ronde, byte
+    // hasilnya berbeda dan tesnya gagal.
+    //
+    // Dua kunci fixture dipakai bergantian:
+    //   KEY1 = ASCII `0123456789abcdef`
+    //   KEY2 = ASCII `kunci-kedua-1234`
+    // IV-nya nomor urut segmen sebagai 16 byte big-endian (RFC 8216 §5.2).
+    const KEY_SATU: &[u8] = b"0123456789abcdef";
+    const KEY_DUA: &[u8] = b"kunci-kedua-1234";
+
+    /// `AAAA` + padding, KEY1, IV 0.
+    const A0_CT: &str = "bf9970ef08619e83d1ff08b9e81d9b89";
+    /// `BBBBBB` + padding, KEY1, IV 1.
+    const A1_CT: &str = "1bf5fa3cd079139ad338daa42e1d45dd";
+    /// `CC` + padding, KEY1, IV 2.
+    const A2_CT: &str = "ab6ce4939524ba2ebf3fef269e0c1c68";
+    /// `0123456789abcdef` — plaintext tepat satu blok, jadi paddingnya satu
+    /// blok penuh dan ciphertext-nya 32 byte. KEY1, IV 1.
+    const B1_CT: &str = "\
+        f1cdcb107d4a9e9136a54e561c0e43ee\
+        28fda0f34d43d449c0e274998a75187e";
+    /// `DDDDDDDD` + padding, KEY2, IV 2.
+    const C2_CT: &str = "d84a10753e55cbef2954b70eecb09177";
+    /// `EEEE` + padding, KEY1, IV 5.
+    const D0_CT: &str = "0ac167e753a2f2a76e895ab7aad471b3";
+    /// `FFFFFFFFFF` + padding, KEY1, IV 6.
+    const D1_CT: &str = "3129f1599fd2cf8cea093da0ef660c21";
+    /// 100 byte `(i * 7 + 3) % 256` + padding → 112 byte ciphertext, KEY1,
+    /// IV 0. Satu-satunya fixture multi-blok: hanya ini yang memaksa dekriptor
+    /// bekerja lebih dari satu kali dalam satu segmen.
+    const E0_CT: &str = "\
+        815b697bfb386c7e247bc856a3928371\
+        299ba4aa8103eaa2355c80bba25d35ac\
+        1f19c7eb49268f3b437d8f2f0c0e46ed\
+        77b6e60083619090d9faa9b5815f86a7\
+        0336f3b6856bff1acb725fa9f129fb2a\
+        351c8924302fb974bf95421e07983fb7\
+        e1c4b7ba57fdf57ffedeb32f31cd3f59";
+
+    /// Hex tanpa spasi → byte, supaya fixture bisa ditulis persis seperti di
+    /// catatannya dan mudah dibandingkan dengan sumbernya.
+    fn hex(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() / 2);
+        for index in (0..text.len()).step_by(2) {
+            let pair = &text[index..index + 2];
+            bytes.push(u8::from_str_radix(pair, 16).expect("hex sah"));
+        }
+        bytes
+    }
+
+    /// Playlist AES-128 tiga segmen tanpa atribut `IV`: IV tiap segmen harus
+    /// diturunkan dari nomor urutnya, cocok dengan fixture A0/A1/A2.
+    const KEYED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXTINF:6.0,
+s1.ts
+#EXTINF:4.5,
+s2.ts
+#EXT-X-ENDLIST
+";
+
+    /// Playlist yang sama dengan `#EXT-X-MEDIA-SEQUENCE:5`: nomor urut segmen
+    /// pertama bukan nol lagi, jadi IV-nya bergeser lima (fixture D0/D1).
+    const SHIFTED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MEDIA-SEQUENCE:5
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXTINF:6.0,
+s1.ts
+#EXT-X-ENDLIST
+";
+
+    /// Rotasi kunci di tengah playlist: `#EXT-X-KEY` kedua mengganti yang
+    /// pertama dan menyebut IV eksplisit (fixture A0 lalu C2).
+    const ROTATING_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key1\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-KEY:METHOD=AES-128,URI=\"key2\",IV=0x00000000000000000000000000000002
+#EXTINF:6.0,
+s1.ts
+#EXT-X-ENDLIST
+";
+
+    /// Init segment terenkripsi. Kuncinya menyebut IV eksplisit — wajib, karena
+    /// `#EXT-X-MAP` tidak punya nomor urut (fixture B1 untuk init, A0 untuk
+    /// segmen pertama).
+    const INIT_KEYED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x00000000000000000000000000000001
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-ENDLIST
+";
+
+    /// Init segment terenkripsi TANPA IV. Tidak ada nomor urut yang bisa
+    /// menebaknya, jadi harus ditolak sebelum satu byte pun diunduh.
+    const INIT_WITHOUT_IV_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-ENDLIST
+";
+
+    /// Hasil satu unduhan yang diamati dari sisi server.
+    struct Observed {
+        server: TestServer,
+        info: FileInfo,
+        result: anyhow::Result<()>,
+        dir: std::path::PathBuf,
+    }
+
+    /// Probe lalu unduh, dan kembalikan juga pegangan ke server uji.
+    ///
+    /// [`probe_and_download`] tidak cukup untuk bagian ini: "satu URI kunci
+    /// diambil sekali untuk ratusan segmen" hanya terlihat dari sisi server.
+    async fn download_observed(
+        routes: Vec<(String, String, Vec<u8>)>,
+        path: &str,
+        label: &str,
+    ) -> Observed {
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}{path}", server.base)).await;
+        let dir = work_dir_for_test(label);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        Observed {
+            server,
+            info,
+            result,
+            dir,
+        }
+    }
+
+    /// Berapa kali server uji menjawab satu path.
+    fn requests_for(server: &TestServer, path: &str) -> usize {
+        let selesai = server.finished.lock().unwrap();
+        selesai.iter().filter(|item| *item == path).count()
+    }
+
+    #[test]
+    fn the_iv_written_in_the_playlist_beats_the_segment_number() {
+        let uri = "https://kunci.test/satu";
+        let tertulis = crate::stream::KeyMethod::Aes128 {
+            uri: uri.into(),
+            iv: Some("0x00000000000000000000000000000009".into()),
+        };
+        // Nomor urutnya 0, tapi IV yang tertulis menyebut 9 — yang tertulis yang
+        // menang. Situs memakai IV eksplisit justru supaya segmen bisa diambil
+        // tidak berurutan tanpa mengubah hasil dekripsi.
+        let request = segment_key(Some(&tertulis), Some(0))
+            .expect("IV eksplisit sah")
+            .expect("segmen terenkripsi pasti punya kunci");
+        assert_eq!(request.uri, uri);
+        assert_eq!(request.iv, crate::stream::sequence_iv(9));
+
+        let tanpa_iv = crate::stream::KeyMethod::Aes128 {
+            uri: uri.into(),
+            iv: None,
+        };
+        let request = segment_key(Some(&tanpa_iv), Some(5))
+            .expect("IV dari nomor urut")
+            .expect("segmen terenkripsi pasti punya kunci");
+        assert_eq!(request.uri, uri);
+        assert_eq!(request.iv, crate::stream::sequence_iv(5));
+
+        // Segmen yang tidak punya `#EXT-X-KEY` berlaku tidak meminta kunci.
+        assert!(segment_key(None, Some(0)).expect("tanpa kunci").is_none());
+    }
+
+    #[test]
+    fn an_encrypted_init_segment_without_iv_cites_the_rule_it_breaks() {
+        let tanpa_iv = crate::stream::KeyMethod::Aes128 {
+            uri: "https://kunci.test/satu".into(),
+            iv: None,
+        };
+        let error = segment_key(Some(&tanpa_iv), None).expect_err("init segment tanpa IV");
+        let message = error.to_string();
+        // Bukan "kunci salah" yang samar. Yang kurang adalah atribut IV pada
+        // `#EXT-X-KEY` yang berlaku untuk `#EXT-X-MAP`, dan itu bisa diperbaiki
+        // oleh siapa pun yang membaca pesannya.
+        assert!(message.contains("IV"), "{message}");
+        assert!(message.contains("#EXT-X-MAP"), "{message}");
+    }
+
+    #[test]
+    fn a_key_method_dlm_cannot_open_is_named_even_on_the_download_path() {
+        // Di jalur normal `ManifestSummary::blocker` menolak lebih dulu. Cabang
+        // ini tercapai kalau playlist live berubah antara probe dan unduhan,
+        // jadi ia tetap harus menyebut metodenya — bukan diam-diam memakai
+        // nomor segmen sebagai IV lalu menghasilkan berkas rusak.
+        let metode = crate::stream::KeyMethod::SampleAes;
+        let error = segment_key(Some(&metode), Some(0)).expect_err("SAMPLE-AES ditolak");
+        assert!(error.to_string().contains("SAMPLE-AES"), "{error}");
+    }
+
+    #[test]
+    fn the_decryptor_survives_chunk_edges_that_ignore_block_boundaries() {
+        // Chunk dari jaringan tidak pernah rapi 16 byte: TLS memotong di mana
+        // saja. Ciphertext 112 byte disuapkan 7 byte sekali supaya setiap batas
+        // blok jatuh di tengah chunk, dan plaintextnya harus tetap persis.
+        let cipher = SegmentCipher {
+            key: KEY_SATU.try_into().expect("16 byte"),
+            iv: crate::stream::sequence_iv(0),
+        };
+        let mut decryptor = SegmentDecryptor::new(cipher);
+        let mut out: Vec<u8> = Vec::new();
+        let mut plain: Vec<u8> = Vec::new();
+        for chunk in hex(E0_CT).chunks(7) {
+            decryptor.push(chunk, &mut out);
+            plain.extend_from_slice(&out);
+        }
+        decryptor.finish(&mut out).expect("padding sah");
+        plain.extend_from_slice(&out);
+
+        let expected: Vec<u8> = (0..100u32)
+            .map(|index| ((index * 7 + 3) % 256) as u8)
+            .collect();
+        assert_eq!(plain, expected);
+        assert_eq!(plain.len(), 100, "padding terbuang, bukan ikut tertulis");
+    }
+
+    #[test]
+    fn a_segment_that_is_not_a_whole_number_of_blocks_is_reported() {
+        // Server yang memutus jawaban di tengah blok menghasilkan ciphertext
+        // yang panjangnya bukan kelipatan 16. Menebak — membuang sisanya —
+        // memberi user video rusak tanpa penjelasan apa pun.
+        let cipher = SegmentCipher {
+            key: KEY_SATU.try_into().expect("16 byte"),
+            iv: crate::stream::sequence_iv(0),
+        };
+        let mut decryptor = SegmentDecryptor::new(cipher);
+        let mut out: Vec<u8> = Vec::new();
+        decryptor.push(&hex(E0_CT)[..20], &mut out);
+        let error = decryptor
+            .finish(&mut out)
+            .expect_err("20 byte bukan kelipatan 16");
+        assert!(error.to_string().contains("kelipatan 16"), "{error}");
+        assert!(!is_transient_error(&error), "bukan gangguan jaringan");
+    }
+
+    #[tokio::test]
+    async fn aes128_segments_reach_disk_decrypted() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(A1_CT)),
+            route("/hls/s2.ts", "video/mp2t", &hex(A2_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-dasar").await;
+        uji.result.expect("playlist AES-128 diunduh");
+
+        let manifest = uji.info.manifest.expect("manifest");
+        assert!(manifest.encrypted, "playlist ini memang terenkripsi");
+        assert!(manifest.blocker().is_none(), "AES-128 bukan alasan menolak");
+
+        // AAAA + BBBBBB + CC. Padding tiap segmen terbuang, jadi hasilnya persis
+        // plaintext asli dan bukan kelipatan 16 byte — itulah bedanya "terbuka"
+        // dari "ciphertext disimpan apa adanya".
+        let output = uji.dir.join(&uji.info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
+        assert!(!super::stream_work_dir(&output).exists(), "sisa segmen");
+        // Satu URI untuk tiga segmen = SATU request kunci.
+        assert_eq!(requests_for(&uji.server, "/hls/key"), 1);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn the_media_sequence_shifts_the_iv_of_every_segment() {
+        // Playlist live dan arsip TV mulai dari nomor yang bukan nol. Kalau
+        // IV-nya dihitung dari posisi di dalam daftar (0, 1, 2) dan bukan dari
+        // `#EXT-X-MEDIA-SEQUENCE` + posisi, setiap segmen terbuka jadi sampah
+        // walau kuncinya sudah benar.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, SHIFTED_PLAYLIST.as_bytes()),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/s0.ts", "video/mp2t", &hex(D0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(D1_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-urutan").await;
+        uji.result.expect("playlist dengan MEDIA-SEQUENCE diunduh");
+        assert_eq!(uji.info.manifest.expect("manifest").segment_count, 2);
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"EEEEFFFFFFFFFF"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_ext_x_key_rotates_the_key_mid_playlist() {
+        // Rotasi kunci terjadi tiap beberapa menit di siaran berbayar. Kunci
+        // yang berlaku untuk satu segmen adalah `#EXT-X-KEY` terakhir SEBELUM
+        // segmen itu, dan boleh menyebut IV sendiri.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, ROTATING_PLAYLIST.as_bytes()),
+            route("/hls/key1", "application/octet-stream", KEY_SATU),
+            route("/hls/key2", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(C2_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-rotasi").await;
+        uji.result.expect("rotasi kunci diunduh");
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"AAAADDDDDDDD"
+        );
+        // Masing-masing URI diambil sekali, tidak lebih.
+        assert_eq!(requests_for(&uji.server, "/hls/key1"), 1);
+        assert_eq!(requests_for(&uji.server, "/hls/key2"), 1);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_init_segment_keeps_its_padding_block_out() {
+        // `#EXT-X-MAP` ikut terenkripsi pada HLS fMP4. Fixturnya sengaja
+        // plaintext tepat satu blok: PKCS#7 lalu menambah SATU BLOK PENUH
+        // padding, jadi ciphertext-nya 32 byte untuk 16 byte isi. Kalau blok
+        // padding itu tidak dibuang, hasilnya punya 16 byte sampah persis di
+        // depan kotak `moov` dan pemutar menolaknya tanpa pesan yang jelas.
+        let routes = vec![
+            route(
+                "/hls/vod.m3u8",
+                PLAYLIST_TYPE,
+                INIT_KEYED_PLAYLIST.as_bytes(),
+            ),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/init.mp4", "video/mp4", &hex(B1_CT)),
+            route("/hls/s0.ts", "video/mp4", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-init").await;
+        uji.result.expect("init segment terenkripsi diunduh");
+        assert_eq!(uji.info.manifest.expect("manifest").container, "mp4");
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"0123456789abcdefAAAA"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_init_segment_without_iv_is_refused_before_anything_is_fetched() {
+        let routes = vec![
+            route(
+                "/hls/vod.m3u8",
+                PLAYLIST_TYPE,
+                INIT_WITHOUT_IV_PLAYLIST.as_bytes(),
+            ),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/init.mp4", "video/mp4", &hex(B1_CT)),
+            route("/hls/s0.ts", "video/mp4", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-init-tanpa-iv").await;
+        let error = uji.result.expect_err("init segment tanpa IV ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("#EXT-X-MAP"), "{message}");
+        // Tidak ada yang diunduh. Menolak di depan lebih murah daripada
+        // mengunduh init segment lalu mendapati hasilnya tidak bisa diputar.
+        assert_eq!(requests_for(&uji.server, "/hls/init.mp4"), 0);
+        assert_eq!(requests_for(&uji.server, "/hls/s0.ts"), 0);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_reported_as_a_wrong_key_not_as_a_flaky_network() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // Kunci yang salah untuk fixture kelompok A.
+            route("/hls/key", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-salah").await;
+        let error = uji.result.expect_err("kunci salah harus gagal");
+        let message = format!("{error:#}");
+        // Kunci yang salah muncul sebagai padding yang rusak. Itu BUKAN
+        // kegagalan sementara: mengulang dengan kunci yang sama tidak akan
+        // pernah berhasil, jadi empat percobaan hanya menunda satu-satunya
+        // informasi yang dibutuhkan user.
+        assert!(message.contains("kunci atau IV salah"), "{message}");
+        assert!(message.contains("0x4b"), "{message}");
+        assert!(!is_transient_error(&error), "bukan kegagalan sementara");
+        assert_eq!(requests_for(&uji.server, "/hls/s0.ts"), 1, "tanpa retry");
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_key_answer_that_is_not_sixteen_bytes_names_its_length() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // Bentuk yang nyata: proxy kunci menjawab JSON pembungkus, bukan 16
+            // byte mentahnya.
+            route("/hls/key", "application/json", &[b'7'; 32]),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-32").await;
+        let error = uji.result.expect_err("kunci 32 byte ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("32 byte"), "{message}");
+        assert!(message.contains("16 byte"), "{message}");
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_key_uri_that_answers_a_web_page_is_refused_before_its_body_is_read() {
+        // URI kunci yang kedaluwarsa sering dibelokkan ke halaman login dengan
+        // HTTP 200. Membaca puluhan kilobyte hanya untuk mendapati kuncinya
+        // salah juga menyembunyikan penyebabnya: 16 byte pertama HTML itu akan
+        // dipakai sebagai kunci dan gejalanya pindah jadi "padding rusak".
+        let halaman = vec![b'.'; super::MAX_KEY_BYTES as usize + 2_048];
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route("/hls/key", "text/html", &halaman),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-html").await;
+        let error = uji.result.expect_err("halaman HTML bukan kunci");
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan kunci"), "{message}");
+        assert!(
+            !message.contains("padding"),
+            "gejalanya bukan di segmen: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+
+        // Halaman yang sama, tapi dikirim tanpa `Content-Length` — yang dilihat
+        // klien dari jawaban chunked. Pagar yang membaca panjang lebih dulu
+        // tidak berlaku di sini, jadi batasnya harus ditegakkan sambil body
+        // diterima: jawaban besar tetap ditolak sebagai bukan kunci, bukan
+        // ditelan sampai habis lalu dilaporkan sebagai padding rusak.
+        let tanpa_panjang = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route_streamed("/hls/key", "text/html", &halaman),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(tanpa_panjang, "/hls/vod.m3u8", "aes-kunci-chunked").await;
+        let error = uji
+            .result
+            .expect_err("halaman HTML tanpa Content-Length tetap ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan kunci"), "{message}");
+        assert!(
+            !message.contains("padding"),
+            "gejalanya bukan di segmen: {message}"
+        );
+        // Kalimat ini hanya bisa datang dari pagar yang ditegakkan sambil body
+        // diterima. Tanpanya tes ini tetap lolos kalau `Content-Length` entah
+        // bagaimana terbaca dan cabang LAMA yang menolak — artinya cabang barunya
+        // tidak terbukti pernah bekerja.
+        assert!(
+            message.contains("masih berlanjut"),
+            "yang menolak harus pagar streaming: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_encrypted_stream_never_asks_the_key_server() {
+        // Unduhan yang dilanjutkan dengan seluruh segmen sudah di disk tidak
+        // butuh kunci lagi: isinya sudah plaintext. Selain menghemat request,
+        // inilah yang membuat resume tetap selesai sesudah token kunci
+        // kedaluwarsa — yang justru sering terjadi karena jeda unduhan panjang.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // "/hls/key" sengaja TIDAK terdaftar: kalau kodenya masih
+            // menanyakannya, server menjawab 404 dan tes ini gagal terang-
+            // terangan, bukan lolos diam-diam.
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}/hls/vod.m3u8", server.base)).await;
+        let dir = work_dir_for_test("aes-resume");
+        let output = dir.join(&info.filename);
+        let work = super::stream_work_dir(&output);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(0)), b"AAAA").unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(1)), b"BBBBBB").unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(2)), b"CC").unwrap();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("resume tanpa menyentuh server kunci");
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
+        assert_eq!(requests_for(&server, "/hls/key"), 0);
+        assert_eq!(requests_for(&server, "/hls/s0.ts"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_never_asks_the_key_server() {
+        // Kebalikan dari tes di atas: bukan "semua segmen sudah ada" yang
+        // membuat kunci tidak perlu, melainkan user yang menekan [p] sebelum
+        // fase kunci selesai. Playlist ini menyebut DUA URI kunci, jadi tanpa
+        // pemeriksaan token di fase itu DLM mengambil keduanya lebih dulu —
+        // masing-masing boleh memakan 30 detik dan empat percobaan — baru sadar
+        // bahwa unduhannya sudah dibatalkan.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, ROTATING_PLAYLIST.as_bytes()),
+            route("/hls/key1", "application/octet-stream", KEY_SATU),
+            route("/hls/key2", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(C2_CT)),
+        ];
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}/hls/vod.m3u8", server.base)).await;
+        let dir = work_dir_for_test("aes-batal");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let (result, events) = run_download(&info, &dir, cancel).await;
+
+        result.expect("batal atas permintaan user bukan kegagalan");
+        assert_eq!(requests_for(&server, "/hls/key1"), 0, "kunci tidak diminta");
+        assert_eq!(requests_for(&server, "/hls/key2"), 0, "kunci tidak diminta");
+        // Jendela paralel tidak pernah dibuka, jadi segmen pun tidak diminta.
+        assert_eq!(
+            requests_for(&server, "/hls/s0.ts"),
+            0,
+            "segmen tidak diminta"
+        );
+        // Event TERAKHIR, bukan sekadar "ada": sesudah `Paused` tidak boleh ada
+        // apa pun lagi, dan bentuk assertion-nya sama dengan dua tes
+        // pembatalan di jalur jendela paralel.
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Paused { .. }),
+            "task-nya Paused, bukan gagal: {last:?}"
+        );
+        // Tidak ada yang digabung dan tidak ada part file yang di-rename:
+        // resume nanti mulai dari nol untuk playlist ini, dan itu benar.
+        assert!(!dir.join(&info.filename).exists(), "tidak ada berkas hasil");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<!--
+  DLM Download Manager — panel stream
+
+  Terbuka saat ikon toolbar diklik. Menampilkan apa yang terdeteksi di tab
+  aktif lewat dua jalur:
+
+    - dari DOM halaman: video berkas langsung yang tombol overlay-nya tersedia
+      (bagian "Video berkas langsung");
+    - dari lalu lintas jaringan: manifest HLS/DASH dan berkas media yang
+      terlihat lewat webRequest (bagian "Media di jaringan").
+
+  Yang bisa dikirim ke DLM: URL berkas langsung (http(s) biasa) dan manifest HLS
+  yang kuncinya bisa dibuka DLM sendiri — DLM mengunduh segmen HLS sendiri
+  (termasuk mendekripsi AES-128), tanpa ffmpeg dan tanpa proses anak (Fase 3 dan
+  M4 butir 4a di docs/rencana-fitur-download-video.md). Manifest DASH dan stream
+  dengan metode kunci lain (SAMPLE-AES) hanya dilaporkan: keduanya ditolak DLM
+  dengan alasannya, jadi tombol kirimnya tidak ditampilkan.
+
+  Semua data halaman dirender lewat textContent di popup.js, tidak pernah
+  innerHTML: URL dan judul stream berasal dari lalu lintas jaringan, jadi
+  memperlakukannya sebagai HTML berarti memberi halaman jalan menyuntik markup
+  ke dokumen ekstensi.
+-->
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>DLM</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    width: 400px;
+    max-height: 560px;
+    overflow-y: auto;
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: #1a1c1e;
+    background: #fff;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 10px 12px; border-bottom: 1px solid #e3e6e8;
+    position: sticky; top: 0; background: inherit; z-index: 1;
+  }
+  header h1 { margin: 0; font-size: 14px; letter-spacing: .02em; }
+  header .host { color: #5c6670; font-size: 12px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  section { padding: 10px 12px; border-bottom: 1px solid #eef0f1; }
+  h2 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; color: #5c6670; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  .muted { color: #5c6670; }
+  .empty { color: #5c6670; font-style: italic; }
+  button {
+    font: inherit; padding: 4px 9px; border-radius: 5px; cursor: pointer;
+    border: 1px solid #b9c2c8; background: #f4f6f7; color: inherit;
+  }
+  button:hover { background: #e7ebee; }
+  button.primary { background: #0b7285; border-color: #0b7285; color: #fff; }
+  button.primary:hover { background: #0c8599; }
+  button:disabled { opacity: .5; cursor: default; }
+  select {
+    font: inherit; color: inherit; background: #fff;
+    border: 1px solid #ced4da; border-radius: 4px; padding: 2px 4px; max-width: 15rem;
+  }
+  .quality { margin-top: 6px; align-items: center; gap: 6px; }
+  .quality label { white-space: nowrap; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: #e7f5f7; color: #0b5563;
+  }
+  .badge.dash { background: #fff4e6; color: #a15c07; }
+  .badge.file { background: #ebfbee; color: #2b8a3e; }
+  .badge.warn { background: #fff5f5; color: #c92a2a; }
+  .stream { border: 1px solid #e3e6e8; border-radius: 6px; padding: 8px; margin: 8px 0; }
+  .url { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; word-break: break-all; color: #343a40; margin: 4px 0; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  th, td { text-align: left; padding: 2px 4px; font-size: 12px;
+    border-top: 1px solid #f1f3f5; }
+  th { color: #5c6670; font-weight: 600; font-size: 11px; }
+  .note { background: #fff9db; border: 1px solid #ffe98a; border-radius: 6px;
+    padding: 8px; font-size: 12px; }
+  .note p { margin: 0 0 4px; }
+  .note p:last-child { margin-bottom: 0; }
+  footer { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .status { font-size: 12px; color: #2b8a3e; min-height: 1em; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #e6e8ea; background: #1a1c1e; }
+    header { border-color: #2c3033; }
+    section { border-color: #262a2d; }
+    h2, .muted, .empty, header .host, th { color: #9aa4ad; }
+    button { background: #262a2d; border-color: #3a4045; color: inherit; }
+    select { background: #1b1e20; border-color: #3a4045; }
+    button:hover { background: #2f3438; }
+    .stream { border-color: #2c3033; }
+    .url { color: #c3cad1; }
+    .badge { background: #12333a; color: #7fd4e0; }
+    .badge.dash { background: #3a2a12; color: #f0b26b; }
+    .badge.file { background: #14351c; color: #8ce99a; }
+    .badge.warn { background: #3a1a1a; color: #ff8787; }
+    .note { background: #332d13; border-color: #5c5220; }
+    th, td { border-color: #262a2d; }
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>DLM</h1>
+    <span class="host" id="host"></span>
+  </header>
+
+  <section>
+    <h2>Video di halaman</h2>
+    <div id="direct"><p class="empty">Memeriksa halaman…</p></div>
+  </section>
+
+  <section>
+    <h2>Media di jaringan</h2>
+    <div id="streams"><p class="empty">Memeriksa…</p></div>
+    <div class="note" id="stream-note" hidden></div>
+  </section>
+
+  <footer>
+    <label>
+      <input type="checkbox" id="site-toggle">
+      <span>Matikan deteksi di situs ini</span>
+    </label>
+    <span class="status" id="status"></span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

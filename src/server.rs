@@ -4,7 +4,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use crate::diag;
-use crate::download::Cookie;
+use crate::download::{Cookie, FilenameHint};
 
 /// Batas panjang satu baris request, dalam byte.
 ///
@@ -18,6 +18,14 @@ const MAX_URL: usize = 8_192;
 
 /// Batas panjang `Referer`, dalam byte.
 const MAX_REFERER: usize = 8_192;
+
+/// Batas bitrate tertinggi yang masih masuk akal sebagai pilihan user, dalam
+/// bit/detik (2 Gbps).
+///
+/// Angka di atas ini hampir pasti salah kirim — Mbps tertulis sebagai bps,
+/// atau timestamp — dan menerimanya membuat log menyebut batas yang tidak
+/// membatasi apa pun, sambil menyembunyikan bahwa pilihannya tidak sampai.
+const MAX_BANDWIDTH_LIMIT: u64 = 2_000_000_000;
 
 /// Timeout per koneksi. Klien yang connect lalu diam tidak boleh menumpuk
 /// task zombie.
@@ -35,6 +43,20 @@ pub struct Request {
     /// tanpa autentikasi. `None` kalau browser tidak mengirimnya atau isinya
     /// ditolak `Cookie::for_url`. Tidak pernah dipersisten ke SQLite.
     pub cookie: Option<Cookie>,
+    /// Nama berkas usulan dari halaman asal unduhan — biasanya judul halaman
+    /// tempat video diputar, karena URL video dari CDN sering hanya berisi
+    /// token (`…/a1b2c3d4?token=…`). `None` kalau browser tidak mengirimnya
+    /// atau isinya ditolak `FilenameHint::parse`. Dipakai HANYA kalau server
+    /// tidak menyebut nama sendiri lewat `Content-Disposition`.
+    pub filename_hint: Option<FilenameHint>,
+    /// Batas bitrate pilihan user untuk stream HLS, dalam bit/detik. `None`
+    /// berarti "kualitas terbaik" — dan itu juga hasilnya kalau angkanya
+    /// dikirim tapi tidak bisa dipakai (0, negatif, bukan bilangan bulat, atau
+    /// di atas `MAX_BANDWIDTH_LIMIT`).
+    ///
+    /// Hanya berpengaruh pada master playlist: berkas tunggal tidak punya
+    /// tangga kualitas, dan media playlist langsung sudah satu kualitas.
+    pub max_bandwidth: Option<u64>,
 }
 
 /// Hasil parsing satu baris request.
@@ -262,10 +284,30 @@ fn parse_request(line: &str) -> ParsedLine {
             .get("cookie")
             .and_then(|field| field.as_str())
             .and_then(|raw| Cookie::for_url(raw, url));
+        // Nama berkas usulan diperlakukan sama: kalau cacat, DIBUANG dan bukan
+        // membuat request ditolak. Namanya lalu jatuh kembali ke turunan URL —
+        // jelek, tapi unduhannya tetap jalan. `FilenameHint::parse` yang
+        // menyaring karakter kontrol (protokol ini satu baris per request) dan
+        // membuang komponen path (halaman jahat bisa mengusulkan `../../x`).
+        let filename_hint = value
+            .get("filename_hint")
+            .and_then(|field| field.as_str())
+            .and_then(FilenameHint::parse);
+        // Batas bitrate diperlakukan sama: nilai yang tidak bisa dipakai
+        // DIBUANG, bukan membuat seluruh permintaan ditolak. Kehilangan batas
+        // kualitas berarti user dapat kualitas terbaik — jauh lebih ringan
+        // daripada kehilangan unduhannya. `as_u64` menolak pecahan dan angka
+        // negatif, jadi tidak ada jalan bagi nilai aneh sampai ke pemilihan.
+        let max_bandwidth = value
+            .get("max_bandwidth")
+            .and_then(|field| field.as_u64())
+            .filter(|limit| *limit > 0 && *limit <= MAX_BANDWIDTH_LIMIT);
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
             cookie,
+            filename_hint,
+            max_bandwidth,
         });
     }
 
@@ -277,6 +319,8 @@ fn parse_request(line: &str) -> ParsedLine {
             url: trimmed.to_string(),
             referer: None,
             cookie: None,
+            filename_hint: None,
+            max_bandwidth: None,
         });
     }
 
@@ -291,13 +335,13 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request, MAX_LINE,
-        MAX_URL,
+        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request,
+        MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
     // meneruskannya.
-    use crate::download::{Cookie, MAX_COOKIE_LEN};
+    use crate::download::{Cookie, FilenameHint, MAX_COOKIE_LEN, MAX_HINT_LEN};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -316,6 +360,8 @@ mod tests {
             url: url.to_string(),
             referer: None,
             cookie: None,
+            filename_hint: None,
+            max_bandwidth: None,
         })
     }
 
@@ -380,6 +426,8 @@ mod tests {
                 url: "https://cdn.test/f.iso".into(),
                 referer: Some("https://situs.test/halaman".into()),
                 cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
             })
         );
 
@@ -413,6 +461,8 @@ mod tests {
                 url: "https://cdn.test/f.iso".into(),
                 referer: None,
                 cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
+                filename_hint: None,
+                max_bandwidth: None,
             })
         );
     }
@@ -472,6 +522,128 @@ mod tests {
     }
 
     #[test]
+    fn filename_hint_is_forwarded_when_valid() {
+        let line = r#"{"url":"https://cdn.test/v","filename_hint":"Judul Video di Halaman"}"#;
+        assert_eq!(
+            parse_request(line),
+            ParsedLine::Valid(Request {
+                url: "https://cdn.test/v".into(),
+                referer: None,
+                cookie: None,
+                filename_hint: FilenameHint::parse("Judul Video di Halaman"),
+                max_bandwidth: None,
+            })
+        );
+        // URL polos tidak pernah membawa hint.
+        assert_eq!(
+            parse_request("https://cdn.test/v"),
+            request("https://cdn.test/v")
+        );
+    }
+
+    #[test]
+    fn malformed_filename_hint_is_dropped_but_the_url_survives() {
+        // Hint yang cacat tidak boleh membuat unduhannya ditolak: namanya
+        // tinggal jatuh kembali ke turunan URL.
+        for line in [
+            r#"{"url":"https://cdn.test/f","filename_hint":42}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":null}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":""}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"   "}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"."}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "hint di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_hint_with_control_characters_is_rejected() {
+        // Alasan yang sama dengan cookie: socket DLM memakai protokol satu
+        // baris per request, jadi CR/LF di dalam hint memecah satu request
+        // menjadi dua dan membuka jalan menyuntik URL lain ke antrian unduh.
+        for line in [
+            r#"{"url":"https://cdn.test/f","filename_hint":"a\r\nb"}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"\r"}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"a\tb"}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "hint di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bandwidth_ceiling_is_forwarded_to_the_queue() {
+        // Panel browser mengirim SATU angka sesudah user memilih kualitas.
+        // Kalau angka ini hilang di socket, unduhannya tetap jalan — hanya
+        // saja berkualitas penuh, dan user tidak pernah diberi tahu bahwa
+        // pilihannya tidak dipakai.
+        let line = r#"{"url":"https://cdn.test/v.m3u8","max_bandwidth":1500000}"#;
+        let ceiling = match parse_request(line) {
+            ParsedLine::Valid(request) => request.max_bandwidth,
+            other => panic!("request harus valid: {other:?}"),
+        };
+        assert_eq!(ceiling, Some(1_500_000));
+        // URL polos (dialog, clipboard, `dlm <url>`) tidak membawa batas.
+        let polos = match request("https://cdn.test/v.m3u8") {
+            ParsedLine::Valid(req) => req.max_bandwidth,
+            other => panic!("URL polos harus valid: {other:?}"),
+        };
+        assert_eq!(polos, None);
+    }
+
+    #[test]
+    fn an_unusable_bandwidth_ceiling_is_dropped_but_the_url_survives() {
+        // Setiap nilai ini bisa datang dari halaman yang salah menghitung atau
+        // dari host yang meneruskan apa adanya. Semuanya dibuang: tanpa batas
+        // berarti kualitas terbaik, bukan unduhan yang gagal.
+        let values = ["0", "-1", "1.5", "\"1500000\"", "null", "5000000000"];
+        for value in values {
+            let line = format!(r#"{{"url":"https://cdn.test/f.iso","max_bandwidth":{value}}}"#);
+            let parsed = parse_request(&line);
+            assert_eq!(parsed, request("https://cdn.test/f.iso"), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_bandwidth_ceiling_has_an_upper_bound() {
+        let pas =
+            format!(r#"{{"url":"https://cdn.test/f.iso","max_bandwidth":{MAX_BANDWIDTH_LIMIT}}}"#);
+        let ceiling = match parse_request(&pas) {
+            ParsedLine::Valid(request) => request.max_bandwidth,
+            other => panic!("batas atas harus diterima: {other:?}"),
+        };
+        assert_eq!(ceiling, Some(MAX_BANDWIDTH_LIMIT));
+
+        let lebih = format!(
+            r#"{{"url":"https://cdn.test/f.iso","max_bandwidth":{}}}"#,
+            MAX_BANDWIDTH_LIMIT + 1
+        );
+        let parsed = parse_request(&lebih);
+        assert_eq!(parsed, request("https://cdn.test/f.iso"));
+    }
+
+    #[test]
+    fn oversized_filename_hint_is_dropped() {
+        let pas = format!(
+            r#"{{"url":"https://cdn.test/f","filename_hint":"{}"}}"#,
+            "a".repeat(MAX_HINT_LEN)
+        );
+        assert!(matches!(parse_request(&pas), ParsedLine::Valid(_)));
+        let lebih = format!(
+            r#"{{"url":"https://cdn.test/f","filename_hint":"{}"}}"#,
+            "a".repeat(MAX_HINT_LEN + 1)
+        );
+        assert_eq!(parse_request(&lebih), request("https://cdn.test/f"));
+    }
+
+    #[test]
     fn oversized_url_is_rejected() {
         let plain = format!("https://cdn.test/{}", "a".repeat(MAX_URL));
         assert_eq!(parse_request(&plain), ParsedLine::TooLarge);
@@ -502,6 +674,8 @@ mod tests {
             url: "https://cdn.test/f".into(),
             referer: None,
             cookie: Some(cookie),
+            filename_hint: None,
+            max_bandwidth: None,
         };
         assert!(!format!("{request:?}").contains("RAHASIA"));
     }
@@ -560,7 +734,9 @@ mod tests {
             Request {
                 url: "https://example.com/file.iso".into(),
                 referer: None,
-                cookie: None
+                cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
             }
         );
 
@@ -576,7 +752,9 @@ mod tests {
             Request {
                 url: "https://example.com/f.zip".into(),
                 referer: Some("https://situs.test/page".into()),
-                cookie: None
+                cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
             }
         );
 
@@ -613,7 +791,9 @@ mod tests {
             Request {
                 url: "https://example.com/plain.bin".into(),
                 referer: None,
-                cookie: None
+                cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
             }
         );
 

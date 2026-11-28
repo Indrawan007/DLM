@@ -1,3 +1,4 @@
+mod aes;
 mod app;
 mod clipboard;
 mod config;
@@ -7,6 +8,7 @@ mod download;
 mod notify;
 mod server;
 mod stats;
+mod stream;
 mod theme;
 mod ui;
 

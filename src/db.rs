@@ -17,6 +17,22 @@ pub struct DbTask {
     pub error_msg: String,
     /// Halaman asal link (dari ekstensi browser), kosong kalau bukan dari browser.
     pub referer: String,
+    /// Jenis unduhan: `file` (berkas tunggal) atau `hls`/`dash` (manifest
+    /// berisi daftar segmen). Dipakai TUI untuk menandai baris sebelum probe
+    /// ulang selesai, dan untuk tahu bahwa `.part.N` bukan satu-satunya sisa
+    /// unduhan di disk.
+    pub kind: String,
+    /// URL media playlist yang dipilih, kosong untuk berkas tunggal.
+    pub manifest_url: String,
+    /// Durasi stream dalam detik (0 kalau tidak diketahui).
+    pub duration_secs: f64,
+    /// Batas bitrate pilihan user untuk stream HLS, dalam bit/detik; 0 berarti
+    /// tidak dibatasi (kualitas terbaik).
+    ///
+    /// Dipersisten karena pilihan ini harus bertahan sampai restart: task yang
+    /// antri semalaman dan baru jalan besok pagi tidak boleh diam-diam pindah
+    /// ke kualitas penuh, dan retry sesudah error juga tidak.
+    pub max_bandwidth: u64,
 }
 
 /// Skema untuk database baru.
@@ -29,11 +45,19 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS downloads (
     accept_ranges INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     error_msg TEXT NOT NULL DEFAULT '',
-    referer TEXT NOT NULL DEFAULT ''
+    referer TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'file',
+    manifest_url TEXT NOT NULL DEFAULT '',
+    duration_secs REAL NOT NULL DEFAULT 0,
+    max_bandwidth INTEGER NOT NULL DEFAULT 0
 );";
 
 /// Kolom yang ditambahkan setelah v0.6.0, beserta DDL-nya.
-const MIGRATIONS: [(&str, &str); 2] = [
+///
+/// Setiap entri adalah satu kolom: `init_schema` memeriksa `PRAGMA table_info`
+/// dan hanya menjalankan DDL untuk kolom yang belum ada, jadi database dari
+/// versi mana pun di antara rilis-rilis ini tetap terbaca.
+const MIGRATIONS: [(&str, &str); 6] = [
     (
         "error_msg",
         "ALTER TABLE downloads ADD COLUMN error_msg TEXT NOT NULL DEFAULT ''",
@@ -41,6 +65,22 @@ const MIGRATIONS: [(&str, &str); 2] = [
     (
         "referer",
         "ALTER TABLE downloads ADD COLUMN referer TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "kind",
+        "ALTER TABLE downloads ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'",
+    ),
+    (
+        "manifest_url",
+        "ALTER TABLE downloads ADD COLUMN manifest_url TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "duration_secs",
+        "ALTER TABLE downloads ADD COLUMN duration_secs REAL NOT NULL DEFAULT 0",
+    ),
+    (
+        "max_bandwidth",
+        "ALTER TABLE downloads ADD COLUMN max_bandwidth INTEGER NOT NULL DEFAULT 0",
     ),
 ];
 
@@ -85,12 +125,33 @@ impl Database {
 
     pub fn insert(&self, task: &DbTask) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO downloads (id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs,max_bandwidth)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![task.id, task.url, task.filename, task.total_size,
                     task.downloaded, task.status, task.num_chunks,
                     task.accept_ranges as i32, task.created_at,
-                    task.error_msg, task.referer],
+                    task.error_msg, task.referer, task.kind,
+                    task.manifest_url, task.duration_secs, task.max_bandwidth],
+        )?;
+        Ok(())
+    }
+
+    /// Simpan hasil pengenalan manifest: jenis, URL playlist yang dipilih, dan
+    /// durasi stream.
+    ///
+    /// Terpisah dari `update_info` karena nilainya baru diketahui setelah probe
+    /// membaca playlist-nya, dan untuk unduhan berkas tunggal tidak pernah
+    /// berubah dari default-nya.
+    pub fn update_stream(
+        &self,
+        id: &str,
+        kind: &str,
+        manifest_url: &str,
+        duration_secs: f64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET kind=?1, manifest_url=?2, duration_secs=?3 WHERE id=?4",
+            params![kind, manifest_url, duration_secs, id],
         )?;
         Ok(())
     }
@@ -164,7 +225,7 @@ impl Database {
 
     pub fn get_all(&self) -> Result<Vec<DbTask>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer
+            "SELECT id,url,filename,total_size,downloaded,status,num_chunks,accept_ranges,created_at,error_msg,referer,kind,manifest_url,duration_secs,max_bandwidth
              FROM downloads ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -180,6 +241,10 @@ impl Database {
                 created_at: row.get(8)?,
                 error_msg: row.get(9)?,
                 referer: row.get(10)?,
+                kind: row.get(11)?,
+                manifest_url: row.get(12)?,
+                duration_secs: row.get(13)?,
+                max_bandwidth: row.get(14)?,
             })
         })?;
         let mut tasks = Vec::new();
@@ -270,6 +335,10 @@ mod tests {
             created_at: "2026-01-01T00:00:00+08:00".into(),
             error_msg: String::new(),
             referer: String::new(),
+            kind: "file".into(),
+            manifest_url: String::new(),
+            duration_secs: 0.0,
+            max_bandwidth: 0,
         }
     }
 
@@ -397,10 +466,77 @@ mod tests {
         assert_eq!(all[0].downloaded, 5);
         assert_eq!(all[0].error_msg, "");
         assert_eq!(all[0].referer, "");
+        assert_eq!(all[0].kind, "file", "baris lama adalah unduhan berkas");
+        assert_eq!(all[0].manifest_url, "");
+        assert_eq!(all[0].duration_secs, 0.0);
+        // Baris lama dibuat sebelum batas bitrate ada: 0 = tidak dibatasi,
+        // jadi riwayat lama tetap mengunduh kualitas terbaik seperti semula.
+        assert_eq!(all[0].max_bandwidth, 0);
 
         // Kolom baru benar-benar bisa dipakai setelah migrasi.
         db.update_error("lama", "DNS gagal").unwrap();
         assert_eq!(db.get_all().unwrap()[0].error_msg, "DNS gagal");
+        db.update_stream("lama", "hls", "https://cdn.test/vod/index.m3u8", 1800.5)
+            .unwrap();
+        let migrated = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(migrated.kind, "hls");
+        assert_eq!(migrated.manifest_url, "https://cdn.test/vod/index.m3u8");
+        assert_eq!(migrated.duration_secs, 1800.5);
+    }
+
+    #[test]
+    fn stream_columns_round_trip_and_leave_plain_files_alone() {
+        let db = db();
+        db.insert(&task("berkas", 4, "completed")).unwrap();
+        let mut stream = task("stream", 1, "queued");
+        stream.kind = "hls".into();
+        stream.manifest_url = "https://cdn.test/vod/720p.m3u8".into();
+        stream.duration_secs = 1861.234;
+        db.insert(&stream).unwrap();
+
+        let all = db.get_all().unwrap();
+        let file = all.iter().find(|t| t.id == "berkas").unwrap();
+        assert_eq!(file.kind, "file");
+        assert!(file.manifest_url.is_empty());
+        assert_eq!(file.duration_secs, 0.0);
+        let read = all.iter().find(|t| t.id == "stream").unwrap();
+        assert_eq!(read.kind, "hls");
+        assert_eq!(read.manifest_url, "https://cdn.test/vod/720p.m3u8");
+        // REAL di SQLite: jangan sampai durasi dipotong jadi bilangan bulat,
+        // kalau tidak total durasi playlist selalu meleset beberapa detik.
+        assert!((read.duration_secs - 1861.234).abs() < 1e-6);
+        assert_eq!(read.max_bandwidth, 0, "tidak dibatasi");
+    }
+
+    #[test]
+    fn the_bandwidth_ceiling_survives_the_round_trip() {
+        // Batas bitrate adalah PILIHAN user, jadi ia tidak boleh hilang saat
+        // restart: task yang antri dan baru jalan besok pagi harus tetap
+        // mengunduh kualitas yang diminta, bukan kualitas penuh.
+        let db = db();
+        let mut stream = task("dibatasi", 1, "queued");
+        stream.kind = "hls".into();
+        stream.max_bandwidth = 1_500_000;
+        db.insert(&stream).unwrap();
+
+        let read = db.get_all().unwrap().pop().unwrap();
+        assert_eq!(read.max_bandwidth, 1_500_000);
+        assert_eq!(read.id, "dibatasi");
+    }
+
+    #[test]
+    fn migration_list_covers_every_new_schema_column() {
+        // Skema baru dan daftar migrasi harus menyebut kolom yang sama. Kalau
+        // sebuah kolom masuk SCHEMA tapi tidak ke MIGRATIONS, database dari
+        // versi lama akan gagal di query pertama yang menyebut kolom itu —
+        // persis bug "no such column" yang membuat riwayat hilang saat upgrade.
+        for (column, ddl) in MIGRATIONS {
+            assert!(SCHEMA.contains(column), "{column} tidak ada di SCHEMA");
+            assert!(
+                ddl.contains(&format!("ADD COLUMN {column} ")),
+                "DDL tidak menambah kolom {column}: {ddl}"
+            );
+        }
     }
 
     #[test]

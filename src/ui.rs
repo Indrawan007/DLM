@@ -1,4 +1,4 @@
-use crate::app::{format_bytes, format_speed, App, Status};
+use crate::app::{format_bytes, format_duration, format_speed, App, Status};
 use crate::diag;
 use ratatui::{prelude::*, widgets::*};
 
@@ -271,7 +271,52 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
             Paragraph::new(line).style(Style::default().fg(t.info)),
             rows[3],
         );
+    } else if task.is_stream() {
+        // Baris detail stream. Angka "total" di panel ini adalah PERKIRAAN dari
+        // rata-rata segmen, jadi dua hal yang benar-benar diketahui dari
+        // playlist — jumlah segmen dan durasi — ditampilkan di sini supaya user
+        // bisa menilai sendiri apakah unduhannya masuk akal.
+        let kind = match &task.manifest {
+            Some(summary) => summary.kind.label().to_string(),
+            // Setelah restart ringkasan manifest belum ada lagi (probe belum
+            // jalan), tapi kolom `kind` dari DB sudah tahu ini stream apa.
+            None => task.kind.to_uppercase(),
+        };
+        let segments = if task.segments_total > 0 {
+            format!("segmen {}/{}", task.segments_done, task.segments_total)
+        } else {
+            "segmen belum dihitung".to_string()
+        };
+        let duration = format_duration(task.duration_secs);
+        let quality = task
+            .manifest
+            .as_ref()
+            .and_then(|summary| summary.quality.as_deref());
+        let line = stream_detail(&kind, quality, &segments, &duration);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(t.info)),
+            rows[3],
+        );
     }
+}
+
+/// Baris detail satu unduhan stream: `🎬 HLS · 1280x720 @ 2800 kbps · segmen
+/// 3/480 · durasi 48:10`.
+///
+/// Kualitas yang terpilih ikut disebut kalau manifest-nya master playlist.
+/// Tanpa itu satu-satunya tempat user bisa melihat "DLM mengunduh yang mana"
+/// adalah log diagnostik, dan begitu batas bitrate bisa dipasang dari panel
+/// browser, jawaban "yang terbaik" tidak lagi selalu benar.
+///
+/// Dipisah dari `draw_detail` supaya isinya bisa diuji tanpa terminal.
+fn stream_detail(kind: &str, quality: Option<&str>, segments: &str, duration: &str) -> String {
+    let mut parts = vec![kind.to_string()];
+    if let Some(quality) = quality {
+        parts.push(quality.to_string());
+    }
+    parts.push(segments.to_string());
+    parts.push(format!("durasi {duration}"));
+    format!(" 🎬 {}", parts.join(" · "))
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, t: &crate::theme::Theme) {
@@ -606,7 +651,31 @@ pub fn fit_width(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_width, display_width, fit_width, truncate};
+    use super::{char_width, display_width, fit_width, stream_detail, truncate};
+
+    #[test]
+    fn the_stream_detail_names_the_quality_that_was_chosen() {
+        // Baris ini satu-satunya tempat user melihat kualitas mana yang
+        // benar-benar diunduh, jadi isinya diuji tanpa terminal.
+        assert_eq!(
+            stream_detail("HLS", Some("1280x720 @ 2800 kbps"), "segmen 3/3", "18:00"),
+            " 🎬 HLS · 1280x720 @ 2800 kbps · segmen 3/3 · durasi 18:00"
+        );
+        // Media playlist langsung tidak punya tangga kualitas, jadi barisnya
+        // tetap seperti semula: menulis "kualitas tidak diketahui" hanya
+        // memperpanjang baris tanpa menambah informasi.
+        assert_eq!(
+            stream_detail("HLS", None, "segmen 3/3", "18:00"),
+            " 🎬 HLS · segmen 3/3 · durasi 18:00"
+        );
+        // Label rata-rata ikut terbawa apa adanya, karena kata "rata-rata"
+        // itulah yang menjelaskan kenapa angkanya berbeda dari playlist.
+        let average = "640x360 @ 1100 kbps rata-rata";
+        assert_eq!(
+            stream_detail("HLS", Some(average), "segmen 1/1", "0:06"),
+            " 🎬 HLS · 640x360 @ 1100 kbps rata-rata · segmen 1/1 · durasi 0:06"
+        );
+    }
 
     #[test]
     fn keeps_short_text_untouched() {

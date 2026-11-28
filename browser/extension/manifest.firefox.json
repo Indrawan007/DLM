@@ -1,21 +1,32 @@
 {
   "manifest_version": 2,
   "name": "DLM Download Manager",
-  "version": "0.11.0",
-  "description": "Kirim link download ke DLM (aplikasi desktop) via native messaging.",
+  "version": "0.18.0",
+  "description": "Kirim link download dan video dari browser ke DLM (aplikasi desktop) — termasuk deteksi stream HLS/DASH.",
   "permissions": [
     "nativeMessaging",
     "contextMenus",
     "notifications",
     "cookies",
+    "storage",
+    "webRequest",
     "<all_urls>"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["background.js", "sniffer.js"],
     "persistent": false
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "browser_action": {
-    "default_title": "Send to DLM",
+    "default_title": "DLM: video & stream yang terdeteksi",
+    "default_popup": "popup.html",
     "default_icon": {
       "48": "icons/icon-48.png",
       "96": "icons/icon-96.png"
