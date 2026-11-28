@@ -1160,7 +1160,7 @@ impl Downloader {
         // segment ikut terhitung). Nomor itulah yang disebut pesan error, jadi
         // nomornya tidak boleh bergeser walau pengambilannya tidak berurutan.
         let mut state = StreamState::new(plan.len());
-        let mut todo: Vec<(usize, &str, PathBuf, Option<stream::ByteRange>)> =
+        let mut todo: Vec<(usize, String, PathBuf, Option<stream::ByteRange>)> =
             Vec::with_capacity(plan.len());
         for (position, (name, url, byte_range)) in plan.iter().enumerate() {
             let destination = work_dir.join(name);
@@ -1170,7 +1170,14 @@ impl Downloader {
                 state.done += 1;
                 continue;
             }
-            todo.push((position, *url, destination, *byte_range));
+            // URL-nya di-`String`, bukan dipinjam dari `plan`. Closure yang
+            // argumennya berisi pinjaman membuat future di dalamnya
+            // higher-ranked terhadap lifetime itu, dan rustc lalu gagal
+            // membuktikan `Send` untuk seluruh `download_stream` — errornya
+            // ("implementation of `FnOnce` is not general enough") muncul jauh
+            // dari sini, di setiap `tokio::spawn` yang membungkus unduhan.
+            // Satu alokasi per segmen jauh lebih murah daripada request-nya.
+            todo.push((position, (*url).to_string(), destination, *byte_range));
         }
         if state.done > 0 {
             crate::diag::log(format!(
@@ -1197,7 +1204,7 @@ impl Downloader {
         let mut results = Box::pin(
             futures_util::stream::iter(todo.into_iter())
                 .map(|(position, url, destination, byte_range)| async move {
-                    self.fetch_segment(url, byte_range, &destination, info, token)
+                    self.fetch_segment(&url, byte_range, &destination, info, token)
                         .await
                         .with_context(|| format!("segmen ke-{} gagal", position + 1))
                 })
