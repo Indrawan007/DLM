@@ -22,7 +22,7 @@ use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
     is_transient_error, part_file_size_sync, Cookie, DownloadEvent, Downloader, FileInfo,
-    RateLimiter,
+    FilenameHint, RateLimiter,
 };
 use crate::notify;
 use crate::server;
@@ -96,6 +96,13 @@ pub struct DownloadTask {
     pub resolved_url: Option<String>,
     /// Halaman asal link, kalau unduhan datang dari ekstensi browser.
     pub referer: Option<String>,
+    /// Nama berkas usulan dari halaman asal (judul halaman tempat video
+    /// diputar). Seperti `App::cookies`, nilainya HANYA di memori — tidak
+    /// dipersisten ke SQLite. Setelah restart nama berkas yang sudah
+    /// tersimpan di DB tetap dipakai; hint hanya dibutuhkan selama probe
+    /// ulang (retry) di sesi yang sama, supaya namanya tidak berubah jadi
+    /// token CDN di percobaan kedua.
+    pub filename_hint: Option<FilenameHint>,
     pub filename: String,
     pub total_size: u64,
     pub downloaded: u64,
@@ -348,6 +355,10 @@ impl App {
                 // URL asli.
                 resolved_url: None,
                 referer: non_empty(dt.referer),
+                // Tidak dipersisten (sama seperti cookie): nama berkas hasil
+                // probe sudah tersimpan di kolom `filename`, jadi setelah
+                // restart hint tidak dibutuhkan lagi.
+                filename_hint: None,
                 filename: dt.filename,
                 total_size: dt.total_size,
                 downloaded: dt.downloaded,
@@ -383,19 +394,22 @@ impl App {
     }
 
     fn add_url(&mut self, url: String) {
-        self.add_url_with_context(url, None, None);
+        self.add_url_with_context(url, None, None, None);
     }
 
     /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
     ///
-    /// `referer` = halaman asal link, `cookie` = sesi login user; keduanya
-    /// hanya dikirim oleh browser. Cookie dipetakan ke task id di
-    /// `self.cookies` dan tidak pernah menyentuh SQLite.
+    /// `referer` = halaman asal link, `cookie` = sesi login user,
+    /// `filename_hint` = nama berkas usulan dari halaman itu; ketiganya hanya
+    /// dikirim oleh browser. Cookie dipetakan ke task id di `self.cookies` dan
+    /// tidak pernah menyentuh SQLite; hint disimpan di task dan juga tidak
+    /// dipersisten.
     fn add_url_with_context(
         &mut self,
         url: String,
         referer: Option<String>,
         cookie: Option<Cookie>,
+        filename_hint: Option<FilenameHint>,
     ) {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
         // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
@@ -424,6 +438,15 @@ impl App {
                 ui::truncate(&url, 40)
             ));
         }
+        // Nama berkas usulan dari halaman asal. Dicatat karena nama final
+        // unduhan sering berasal dari sini, dan tanpa catatan log `[l]` tidak
+        // bisa menjelaskan kenapa nama berkasnya tidak mirip URL-nya.
+        if let Some(hint) = &filename_hint {
+            diag::log(format!(
+                "🏷️  Nama berkas diusulkan halaman: {}",
+                ui::truncate(hint.as_str(), 60)
+            ));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
         let db_task = DbTask {
@@ -447,6 +470,7 @@ impl App {
                 url: url.clone(),
                 resolved_url: None,
                 referer,
+                filename_hint,
                 filename: "probing...".to_string(),
                 total_size: 0,
                 downloaded: 0,
@@ -486,6 +510,7 @@ impl App {
         url: String,
         referer: Option<String>,
         cookie: Option<Cookie>,
+        filename_hint: Option<FilenameHint>,
     ) {
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
@@ -507,7 +532,8 @@ impl App {
                     return;
                 }
             };
-            match dl.probe(&url, referer.as_deref(), cookie.as_ref()).await {
+            let hint = filename_hint.as_ref();
+            match dl.probe(&url, referer.as_deref(), cookie.as_ref(), hint).await {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
                 }
@@ -535,13 +561,13 @@ impl App {
                     .find(|t| t.status == Status::Probing && !t.probing_started);
                 task.map(|t| {
                     t.probing_started = true;
-                    (t.id.clone(), t.url.clone(), t.referer.clone())
+                    (t.id.clone(), t.url.clone(), t.referer.clone(), t.filename_hint.clone())
                 })
             };
             match next {
-                Some((id, url, referer)) => {
+                Some((id, url, referer, filename_hint)) => {
                     let cookie = self.cookies.get(&id).cloned();
-                    self.spawn_probe(id, url, referer, cookie)
+                    self.spawn_probe(id, url, referer, cookie, filename_hint)
                 }
                 None => break,
             }
@@ -775,7 +801,12 @@ impl App {
             // ★ Socket (browser extension)
             while let Ok(request) = self.socket_rx.try_recv() {
                 notify::notify_browser_url(&request.url);
-                self.add_url_with_context(request.url, request.referer, request.cookie);
+                self.add_url_with_context(
+                    request.url,
+                    request.referer,
+                    request.cookie,
+                    request.filename_hint,
+                );
             }
 
             // Download events
@@ -1666,6 +1697,7 @@ mod tests {
                 url: "https://cdn.test/f".into(),
                 resolved_url: None,
                 referer: None,
+                filename_hint: None,
                 filename: "f".into(),
                 total_size: 0,
                 downloaded: 0,

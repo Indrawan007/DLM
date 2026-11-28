@@ -19,7 +19,19 @@ import sys
 MAX_MESSAGE = 1024 * 1024  # 1 MB, batas keamanan ukuran pesan browser
 MAX_URL = 8192             # byte, selaras MAX_URL di src/server.rs
 MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
+MAX_HINT = 256             # byte, selaras MAX_HINT_LEN di src/download.rs
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
+
+
+def is_control_character(value):
+    """True kalau `value` mengandung karakter kontrol (kategori Unicode Cc).
+
+    Persis `char::is_control()` di Rust: U+0000-U+001F dan U+007F-U+009F.
+    Yang paling berbahaya CR dan LF — socket DLM memakai protokol satu baris
+    per request, jadi keduanya bisa memecah satu request menjadi dua dan
+    menyelundupkan URL lain ke antrian unduh.
+    """
+    return any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value)
 
 
 def candidate_socket_paths():
@@ -156,7 +168,7 @@ def clean_cookie(value):
         return None
     # Karakter kontrol diperiksa SEBELUM strip, meniru Cookie::parse di
     # src/download.rs: "sess=abc\r" harus ditolak, bukan dirapikan jadi sah.
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+    if is_control_character(value):
         return None
     value = value.strip()
     if not value or len(value) > MAX_COOKIE:
@@ -164,13 +176,49 @@ def clean_cookie(value):
     return value
 
 
-def forward_to_dlm(url, referer=None, cookie=None):
+def clean_filename_hint(value):
+    """Nama berkas usulan dari halaman asal unduhan, atau None kalau tak terpakai.
+
+    Ekstensi mengirim judul halaman tempat video diputar, karena URL video dari
+    CDN sering hanya berisi token (".../a1b2c3d4?token=...") dan nama turunan
+    URL itu tidak berarti apa pun bagi user. DLM memakainya HANYA kalau server
+    tidak menyebut nama sendiri lewat Content-Disposition.
+
+    Ditolak kalau bukan string, kosong, lebih dari MAX_HINT byte, atau
+    mengandung karakter kontrol — alasan terakhir sama dengan cookie: protokol
+    socket DLM satu baris per request.
+
+    Panjangnya dihitung dalam BYTE UTF-8, bukan jumlah karakter, supaya
+    keputusannya sama dengan `FilenameHint::parse` di Rust (yang memeriksa
+    `str::len()`); judul berbahasa non-ASCII bisa punya jauh lebih banyak byte
+    daripada karakter. Kalau keduanya tidak setuju, hint lolos di sini lalu
+    dibuang diam-diam di DLM.
+
+    Path traversal SENGAJA tidak ditolak di sini: DLM mengambil komponen
+    terakhir lewat sanitize_filename (src/download.rs), jadi "../../.bashrc"
+    sampai sebagai ".bashrc". Menambah aturan sendiri di sini berarti dua
+    lapisan harus sepakat soal apa yang berbahaya — dan yang menjaga
+    penulisan berkas tetap lapisan yang benar-benar menulisnya.
+    """
+    if not isinstance(value, str):
+        return None
+    if is_control_character(value):
+        return None
+    value = value.strip()
+    if not value or len(value.encode("utf-8")) > MAX_HINT:
+        return None
+    return value
+
+
+def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
     payload = {"url": url}
     if referer:
         payload["referer"] = referer
     if cookie:
         payload["cookie"] = cookie
+    if filename_hint:
+        payload["filename_hint"] = filename_hint
     last_error = None
     for path in candidate_socket_paths():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -235,6 +283,7 @@ def main():
         url = message.get("url", "") if isinstance(message, dict) else ""
         referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None
         cookie = clean_cookie(message.get("cookie")) if isinstance(message, dict) else None
+        hint = clean_filename_hint(message.get("filename_hint")) if isinstance(message, dict) else None
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
         if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
@@ -242,7 +291,7 @@ def main():
             continue
 
         try:
-            send_message(forward_to_dlm(url, referer, cookie))
+            send_message(forward_to_dlm(url, referer, cookie, hint))
         except Exception as e:
             send_message({"status": "error", "msg": describe_os_error(e)})
 

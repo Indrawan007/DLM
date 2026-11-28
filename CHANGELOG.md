@@ -9,6 +9,97 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.12.0] - 2026-11-28
+
+### Added
+
+- **Tombol "Download with DLM" di atas player video.** Berkas baru
+  `browser/extension/content.js` disuntik ke semua frame, mencari `<video>` yang
+  sumbernya berkas http(s) langsung (`currentSrc` / `src` / `<source>`), lalu
+  menempelkan tombol di sudut kanan atas player. Satu klik mengirim URL itu ke
+  aplikasi lewat jalur yang sudah ada (native messaging → `dlm-host.py` → socket
+  → antrian), lengkap dengan `Referer` dan cookie sesi.
+  - Tombolnya hidup di dalam **shadow root tertutup**: CSS halaman tidak bisa
+    merusak tampilannya, dan CSS tombol tidak bocor ke halaman. Posisinya
+    `fixed` dan diperbarui lewat `requestAnimationFrame` saat scroll, resize,
+    dan `fullscreenchange`.
+  - **Deteksi otomatis, unduh tidak.** Tidak ada yang dikirim sebelum tombol
+    diklik. Ini mengikuti sikap `clipboard_auto_add` yang default-nya mati:
+    membuka sesuatu tidak boleh diam-diam memicu unduhan.
+  - Video hiasan disaring — lebar < 200px, durasi < 10 detik, atau kurang dari
+    35% areanya yang terlihat — supaya tombol tidak muncul di atas iklan dan
+    avatar. Maksimal 4 tombol per halaman, video terluas yang menang.
+  - Klik ikon toolbar jadi jalur cadangan untuk player yang tombolnya tertutup
+    elemen halaman. Jalur ini hanya melihat frame utama (batasan
+    `chrome.tabs.sendMessage` tanpa `frameId`); untuk video di dalam iframe,
+    pakai tombol overlay yang memang menempel di frame tempat video berada.
+  - Preferensi (`enabled`, `minWidthPx`, `minDurationSecs`, `disabledSites`)
+    dibaca dari `chrome.storage.sync` dan dijepit ke rentang wajar saat load,
+    mengikuti pola `Config::sanitize` di `src/config.rs`.
+  - **Yang sengaja tidak didukung:** stream `blob:` / Media Source Extensions
+    (HLS, DASH) dan video ber-DRM (Widevine/PlayReady). URL blob hanya berarti
+    di dalam proses browser dan tidak bisa diunduh dari luar; menawarkan tombol
+    untuk itu hanya menghasilkan unduhan yang gagal. Rencana lanjutannya
+    terpetakan di `docs/rencana-fitur-download-video.md`.
+- **Nama berkas usulan dari halaman (`filename_hint`).** Judul halaman tempat
+  video diputar ikut dikirim dan dipakai sebagai nama berkas, karena URL video
+  dari CDN sering hanya berisi token (`…/a1b2c3d4?token=…`) dan nama turunannya
+  tidak berarti apa pun. Kalau judulnya tidak berekstensi, ekstensi dari nama
+  turunan URL dipinjam — `Judul Video` + `…/a1b2.mp4` menjadi `Judul Video.mp4`,
+  karena berkas video tanpa `.mp4` tidak dikenali pemutar maupun file manager.
+- **`tests/extension_files_check.sh`** — memastikan setiap berkas yang dirujuk
+  kedua manifest benar-benar ada, dan kedua manifest (Chrome MV3 / Firefox MV2
+  yang dirawat dengan tangan) meminta permission serta script yang sama. Nama
+  berkas yang salah ketik di manifest tidak terdeteksi browser sampai ekstensi
+  dimuat, jadi tanpa ini gejalanya adalah tombol yang tidak pernah muncul.
+- **`tests/extension_logic_test.js`** — menguji aturan `cleanHint` /
+  `truncateToBytes` yang tidak terlihat oleh `node --check`: batas nama berkas
+  dihitung dalam BYTE UTF-8 dan pemotongan tidak boleh membelah pasangan
+  surrogate.
+
+### Changed
+
+- **Protokol socket menerima field opsional `filename_hint`.** Bentuknya tidak
+  berubah — tetap satu baris JSON masuk, satu baris JSON keluar — jadi
+  `dlm-host.py` lama tetap jalan dengan DLM baru dan sebaliknya.
+- `Downloader::probe` dipecah: kerja HEAD/GET pindah ke `probe_headers` yang
+  privat, dan `probe` jadi pembungkus tipis yang menerapkan hint di satu tempat
+  keluar. `probe_headers` punya empat jalur `return Ok(...)`; menerapkan hint di
+  masing-masingnya adalah cara pasti untuk melupakan salah satunya.
+- `browser/dlm-host.py`: pemeriksaan karakter kontrol cookie dan hint sekarang
+  lewat satu fungsi `is_control_character`, dan cakupannya disamakan persis
+  dengan `char::is_control()` di Rust (U+0000–U+001F **dan** U+007F–U+009F).
+  Sebelumnya C1 control lolos di host.
+- Ekstensi meminta permission `storage` (untuk preferensi deteksi). Permission
+  ini tidak memicu peringatan browser; `<all_urls>` sudah diminta sejak fitur
+  cookie.
+- CI: pemeriksaan sintaks JS tidak lagi menyebut `background.js` secara
+  eksplisit — `tests/extension_files_check.sh` memakai glob, jadi berkas JS baru
+  ikut terperiksa tanpa perlu ada yang ingat memperbarui workflow.
+
+### Security
+
+- `filename_hint` adalah masukan dari halaman web, jadi diperlakukan seperti
+  cookie:
+  - Karakter kontrol **ditolak utuh, bukan dibersihkan** — protokol socket satu
+    baris per request, jadi CR/LF di dalam field apa pun memecah satu request
+    menjadi dua dan bisa menyelundupkan URL lain ke antrian.
+  - Dibatasi 256 **byte** UTF-8 (`MAX_HINT_LEN`), dihitung byte di ketiga
+    lapisan (ekstensi, host Python, Rust) supaya keputusannya sama; judul
+    berbahasa non-ASCII bisa tiga kali lebih banyak byte daripada karakter.
+  - `sanitize_filename` mengambil komponen terakhir saja, jadi `../../.bashrc`
+    dari halaman jahat menjadi `.bashrc` — tidak pernah keluar `download_dir`.
+  - Hint **tidak pernah jadi nama otoritatif**: `Content-Disposition` dari
+    server selalu menang, dan `filename_from_url_query` dimatikan saat hint
+    terpakai. Flag itulah yang membuat `probe` berhenti di HEAD dan yang membuat
+    retry berani mengganti nama; membiarkannya menyala akan mengubah arti
+    keduanya.
+  - Hint yang cacat dibuang tanpa menolak request — sama seperti `referer` dan
+    `cookie`. Unduhannya tetap jalan, hanya namanya yang jatuh ke turunan URL.
+- Cookie tetap hanya hidup di memori dan tetap terikat ke origin asalnya; tidak
+  ada perubahan skema DB di rilis ini, dan test `schema_never_stores_cookies`
+  tidak disentuh.
+
 ## [0.11.0] - 2026-10-23
 
 ### Added

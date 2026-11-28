@@ -131,6 +131,124 @@ impl std::fmt::Debug for Cookie {
     }
 }
 
+/// Panjang maksimum nama berkas usulan dari ekstensi browser, dalam byte.
+///
+/// Jauh lebih kecil daripada `MAX_COOKIE_LEN`, dan memang tidak perlu besar:
+/// ini calon nama berkas, dan batas kebanyakan filesystem adalah 255 byte per
+/// komponen nama. `truncate_filename` nanti memotongnya lagi ke 200 byte.
+pub const MAX_HINT_LEN: usize = 256;
+
+/// Nama berkas usulan dari halaman tempat unduhan berasal.
+///
+/// URL video hasil CDN sering tidak mengandung nama yang berarti
+/// (`https://cdn.example.com/a1b2c3d4?token=…` → `a1b2c3d4`), sementara judul
+/// halaman tempat video itu diputar justru deskriptif. Ekstensi browser
+/// mengirim judul tersebut sebagai usulan, dan DLM memakainya HANYA kalau
+/// server tidak menyebut nama sendiri lewat `Content-Disposition`.
+///
+/// Dibungkus tipe sendiri supaya nilainya tidak mungkin masuk ke jalur
+/// penamaan berkas tanpa lewat [`FilenameHint::parse`]:
+///
+/// - Karakter kontrol ditolak **sebelum** trim, meniru `Cookie::for_url`.
+///   Protokol socket DLM satu baris per request, jadi CR/LF di dalam field apa
+///   pun memecah satu request menjadi dua dan membuka jalan menyuntik URL lain
+///   ke antrian.
+/// - Isinya disaring `sanitize_filename`, yang mengambil komponen terakhir
+///   saja: `../../.bashrc` dari halaman jahat menjadi `.bashrc`, bukan path
+///   yang keluar dari `download_dir`.
+/// - Sengaja **tidak** diperlakukan sebagai nama otoritatif. Flag
+///   `filename_from_content_disposition` / `filename_from_url_query` di
+///   `FileInfo` menentukan apakah probe boleh berhenti di HEAD dan apakah
+///   `Accept-Ranges` hasilnya bisa dipercaya — usulan dari halaman tidak
+///   memberi informasi itu, jadi hint tidak boleh menyalakan keduanya.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilenameHint(String);
+
+impl FilenameHint {
+    /// Bangun hint dari nilai mentah kiriman browser.
+    ///
+    /// Mengembalikan `None` kalau cacat. Hint yang cacat DIBUANG tanpa membuat
+    /// seluruh request ditolak — sama seperti perlakuan `referer` dan `cookie`
+    /// di `server::parse_request`: unduhannya sendiri tetap sah.
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(|character| character.is_control()) {
+            return None;
+        }
+        if raw.len() > MAX_HINT_LEN {
+            return None;
+        }
+        Some(Self(sanitize_filename(raw)?))
+    }
+
+    /// Nama berkas usulan, sudah tersanitasi.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Hint ditambah ekstensi dari nama turunan URL, kalau hint tidak punya.
+    ///
+    /// Judul halaman hampir tidak pernah mengandung ekstensi, dan berkas video
+    /// tanpa `.mp4` tidak dikenali pemutar maupun file manager — hasilnya
+    /// terasa seperti bug walau isinya benar. Ekstensi hanya ditambahkan kalau
+    /// hint memang tidak punya DAN nama fallback punya yang masuk akal.
+    pub fn with_extension_from(&self, fallback: &str) -> String {
+        if extension_of(&self.0).is_some() {
+            return self.0.clone();
+        }
+        match extension_of(fallback) {
+            Some(ext) => truncate_filename(&format!("{}{}", self.0, ext)),
+            None => self.0.clone(),
+        }
+    }
+}
+
+/// Ekstensi berkas di ujung nama, kalau ada dan masuk akal.
+///
+/// Sengaja ketat. Judul halaman bisa mengandung titik di tengah kalimat
+/// ("Versi 2. Sekarang lebih cepat!"), dan tanpa aturan ini potongan "Versi 2."
+/// akan diperlakukan sebagai nama yang sudah berekstensi. Syaratnya: titik
+/// bukan karakter pertama (`.bashrc` adalah nama, bukan ekstensi), sisanya
+/// pendek, dan seluruhnya alfanumerik ASCII.
+fn extension_of(name: &str) -> Option<&str> {
+    let position = name.rfind('.')?;
+    if position == 0 {
+        return None;
+    }
+    let ext = &name[position..];
+    // Satu titik + 1..=10 karakter ekstensi.
+    if ext.len() < 2 || ext.len() > 11 {
+        return None;
+    }
+    if ext[1..].chars().all(|character| character.is_ascii_alphanumeric()) {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+/// Terapkan nama berkas usulan dari browser ke hasil probe.
+///
+/// Hanya berlaku kalau server tidak menyebut nama sendiri — `Content-Disposition`
+/// selalu menang karena server yang tahu isi berkasnya, sementara judul halaman
+/// hanya tebakan dari tempat video itu diputar.
+///
+/// `filename_from_url_query` ikut dimatikan saat hint terpakai, karena namanya
+/// sekarang bukan lagi berasal dari query URL. Kedua flag itu dibaca
+/// `probe` untuk memutuskan apakah HEAD sudah cukup, dan dibaca `App` saat
+/// retry untuk memutuskan apakah nama lama boleh diganti — membiarkannya
+/// menyala akan membuat usulan dari halaman diperlakukan sebagai nama
+/// otoritatif, persis yang tidak boleh terjadi.
+fn apply_filename_hint(info: &mut FileInfo, filename_hint: Option<&FilenameHint>) {
+    let Some(hint) = filename_hint else {
+        return;
+    };
+    if info.filename_from_content_disposition {
+        return;
+    }
+    info.filename = hint.with_extension_from(&info.filename);
+    info.filename_from_url_query = false;
+}
+
 #[derive(Debug, Clone)]
 pub struct ChunkInfo {
     pub index: usize,
@@ -216,8 +334,28 @@ impl Downloader {
     }
 
     /// Probe metadata file. `referer` dan `cookie` dipasang sebagai header
-    /// `Referer` / `Cookie` kalau link datang dari browser.
+    /// `Referer` / `Cookie` kalau link datang dari browser; `filename_hint`
+    /// adalah nama berkas usulan dari halaman asal (lihat [`FilenameHint`]).
     pub async fn probe(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+        filename_hint: Option<&FilenameHint>,
+    ) -> Result<FileInfo> {
+        let mut info = self.probe_headers(url, referer, cookie).await?;
+        apply_filename_hint(&mut info, filename_hint);
+        Ok(info)
+    }
+
+    /// Seluruh kerja probe: HEAD, lalu GET ber-`Range` kalau jawaban HEAD
+    /// belum cukup.
+    ///
+    /// Dipisah dari `probe` supaya hint nama berkas diterapkan SEKALI di satu
+    /// tempat keluar. Fungsi ini punya empat jalur `return Ok(...)` yang
+    /// berbeda, dan menerapkan hint di masing-masingnya adalah cara pasti
+    /// untuk melupakan salah satunya.
+    async fn probe_headers(
         &self,
         url: &str,
         referer: Option<&str>,
@@ -1508,10 +1646,11 @@ fn extract_filename(url: &str) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        chunk_plan, content_disposition_filename, extract_filename, is_retryable_status,
-        is_transient_error, parse_content_range_start, parse_content_range_total,
-        parse_unsatisfied_content_range, refill_and_spend, sanitize_filename, supports_ranges,
-        transient, Cookie, FileInfo, RateLimiter, BURST_SECS,
+        apply_filename_hint, chunk_plan, content_disposition_filename, extract_filename,
+        is_retryable_status, is_transient_error, parse_content_range_start,
+        parse_content_range_total, parse_unsatisfied_content_range, refill_and_spend,
+        sanitize_filename, supports_ranges, transient, Cookie, FileInfo, FilenameHint, RateLimiter,
+        BURST_SECS,
     };
 
     #[test]
@@ -1854,5 +1993,120 @@ mod tests {
         assert!(!is_transient_error(&anyhow::anyhow!(
             "Part 0 ukurannya 5 byte, seharusnya 100 — merge dibatalkan"
         )));
+    }
+
+    /// FileInfo minimal untuk menguji penerapan hint, tanpa jaringan.
+    fn probed(filename: &str, from_content_disposition: bool, from_url_query: bool) -> FileInfo {
+        FileInfo {
+            url: "https://cdn.test/a1b2c3d4".into(),
+            filename: filename.into(),
+            filename_from_content_disposition: from_content_disposition,
+            filename_from_url_query: from_url_query,
+            total_size: 1_000,
+            accept_ranges: true,
+            referer: Some("https://situs.test/halaman".into()),
+            cookie: None,
+        }
+    }
+
+    #[test]
+    fn filename_hint_keeps_only_the_last_path_component() {
+        // Halaman jahat bisa mengirim judul apa pun. Yang sampai ke jalur
+        // penamaan berkas harus selalu nama polos, bukan path.
+        for (raw, expected) in [
+            ("../../.bashrc", ".bashrc"),
+            ("/etc/passwd", "passwd"),
+            ("C:\\Users\\x\\video.mp4", "video.mp4"),
+            ("  Judul Video  ", "Judul Video"),
+        ] {
+            let hint = FilenameHint::parse(raw).expect("hint seharusnya diterima");
+            assert_eq!(hint.as_str(), expected, "hint {raw:?}");
+        }
+
+        // Nama yang tidak berarti ditolak seluruhnya, bukan disimpan.
+        for raw in ["", "   ", ".", "..", "/"] {
+            assert!(FilenameHint::parse(raw).is_none(), "hint {raw:?} harus ditolak");
+        }
+    }
+
+    #[test]
+    fn filename_hint_with_control_characters_is_rejected() {
+        // Protokol socket DLM satu baris per request. CR/LF di dalam field apa
+        // pun akan memecah request menjadi dua dan menyelundupkan URL lain ke
+        // antrian — sama seperti alasan `Cookie::for_url` menolak karakter kontrol.
+        assert!(FilenameHint::parse("judul\r\n{\"url\":\"https://jahat.test\"}").is_none());
+        assert!(FilenameHint::parse("judul\n").is_none());
+        assert!(FilenameHint::parse("judul\r").is_none());
+        assert!(FilenameHint::parse("kolom\ttab").is_none());
+        // Karakter kontrol diperiksa, bukan dirapikan: nilai yang sesudah
+        // dibersihkan jadi sah pun tetap ditolak.
+        assert!(FilenameHint::parse("\u{7f}judul").is_none());
+    }
+
+    #[test]
+    fn oversized_filename_hint_is_rejected() {
+        let pas = "a".repeat(super::MAX_HINT_LEN);
+        assert!(FilenameHint::parse(&pas).is_some(), "tepat di batas harus diterima");
+        let lebih = "a".repeat(super::MAX_HINT_LEN + 1);
+        assert!(FilenameHint::parse(&lebih).is_none(), "lewat batas harus ditolak");
+    }
+
+    #[test]
+    fn filename_hint_borrows_the_extension_from_the_url_name() {
+        // Judul halaman hampir tidak pernah berekstensi, dan berkas video
+        // tanpa `.mp4` tidak dikenali pemutar maupun file manager.
+        let hint = FilenameHint::parse("Judul Video").expect("hint sah");
+        assert_eq!(hint.with_extension_from("a1b2c3d4.mp4"), "Judul Video.mp4");
+        assert_eq!(hint.with_extension_from("a1b2c3d4.webm"), "Judul Video.webm");
+
+        // Hint yang sudah berekstensi tidak ditimpa.
+        let punya = FilenameHint::parse("Klip.webm").expect("hint sah");
+        assert_eq!(punya.with_extension_from("a1b2c3d4.mp4"), "Klip.webm");
+
+        // Fallback tanpa ekstensi yang masuk akal tidak menyumbang apa pun.
+        assert_eq!(hint.with_extension_from("a1b2c3d4"), "Judul Video");
+        assert_eq!(hint.with_extension_from(".bashrc"), "Judul Video");
+        assert_eq!(hint.with_extension_from("download"), "Judul Video");
+    }
+
+    #[test]
+    fn a_dot_inside_a_title_is_not_an_extension() {
+        // Tanpa aturan ini "Versi 2." diperlakukan sudah berekstensi dan
+        // berkasnya tersimpan tanpa `.mp4`.
+        let hint = FilenameHint::parse("Versi 2. Sekarang lebih cepat").expect("hint sah");
+        let dipakai = hint.with_extension_from("clip.mp4");
+        assert_eq!(dipakai, "Versi 2. Sekarang lebih cepat.mp4");
+    }
+
+    #[test]
+    fn content_disposition_beats_the_hint() {
+        // Server tahu isi berkasnya; halaman hanya menebak.
+        let mut info = probed("dari-server.mp4", true, false);
+        let hint = FilenameHint::parse("Judul Halaman").expect("hint sah");
+        apply_filename_hint(&mut info, Some(&hint));
+        assert_eq!(info.filename, "dari-server.mp4");
+        assert!(info.filename_from_content_disposition);
+    }
+
+    #[test]
+    fn hint_is_not_an_authoritative_filename() {
+        // `filename_from_url_query` harus MATI setelah hint terpakai. Flag itu
+        // yang membuat probe berhenti di HEAD dan yang membuat App berani
+        // mengganti nama saat retry — kalau menyala, usulan dari halaman
+        // diperlakukan sebagai nama otoritatif.
+        let mut info = probed("a1b2c3d4.mp4", false, true);
+        let hint = FilenameHint::parse("Judul Halaman").expect("hint sah");
+        apply_filename_hint(&mut info, Some(&hint));
+        assert_eq!(info.filename, "Judul Halaman.mp4");
+        assert!(!info.filename_from_url_query);
+        assert!(!info.filename_from_content_disposition);
+    }
+
+    #[test]
+    fn without_a_hint_the_probe_result_is_untouched() {
+        let mut info = probed("a1b2c3d4.mp4", false, true);
+        apply_filename_hint(&mut info, None);
+        assert_eq!(info.filename, "a1b2c3d4.mp4");
+        assert!(info.filename_from_url_query, "flag tidak boleh berubah");
     }
 }

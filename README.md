@@ -232,6 +232,54 @@ Ekstensi juga mengirim halaman asal link (`pageUrl`), dan DLM meneruskannya
 sebagai header `Referer` pada probe maupun setiap request chunk — ini yang
 membuat link dari situs dengan hotlink protection tidak langsung kena `403`.
 
+### Video (tombol di atas player)
+
+Buka halaman yang memutar video berupa **berkas langsung** (`.mp4`, `.webm`,
+dst.) — tombol `⬇ Download with DLM` muncul di sudut kanan atas player, dan
+satu klik mengirimnya ke antrian. Jalur alternatif: klik ikon DLM di toolbar
+browser.
+
+Tombolnya hanya penanda, bukan pemicu otomatis: **tidak ada yang diunduh
+sebelum Anda klik**. Deteksi boleh otomatis, unduh tidak — sama seperti
+`clipboard_auto_add` yang default-nya mati.
+
+Nama berkasnya diambil dari judul halaman tempat video diputar, karena URL
+video dari CDN sering hanya berisi token (`…/a1b2c3d4?token=…`). Kalau server
+mengirim `Content-Disposition`, nama dari server yang menang — server yang tahu
+isi berkasnya, halaman hanya menebak. Judul yang tidak berekstensi meminjam
+ekstensi dari URL, jadi `Judul Video` + `…/a1b2.mp4` tersimpan sebagai
+`Judul Video.mp4`.
+
+Supaya tidak berisik, tombol dilewati untuk video lebar < 200px, durasi < 10
+detik, atau yang kurang dari 35% areanya terlihat — iklan dan avatar tidak
+perlu tombol unduh. Maksimal 4 tombol per halaman.
+
+**Yang tidak didukung, dan memang tidak bisa dari sisi ekstensi:**
+
+| Jenis | Kenapa |
+| --- | --- |
+| Stream `blob:` / MSE (HLS `.m3u8`, DASH `.mpd`) | URL blob hanya berarti di dalam proses browser; diunduh dari luar tidak bisa. Ini yang dipakai mayoritas situs streaming besar. |
+| Video ber-DRM (Widevine, PlayReady) | Kunci dekripsinya tidak pernah diekspos ke halaman. Bukan keterbatasan DLM — IDM juga tidak bisa. |
+
+Keduanya butuh pekerjaan di sisi aplikasi (sniffing `webRequest`, downloader
+segmen, dan muxing), bukan di sisi ekstensi. Rencananya terpetakan per fase di
+[`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md).
+
+**Mematikan deteksi.** Preferensi disimpan di `chrome.storage.sync` dengan kunci
+`dlmVideoSettings`:
+
+```js
+// lewat DevTools halaman ekstensi (chrome://extensions → "service worker")
+chrome.storage.sync.set({ dlmVideoSettings: {
+  enabled: false,              // matikan seluruh deteksi
+  minWidthPx: 200,             // lebar minimum video
+  minDurationSecs: 10,         // durasi minimum (detik)
+  disabledSites: ["situs.com"] // kecualikan situs (ikut subdomainnya)
+}});
+```
+
+Nilainya dibaca ulang saat itu juga tanpa perlu memuat ulang halaman.
+
 ### Cookie (situs yang butuh login)
 
 Banyak situs baru melayani berkasnya kalau request membawa sesi login user.
@@ -264,7 +312,10 @@ unduhan melanjutkan dari part file yang sudah ada.
 (Chrome MV3 memakai key `host_permissions`, Firefox MV2 menaruhnya di
 `permissions`). Permission `downloads` **tidak** diminta: fitur "intercept
 semua download browser" di `background.js` masih berupa komentar, dan meminta
-hak yang tidak dipakai hanya memperbesar permukaan serangan. Browser akan menampilkan peringatan permission baru saat
+hak yang tidak dipakai hanya memperbesar permukaan serangan. Sejak 0.12.0
+ekstensi juga meminta `storage` untuk menyimpan preferensi deteksi video
+(`dlmVideoSettings`); permission ini tidak memicu peringatan browser, dan
+`<all_urls>` memang sudah diminta untuk cookie. Browser akan menampilkan peringatan permission baru saat
 ekstensi diperbarui — itu memang konsekuensi fitur ini. Kalau Anda tidak
 membutuhkannya, hapus `"cookies"` dan `"<all_urls>"` dari manifest: pengambilan
 cookie gagal dengan anggun dan unduhan tetap jalan seperti sebelumnya.
@@ -352,8 +403,11 @@ dicatat di log `[l]` dan DLM tetap jalan.
 ## Pengembangan
 
 ```sh
-cargo test -- --test-threads=1   # unit test Rust
-python3 tests/dlm_host_test.py   # uji end-to-end native messaging host
+cargo test -- --test-threads=1       # unit test Rust
+python3 tests/dlm_host_test.py       # uji end-to-end native messaging host
+node tests/extension_logic_test.js   # logika murni ekstensi (batas byte, kontrol)
+bash tests/extension_files_check.sh  # berkas & konsistensi manifest ekstensi
+bash tests/version_check.sh          # versi seragam di semua tempat
 ```
 
 `--test-threads=1` dipakai karena beberapa test menyentuh proses global
@@ -367,8 +421,9 @@ merapikan format lalu meng-commit hasilnya balik ke branch.
 
 CI (`.github/workflows/ci.yml`) menjalankan `cargo fmt --check`,
 `cargo test`, `cargo clippy -D warnings`, build release, pemeriksaan
-integrasi browser (Python compile + E2E native host, `node --check`,
-validasi JSON manifest, dan `bash -n` untuk skrip shell), serta
+integrasi browser (Python compile + E2E native host, `node --check` untuk
+**semua** berkas JS lewat glob, konsistensi kedua manifest, uji logika murni
+ekstensi, validasi JSON manifest, dan `bash -n` untuk skrip shell), serta
 `tests/version_check.sh` untuk konsistensi versi.
 
 Laporan lengkap tiap run diposting sebagai komentar commit dan diunggah

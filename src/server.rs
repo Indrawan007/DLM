@@ -4,7 +4,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use crate::diag;
-use crate::download::Cookie;
+use crate::download::{Cookie, FilenameHint};
 
 /// Batas panjang satu baris request, dalam byte.
 ///
@@ -35,6 +35,12 @@ pub struct Request {
     /// tanpa autentikasi. `None` kalau browser tidak mengirimnya atau isinya
     /// ditolak `Cookie::for_url`. Tidak pernah dipersisten ke SQLite.
     pub cookie: Option<Cookie>,
+    /// Nama berkas usulan dari halaman asal unduhan — biasanya judul halaman
+    /// tempat video diputar, karena URL video dari CDN sering hanya berisi
+    /// token (`…/a1b2c3d4?token=…`). `None` kalau browser tidak mengirimnya
+    /// atau isinya ditolak `FilenameHint::parse`. Dipakai HANYA kalau server
+    /// tidak menyebut nama sendiri lewat `Content-Disposition`.
+    pub filename_hint: Option<FilenameHint>,
 }
 
 /// Hasil parsing satu baris request.
@@ -262,10 +268,20 @@ fn parse_request(line: &str) -> ParsedLine {
             .get("cookie")
             .and_then(|field| field.as_str())
             .and_then(|raw| Cookie::for_url(raw, url));
+        // Nama berkas usulan diperlakukan sama: kalau cacat, DIBUANG dan bukan
+        // membuat request ditolak. Namanya lalu jatuh kembali ke turunan URL —
+        // jelek, tapi unduhannya tetap jalan. `FilenameHint::parse` yang
+        // menyaring karakter kontrol (protokol ini satu baris per request) dan
+        // membuang komponen path (halaman jahat bisa mengusulkan `../../x`).
+        let filename_hint = value
+            .get("filename_hint")
+            .and_then(|field| field.as_str())
+            .and_then(FilenameHint::parse);
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
             cookie,
+            filename_hint,
         });
     }
 
@@ -277,6 +293,7 @@ fn parse_request(line: &str) -> ParsedLine {
             url: trimmed.to_string(),
             referer: None,
             cookie: None,
+            filename_hint: None,
         });
     }
 
@@ -297,7 +314,7 @@ mod tests {
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
     // meneruskannya.
-    use crate::download::{Cookie, MAX_COOKIE_LEN};
+    use crate::download::{Cookie, FilenameHint, MAX_COOKIE_LEN, MAX_HINT_LEN};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -316,6 +333,7 @@ mod tests {
             url: url.to_string(),
             referer: None,
             cookie: None,
+            filename_hint: None,
         })
     }
 
@@ -380,6 +398,7 @@ mod tests {
                 url: "https://cdn.test/f.iso".into(),
                 referer: Some("https://situs.test/halaman".into()),
                 cookie: None,
+                filename_hint: None,
             })
         );
 
@@ -413,6 +432,7 @@ mod tests {
                 url: "https://cdn.test/f.iso".into(),
                 referer: None,
                 cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
+                filename_hint: None,
             })
         );
     }
@@ -472,6 +492,73 @@ mod tests {
     }
 
     #[test]
+    fn filename_hint_is_forwarded_when_valid() {
+        let line = r#"{"url":"https://cdn.test/v","filename_hint":"Judul Video di Halaman"}"#;
+        assert_eq!(
+            parse_request(line),
+            ParsedLine::Valid(Request {
+                url: "https://cdn.test/v".into(),
+                referer: None,
+                cookie: None,
+                filename_hint: FilenameHint::parse("Judul Video di Halaman"),
+            })
+        );
+        // URL polos tidak pernah membawa hint.
+        assert_eq!(parse_request("https://cdn.test/v"), request("https://cdn.test/v"));
+    }
+
+    #[test]
+    fn malformed_filename_hint_is_dropped_but_the_url_survives() {
+        // Hint yang cacat tidak boleh membuat unduhannya ditolak: namanya
+        // tinggal jatuh kembali ke turunan URL.
+        for line in [
+            r#"{"url":"https://cdn.test/f","filename_hint":42}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":null}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":""}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"   "}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"."}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "hint di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_hint_with_control_characters_is_rejected() {
+        // Alasan yang sama dengan cookie: socket DLM memakai protokol satu
+        // baris per request, jadi CR/LF di dalam hint memecah satu request
+        // menjadi dua dan membuka jalan menyuntik URL lain ke antrian unduh.
+        for line in [
+            r#"{"url":"https://cdn.test/f","filename_hint":"a\r\nb"}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"\r"}"#,
+            r#"{"url":"https://cdn.test/f","filename_hint":"a\tb"}"#,
+        ] {
+            assert_eq!(
+                parse_request(line),
+                request("https://cdn.test/f"),
+                "hint di {line} harus dibuang"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_filename_hint_is_dropped() {
+        let pas = format!(
+            r#"{{"url":"https://cdn.test/f","filename_hint":"{}"}}"#,
+            "a".repeat(MAX_HINT_LEN)
+        );
+        assert!(matches!(parse_request(&pas), ParsedLine::Valid(_)));
+        let lebih = format!(
+            r#"{{"url":"https://cdn.test/f","filename_hint":"{}"}}"#,
+            "a".repeat(MAX_HINT_LEN + 1)
+        );
+        assert_eq!(parse_request(&lebih), request("https://cdn.test/f"));
+    }
+
+    #[test]
     fn oversized_url_is_rejected() {
         let plain = format!("https://cdn.test/{}", "a".repeat(MAX_URL));
         assert_eq!(parse_request(&plain), ParsedLine::TooLarge);
@@ -502,6 +589,7 @@ mod tests {
             url: "https://cdn.test/f".into(),
             referer: None,
             cookie: Some(cookie),
+            filename_hint: None,
         };
         assert!(!format!("{request:?}").contains("RAHASIA"));
     }
@@ -560,7 +648,8 @@ mod tests {
             Request {
                 url: "https://example.com/file.iso".into(),
                 referer: None,
-                cookie: None
+                cookie: None,
+                filename_hint: None
             }
         );
 
@@ -576,7 +665,8 @@ mod tests {
             Request {
                 url: "https://example.com/f.zip".into(),
                 referer: Some("https://situs.test/page".into()),
-                cookie: None
+                cookie: None,
+                filename_hint: None
             }
         );
 
@@ -613,7 +703,8 @@ mod tests {
             Request {
                 url: "https://example.com/plain.bin".into(),
                 referer: None,
-                cookie: None
+                cookie: None,
+                filename_hint: None
             }
         );
 

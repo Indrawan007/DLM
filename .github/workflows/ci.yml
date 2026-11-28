@@ -133,8 +133,18 @@ jobs:
       - name: Uji end-to-end native messaging host
         run: python3 tests/dlm_host_test.py
 
-      - name: JavaScript syntax check
-        run: node --check browser/extension/background.js
+      # Menggantikan `node --check background.js` yang menyebut satu berkas
+      # secara eksplisit: berkas JS baru tidak pernah terperiksa sampai ada
+      # yang ingat menambahkannya ke sini. Skrip ini memakai glob, sekaligus
+      # menjaga dua manifest (MV3/MV2) tidak melenceng satu sama lain.
+      - name: JavaScript syntax check + konsistensi berkas ekstensi
+        run: bash tests/extension_files_check.sh
+
+      # node --check hanya melihat sintaks. Yang diuji di sini adalah aturan
+      # yang harus sama dengan src/download.rs: batas nama berkas dihitung
+      # dalam BYTE UTF-8 (MAX_HINT_LEN) dan karakter kontrol ditolak utuh.
+      - name: Uji logika murni ekstensi browser
+        run: node tests/extension_logic_test.js
 
       - name: Manifest & native host JSON valid
         run: |
@@ -150,6 +160,7 @@ jobs:
           bash -n browser/install.sh
           bash -n hyprland/dlm.sh
           bash -n tests/version_check.sh
+          bash -n tests/extension_files_check.sh
           bash -n install.sh
           bash -n packaging/PKGBUILD
           bash -n packaging/dlm.install
