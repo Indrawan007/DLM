@@ -177,7 +177,7 @@ bukan rentetan ketikan).
 ```toml
 download_dir = "~/Downloads/dlm"
 max_concurrent = 2       # minimal 1; nilai 0 otomatis diperbaiki
-num_chunks = 4           # dibatasi 1..=32
+num_chunks = 4           # dibatasi 1..=32; juga lebar jendela segmen HLS
 bandwidth_limit_mbps = 0 # 0 = tanpa batas; berlaku untuk TOTAL semua unduhan
 notifications = true
 clipboard_monitor = true # pantau clipboard
@@ -397,6 +397,16 @@ biasa, lalu disambung jadi satu berkas.
   menyimpannya berarti berkas itu ditulis sekali per segmen lalu digabung — dan
   memeriksa panjang jawaban terhadap playlist, jadi segmen yang terpotong
   dikenali saat itu juga, bukan dari video yang patah sesudahnya.
+- **Beberapa segmen diambil sekaligus.** Lebar jendelanya adalah `num_chunks`
+  dari config (default 4, dibatasi 1..=32) — knob "berapa koneksi paralel untuk
+  SATU unduhan" yang sudah ada, jadi tidak ada key config baru untuk hal yang
+  sama. Yang dijaga supaya paralel tidak mengubah hasilnya: urutan penggabungan
+  tetap urutan playlist dan bukan urutan selesai (tiap segmen punya part
+  file-nya sendiri, dinamai dari indeksnya), `RateLimiter` global tetap satu
+  angka untuk seluruh jendela sehingga batas bandwidth user tidak dikalikan per
+  segmen, dan pause di tengah jendela menjatuhkan segmen yang sedang terbang
+  sebagai part file — resume mengambilnya ulang dari awal, karena segmen
+  setengah jadi tidak pernah dianggap lengkap.
 - **Resume per segmen.** Segmen disimpan di direktori kerja tersembunyi
   `.<nama>.segments/` di folder unduhan, satu berkas per segmen, dan part file
   baru di-rename setelah seluruh isinya masuk dan di-fsync. Jadi pause, mati

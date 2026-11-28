@@ -549,7 +549,7 @@ tabel §6.2 dan §6.4:
 | `install.sh` / PKGBUILD `optdepends` | **Tidak disentuh** | Konsekuensi langsung Opsi B murni: tidak ada dependensi runtime baru. |
 | `src/config.rs` bagian `[video]` | **Tidak disentuh** | Tidak ada yang perlu dikonfigurasi user: kualitas dipilih otomatis dan `stream_backend` tidak masuk akal lagi tanpa ffmpeg. Ditunda sampai pemilih kualitas ada. |
 | Proxy loopback penyuntik header (200–300 baris) | **Tidak diperlukan** | Tidak ada proses anak, jadi tidak ada argv yang bisa dibaca user lokal lain lewat `/proc/<pid>/cmdline`. |
-| Unduhan segmen paralel | **Sekuensial dulu** | Resume per segmen dan `RateLimiter` global paling mudah dibenarkan untuk satu segmen pada satu waktu. Format berkas di disk tidak berubah kalau nanti dibuat jendela paralel. |
+| Unduhan segmen paralel | **Sekuensial dulu di Fase 3; jendelanya dipasang di M4 (`0.17.0`)** | Alasan menundanya terbukti benar, dan itu sebabnya pengerjaannya murah: yang membuat paralel aman sudah ada lebih dulu — part file per segmen yang dinamai dari indeksnya (tidak mungkin dua penulis untuk satu berkas), rename hanya sesudah isinya utuh dan di-fsync, `RateLimiter` global, dan penggabungan yang membaca menurut urutan playlist. `0.17.0` hanya menambah penjadwalannya (`buffer_unordered` selebar `num_chunks`), tanpa mengubah format berkas di disk maupun satu pun jaminan di atas. |
 | `#EXT-X-BYTERANGE` | **Koreksi: baris ini awalnya ditulis "ditolak", dan itu keliru.** Parser 0.14.0 mengabaikan tag-nya sama sekali (masuk lengan `_ => {}`), jadi playlist yang memotong satu berkas besar menjadi banyak segmen mengunduh berkas itu UTUH sekali per segmen lalu menggabungnya — persis "berkas rusak" yang ingin dihindari, hanya tanpa pesannya. Diperbaiki di M4 (`0.15.0`): rentang di-parse (termasuk bentuk tanpa offset dan `BYTERANGE=` di dalam `#EXT-X-MAP`), segmen diambil dengan header `Range`, dan server yang mengabaikan Range ditolak karena 200 berisi seluruh berkas bukan segmen itu. | Pelajaran yang lebih umum daripada kasusnya: "ditolak dengan pesan" dan "diabaikan diam-diam" adalah dua hal berbeda, dan hanya yang pertama bisa diverifikasi dari tes. Setiap tag yang tidak dipahami parser sebaiknya dihitung dan dilaporkan di `describe()`, bukan hilang. |
 | Live stream | **Snapshot** segmen yang terdaftar saat unduhan dimulai, dicatat di log | Mengekor live tanpa batas bukan yang diminta user saat menekan unduh, dan 100% yang tidak pernah datang lebih membingungkan. |
 | Pemilih kualitas di TUI | **Belum ada**: peringkat otomatis memakai `AVERAGE-BANDWIDTH` (kalau seluruh variant menyatakannya), fallback `BANDWIDTH`, seri dipecah tinggi gambar. Seluruh tangga kualitas **dan** yang terpilih dicatat di log | Satu unduhan = satu berkas, jadi pilihan interaktif menyusul (§14). Yang dikerjakan sekarang adalah bagian yang bisa dikerjakan tanpa UI: memilih dengan dasar yang benar dan *mengatakannya* — lihat catatan di bawah tabel ini. |
@@ -738,6 +738,12 @@ mengatur perilaku sisi DLM** (`stream_backend`, batas segmen paralel). Ini perlu
 ditulis eksplisit di README supaya tidak membingungkan: dua tempat pengaturan
 untuk satu fitur.
 
+Catatan sesudah M4 (`0.17.0`): "batas segmen paralel" akhirnya tidak
+memerlukan key baru. Lebarnya memakai `num_chunks` yang sudah ada, karena
+artinya memang sama — "berapa koneksi paralel untuk SATU unduhan" — dan
+`Config::sanitize` sudah meng-clamp-nya `1..=32`. `stream_backend` tetap tidak
+ada, dan itu permanen: tanpa ffmpeg hanya ada satu backend.
+
 Catatan: header komentar `config.toml` dibangun di `src/config.rs:176` memakai
 `crate::VERSION` — jangan menulis nomor versi manual di template.
 
@@ -891,7 +897,8 @@ M4  — sisa yang sadar ditunda di §6.5
     ├─ 4b  ✔ pemilih kualitas — batas bitrate dari panel sampai ke     RILIS 0.16.0
     │      pick_variant, kualitas terpilih tampil di baris detail TUI
     ├─ 4c  ✔ #EXT-X-BYTERANGE — satu URL, banyak segmen ber-offset     RILIS 0.15.0
-    ├─ 4d  jendela unduhan paralel per segmen
+    ├─ 4d  ✔ jendela paralel per segmen — selebar `num_chunks`,        RILIS 0.17.0
+    │      urutan penggabungan tetap urutan playlist, bukan urutan selesai
     └─ 4e  DASH — hanya masuk akal kalau muxer MP4 sendiri ditulis
 ```
 
@@ -964,9 +971,21 @@ Masih terbuka untuk M4:
    `max_bandwidth` di SQLite memakai 0 untuk "tidak ada", dan `ceiling_or_none`
    di `src/app.rs` yang menerjemahkannya balik; tanpa itu seluruh riwayat lama
    diam-diam turun ke kualitas terendah sesudah upgrade.
-9. **Jendela unduhan paralel** — sekuensial dulu (§6.5). Format berkas di disk
-   sudah mendukung paralel (satu part file per segmen), yang belum ada hanya
-   penjadwalannya.
+9. **Jendela unduhan paralel** — ✔ dikerjakan di M4 (`0.17.0`), dan dugaannya
+   tepat: format berkas di disk sudah mendukung paralel, yang kurang hanya
+   penjadwalannya, jadi tidak ada satu pun jaminan yang perlu ditulis ulang.
+   Lebarnya memakai `num_chunks` dan bukan key baru, karena artinya memang sama
+   ("berapa koneksi paralel untuk SATU unduhan") dan clamp-nya sudah ada.
+   Jebakan yang tidak terduga justru di pustakanya: `buffer_unordered(0)` tidak
+   pernah menghasilkan item sama sekali, jadi jendela nol bukan "satu per satu"
+   melainkan unduhan yang menggantung selamanya tanpa error. `segment_window()`
+   menutup jalan itu, karena `Config` memang meng-clamp `num_chunks` tapi
+   `Downloader` bisa dibangun dari angka mana pun. Yang juga perlu diuji bukan
+   hasilnya — berkas yang benar bentuknya sama saja apakah segmennya diambil
+   satu per satu atau bertiga — melainkan konkurensinya, jadi server uji belajar
+   menahan jawaban dan melaporkan puncak request yang dilayani bersamaan
+   (`serve_holding` → `TestServer`). Seluruh tes stream yang sudah ada tetap
+   berjalan di jendela 1, jadi artinya tidak berubah walau jalur kodenya sama.
 10. **`#EXT-X-BYTERANGE`** — ✔ dikerjakan di M4 (`0.15.0`), dan separuh
     kekhawatiran di atas ternyata tidak perlu: penanda resume TIDAK butuh
     offset. Setiap segmen tetap menempati satu berkas sendiri di direktori
@@ -985,15 +1004,17 @@ Masih terbuka untuk M4:
 
 **Ketiga kolom sudah dikerjakan** (rilis `0.12.0`, `0.13.0`, `0.14.0`):
 ✔ = selesai, ✏️ = diubah, ➕ = berkas baru, — = tidak tersentuh. Catatan
-penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh dua hal:
-`0.15.0` (`#EXT-X-BYTERANGE`) hanya mengubah `src/stream.rs` dan
+penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh tiga
+hal: `0.15.0` (`#EXT-X-BYTERANGE`) hanya mengubah `src/stream.rs` dan
 `src/download.rs` tanpa berkas baru dan tanpa perubahan protokol; `0.16.0`
 (pemilih kualitas) menambah field `max_bandwidth` di protokol socket dan
 menyentuh `src/{server,app,db,stats,ui,download,stream}.rs`,
 `browser/extension/{popup.js,popup.html,background.js}`, `browser/dlm-host.py`,
 dan keempat berkas tes yang sudah ada (`sniffer_logic_test.js`,
-`extension_logic_test.js`, `dlm_host_test.py`, `mock_dlm_server.py`) — juga
-tanpa berkas baru.
+`extension_logic_test.js`, `dlm_host_test.py`, `mock_dlm_server.py`); `0.17.0`
+(jendela paralel) hanya mengubah `src/download.rs` — produksinya sekaligus
+harness tesnya — karena format berkas di disk, protokol socket, dan browser
+tidak perlu ikut berubah. Ketiganya tanpa berkas baru.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |

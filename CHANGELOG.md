@@ -9,6 +9,54 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.17.0] - 2026-11-28
+
+### Added
+
+- **Segmen HLS diambil lewat jendela paralel** (M4 butir 4d). Sampai 0.16.0
+  segmen diunduh satu per satu, jadi di koneksi yang lambat PER SAMBUNGAN —
+  bukan lambat secara total — sebagian besar waktunya habis untuk bolak-balik
+  request, bukan untuk mengunduh. Lebar jendelanya memakai `num_chunks` dari
+  config (default 4, dibatasi 1..=32): knob "berapa koneksi paralel untuk SATU
+  unduhan" itu sudah ada, sudah di-clamp, dan sudah terdokumentasi, jadi
+  unduhan stream tidak memperkenalkan angka ajaib maupun key config baru.
+- **`segment_window()`**, satu fungsi kecil yang menjamin lebarnya tidak pernah
+  0. Ini bukan hiasan: `buffer_unordered(0)` tidak pernah menghasilkan item
+  sama sekali, jadi jendela nol bukan "satu segmen pada satu waktu" melainkan
+  unduhan yang menggantung selamanya tanpa error apa pun. `Config` sudah
+  meng-clamp `num_chunks`, tapi `Downloader` bisa dibangun dari angka mana pun.
+
+Yang dijaga supaya paralel tidak mengubah HASILnya, masing-masing dengan
+tesnya sendiri:
+
+- Urutan penggabungan adalah urutan PLAYLIST, bukan urutan selesai. Nama part
+  file diturunkan dari indeks segmen, jadi tidak mungkin ada dua penulis untuk
+  satu berkas, dan `merge_segments` membaca menurut `plan`.
+- `RateLimiter` tetap global: batas bandwidth pilihan user adalah satu angka
+  untuk seluruh jendela, bukan dikalikan per segmen. Menaikkan `num_chunks`
+  mempercepat unduhan, bukan melewati batasnya.
+- Pause di tengah jendela menjatuhkan segmen yang sedang terbang. Part file-nya
+  tertinggal dan TIDAK di-rename, jadi resume mengulang segmen itu dari awal —
+  segmen setengah jadi tidak pernah terlihat lengkap.
+- Satu segmen yang gagal membatalkan seluruh unduhan, karena video yang bolong
+  di tengah lebih merusak daripada tidak ada video dan ukurannya tidak
+  mengkhianati. Pesan errornya tetap menyebut nomor di playlist walau yang
+  kembali lebih dulu ke loop adalah kegagalan itu.
+- Resume menyaring segmen yang sudah utuh SEBELUM jendela dibuka, jadi segmen
+  dari sesi sebelumnya tidak ikut diminta ulang.
+
+Tes: 6 tes Rust baru sehingga 196. Yang membuktikan "paralel" bukan berkas
+hasilnya — berkas yang benar bentuknya sama saja apakah segmennya diambil satu
+per satu atau bertiga — melainkan server uji, yang sekarang bisa menahan
+jawaban dan melaporkan puncak request yang dilayani bersamaan beserta urutan
+pelepasannya (`serve_holding` → `TestServer`). Pembatalan di tengah jendela
+tidak mengandalkan tidur sekian milidetik: token-nya dikirim sesudah puncak
+in-flight benar-benar mencapai lebar jendelanya, jadi tesnya tidak gagal di
+mesin lambat dan tidak lulus tanpa menguji apa pun di mesin cepat. Seluruh tes
+stream yang sudah ada tetap berjalan di jendela 1 lewat `run_download`, jadi
+artinya tidak berubah walau jalur kodenya sekarang sama; tes jendela lebar
+memanggil `run_download_window`.
+
 ## [0.16.0] - 2026-11-28
 
 ### Added

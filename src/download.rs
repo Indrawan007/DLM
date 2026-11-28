@@ -1154,13 +1154,23 @@ impl Downloader {
         // Resume: segmen yang berkasnya sudah ada (tanpa akhiran `.part`) tidak
         // diunduh ulang. Byte-nya dihitung lebih dulu supaya progress di TUI
         // langsung benar, bukan mulai dari nol lalu melompat.
+        //
+        // Satu lintasan yang sama sekaligus menyusun daftar segmen yang masih
+        // harus diambil, lengkap dengan `position`-nya di dalam `plan` (init
+        // segment ikut terhitung). Nomor itulah yang disebut pesan error, jadi
+        // nomornya tidak boleh bergeser walau pengambilannya tidak berurutan.
         let mut state = StreamState::new(plan.len());
-        for (name, _, _) in &plan {
-            let size = file_size(&work_dir.join(name)).await;
+        let mut todo: Vec<(usize, &str, PathBuf, Option<stream::ByteRange>)> =
+            Vec::with_capacity(plan.len());
+        for (position, (name, url, byte_range)) in plan.iter().enumerate() {
+            let destination = work_dir.join(name);
+            let size = file_size(&destination).await;
             if size > 0 {
                 state.bytes += size;
                 state.done += 1;
+                continue;
             }
+            todo.push((position, *url, destination, *byte_range));
         }
         if state.done > 0 {
             crate::diag::log(format!(
@@ -1170,38 +1180,70 @@ impl Downloader {
         }
         state.report(&tx, &tid, true).await;
 
-        for (position, (name, url, byte_range)) in plan.iter().enumerate() {
-            if cancel.is_cancelled() {
-                tx.send(DownloadEvent::Paused {
-                    task_id: tid.clone(),
+        // Jendela paralel. Paralel aman di sini karena tiga hal yang sudah
+        // benar lebih dulu: nama part file diturunkan dari INDEKS segmen
+        // (`segment_name`), jadi tidak mungkin ada dua penulis untuk satu
+        // berkas, dan rename baru terjadi sesudah isinya utuh; penggabungan
+        // membaca berkas menurut URUTAN `plan`, bukan urutan selesai; dan
+        // `RateLimiter`-nya global — batas bandwidth pilihan user tetap satu
+        // angka untuk seluruh jendela, bukan dikalikan per segmen.
+        let window = segment_window(self.num_chunks);
+        // Diikat lebih dulu: blok `async move` menangkap dengan memindahkan,
+        // sementara token yang sama masih dibutuhkan `select!` di bawah.
+        let token = &cancel;
+        // Di-`Box::pin` supaya `next()` di bawah selalu bisa dipakai: stream
+        // hasil `buffer_unordered` tidak dijamin `Unpin`, dan `StreamExt::next`
+        // menuntutnya.
+        let mut results = Box::pin(
+            futures_util::stream::iter(todo.into_iter())
+                .map(|(position, url, destination, byte_range)| async move {
+                    self
+                        .fetch_segment(url, byte_range, &destination, info, token)
+                        .await
+                        .with_context(|| format!("segmen ke-{} gagal", position + 1))
                 })
-                .await
-                .ok();
-                return Ok(());
-            }
-            let destination = work_dir.join(name);
-            if file_size(&destination).await > 0 {
-                continue;
-            }
-            let outcome = self
-                .fetch_segment(url, *byte_range, &destination, info, &cancel)
-                .await
-                .with_context(|| format!("segmen ke-{} gagal", position + 1))?;
-            match outcome {
+                .buffer_unordered(window),
+        );
+
+        // Segmen selesai dalam urutan apa pun, tapi yang dihitung di sini hanya
+        // "satu lagi selesai" — `state` tetap satu pemilik dan tidak perlu
+        // dikunci. `results.next()` menghasilkan `None` untuk dua hal berbeda
+        // (stream habis, atau token berbunyi lebih dulu), dan yang
+        // membedakannya adalah apakah seluruh segmen sudah masuk.
+        let mut dibatalkan = false;
+        while !dibatalkan {
+            let berikutnya = tokio::select! {
+                _ = cancel.cancelled() => None,
+                item = results.next() => item,
+            };
+            let Some(outcome) = berikutnya else {
+                dibatalkan = state.done < state.total;
+                break;
+            };
+            match outcome? {
                 SegmentOutcome::Complete(bytes) => {
                     state.bytes += bytes;
                     state.done += 1;
                 }
-                SegmentOutcome::Cancelled => {
-                    tx.send(DownloadEvent::Paused {
-                        task_id: tid.clone(),
-                    })
-                    .await
-                    .ok();
-                    return Ok(());
-                }
+                // Segmen ini melihat token di tengah body, sedikit lebih dulu
+                // daripada `select!` di atas. Akhir ceritanya sama.
+                SegmentOutcome::Cancelled => dibatalkan = true,
             }
-            state.report(&tx, &tid, false).await;
+            if !dibatalkan {
+                state.report(&tx, &tid, false).await;
+            }
+        }
+        if dibatalkan {
+            // Keluar dari loop menjatuhkan stream beserta seluruh segmen yang
+            // sedang terbang. Part file-nya tetap di disk dan TIDAK di-rename,
+            // jadi resume tidak pernah menganggap segmen setengah jadi sebagai
+            // segmen lengkap.
+            tx.send(DownloadEvent::Paused {
+                task_id: tid.clone(),
+            })
+            .await
+            .ok();
+            return Ok(());
         }
 
         tx.send(DownloadEvent::Merging {
@@ -1878,6 +1920,21 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Lebar jendela unduhan segmen: berapa segmen diambil pada satu waktu.
+///
+/// Memakai `num_chunks` dari config — knob "berapa koneksi paralel untuk SATU
+/// unduhan" yang sudah ada, sudah di-clamp `1..=32`, dan sudah terdokumentasi di
+/// README — supaya unduhan stream tidak memperkenalkan angka ajaibnya sendiri
+/// maupun key config baru untuk hal yang sama.
+///
+/// `.max(1)` di sini bukan hiasan: `buffer_unordered(0)` tidak pernah
+/// menghasilkan item sama sekali, jadi jendela nol bukan "satu per satu"
+/// melainkan unduhan yang menggantung selamanya tanpa error. `Config` sudah
+/// meng-clamp nilainya, tapi `Downloader` bisa dibangun dari angka mana pun.
+fn segment_window(num_chunks: usize) -> usize {
+    num_chunks.max(1)
+}
+
 /// Direktori kerja segmen untuk satu unduhan stream.
 ///
 /// Diturunkan dari nama berkas tujuan (bukan dari task id) supaya
@@ -2428,8 +2485,8 @@ mod tests {
         apply_filename_hint, chunk_plan, content_disposition_filename, extract_filename,
         is_retryable_status, is_transient_error, parse_content_range_start,
         parse_content_range_total, parse_unsatisfied_content_range, refill_and_spend,
-        sanitize_filename, supports_ranges, transient, Cookie, FileInfo, FilenameHint, RateLimiter,
-        BURST_SECS,
+        sanitize_filename, segment_window, supports_ranges, transient, Cookie, FileInfo,
+        FilenameHint, RateLimiter, BURST_SECS,
     };
 
     #[test]
@@ -3071,16 +3128,31 @@ mod tests {
     /// ada yang membacanya — di aplikasi sungguhan yang membaca adalah event
     /// loop `app.rs`. Direktori sengaja TIDAK dibuat di sini: test resume perlu
     /// menyiapkan isinya lebih dulu.
+    ///
+    /// Jendela segmennya 1, jadi seluruh tes yang memakai helper ini menguji
+    /// jalur "satu segmen pada satu waktu" walau jalur kodenya sekarang bisa
+    /// paralel; tes jendela lebar memanggil [`run_download_window`].
     async fn run_download(
         info: &FileInfo,
         dir: &std::path::Path,
         cancel: tokio_util::sync::CancellationToken,
     ) -> (anyhow::Result<()>, Vec<super::DownloadEvent>) {
+        run_download_window(info, dir, cancel, 1).await
+    }
+
+    /// Sama seperti [`run_download`] tetapi memilih lebar jendela segmen, yaitu
+    /// `num_chunks` yang dilihat `Downloader`.
+    async fn run_download_window(
+        info: &FileInfo,
+        dir: &std::path::Path,
+        cancel: tokio_util::sync::CancellationToken,
+        window: usize,
+    ) -> (anyhow::Result<()>, Vec<super::DownloadEvent>) {
         let worker_dir = dir.to_path_buf();
         let owned = info.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
-        let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        let downloader = super::Downloader::new(window, limiter, "dlm-uji").unwrap();
         let handle = tokio::spawn(async move {
             downloader
                 .download(&owned, &worker_dir, "t1", tx, cancel)
@@ -3093,6 +3165,21 @@ mod tests {
         }
         let result = handle.await.expect("worker stream tidak boleh panic");
         (result, events)
+    }
+
+    /// Pegangan ke server uji: alamatnya, plus dua hal yang bisa diamati dari
+    /// luar.
+    ///
+    /// `serve_with` hanya butuh alamatnya. Tes jalur paralel butuh keduanya,
+    /// karena "diunduh bersamaan" tidak terlihat dari berkas hasilnya: berkas
+    /// yang benar bisa datang dari unduhan sekuensial maupun paralel.
+    struct TestServer {
+        base: String,
+        /// Jumlah request yang dilayani bersamaan, tertinggi yang pernah
+        /// terlihat.
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Path yang jawabannya sudah dilepas, dalam urutan pelepasan.
+        finished: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     /// Server HTTP/1.1 minimal di 127.0.0.1 untuk menguji jalur stream.
@@ -3122,18 +3209,49 @@ mod tests {
     /// Server yang mengabaikan Range itu ada di dunia nyata, dan untuk playlist
     /// `#EXT-X-BYTERANGE` jawabannya (200 berisi seluruh berkas) harus ditolak —
     /// bukan disimpan sebagai satu segmen.
-    async fn serve_with(routes: Vec<(String, String, Vec<u8>)>, honor_range: bool) -> String {
+    ///
+    /// `hold` menahan setiap jawaban menurut path-nya. Jeda itulah yang membuat
+    /// tes bisa membedakan unduhan sekuensial dari yang paralel: tanpa jeda dua
+    /// request di loopback hampir tidak pernah tumpang tindih, jadi puncak
+    /// in-flight selalu 1 walau jendelanya lebar.
+    ///
+    /// Mengembalikan [`TestServer`]: alamatnya di `base`, misalnya
+    /// `http://127.0.0.1:39211`.
+    async fn serve_holding<F>(
+        routes: Vec<(String, String, Vec<u8>)>,
+        honor_range: bool,
+        hold: F,
+    ) -> TestServer
+    where
+        // `Copy` karena tiap koneksi di-spawn sebagai task sendiri dan
+        // memerlukannya; `Send + 'static` karena `tokio::spawn` menuntutnya.
+        F: Fn(&str) -> std::time::Duration + Copy + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Di-clone lebih dulu: loop accept di bawah menangkap Arc-nya dengan
+        // memindahkan, padahal dua di antaranya harus ikut dikembalikan.
+        let peak_out = peak.clone();
+        let finished_out = finished.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
                 let routes = routes.clone();
+                let hold_this = hold;
+                let in_flight = in_flight.clone();
+                let peak = peak.clone();
+                let finished = finished.clone();
                 tokio::spawn(async move {
+                    let berjalan = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(berjalan, Ordering::SeqCst);
                     let mut buffer = [0u8; 8192];
                     let read = socket.read(&mut buffer).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
@@ -3179,6 +3297,16 @@ mod tests {
                         }
                         None => ("404 Not Found", "text/plain", [].as_slice(), None),
                     };
+                    let jeda = hold_this(path);
+                    if !jeda.is_zero() {
+                        tokio::time::sleep(jeda).await;
+                    }
+                    // Dicatat dan dilepas SEBELUM body ditulis: begitu body
+                    // sampai, klien bebas memulai segmen berikutnya, dan
+                    // pencacah yang belum turun akan memperlihatkan puncak
+                    // "jendela + 1" yang sebenarnya tidak pernah terjadi.
+                    finished.lock().unwrap().push(path.to_string());
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
                     let mut head = format!("HTTP/1.1 {status}\r\n");
                     head.push_str(&format!("Content-Type: {content_type}\r\n"));
                     head.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -3194,12 +3322,54 @@ mod tests {
                 });
             }
         });
-        base
+        TestServer {
+            base,
+            peak: peak_out,
+            finished: finished_out,
+        }
+    }
+
+    /// Bentuk yang dipakai hampir semua tes: menjawab tanpa jeda dan hanya
+    /// mengembalikan alamatnya.
+    async fn serve_with(routes: Vec<(String, String, Vec<u8>)>, honor_range: bool) -> String {
+        serve_holding(routes, honor_range, |_| std::time::Duration::ZERO)
+            .await
+            .base
     }
 
     /// Satu rute server uji: path, Content-Type, dan body.
     fn route(path: &str, content_type: &str, body: &[u8]) -> (String, String, Vec<u8>) {
         (path.to_string(), content_type.to_string(), body.to_vec())
+    }
+
+    /// Playlist VOD dengan `n` segmen bernama `s0.ts` sampai `s<n-1>.ts`.
+    ///
+    /// Tes jendela paralel butuh segmen lebih banyak daripada jendelanya,
+    /// supaya "beberapa sekaligus" bisa dibedakan dari "satu per satu".
+    fn playlist_of(n: usize) -> String {
+        let mut text = String::from("#EXTM3U\n");
+        text.push_str("#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        for index in 0..n {
+            text.push_str(&format!("#EXTINF:6.0,\ns{index}.ts\n"));
+        }
+        text.push_str("#EXT-X-ENDLIST\n");
+        text
+    }
+
+    /// `hold` untuk [`serve_holding`]: tahan jawaban segmen selama `ms`, jawab
+    /// manifest seketika.
+    ///
+    /// Manifest dilewatkan karena probe dan pembacaan ulang playlist terjadi
+    /// SEBELUM segmen pertama diminta: menahannya hanya memperlambat tes dan
+    /// menggeser saat pembatalan relatif terhadap segmen yang sedang terbang.
+    fn hold_segments(ms: u64) -> impl Fn(&str) -> std::time::Duration + Copy + Send + 'static {
+        move |path| {
+            if path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(ms)
+            }
+        }
     }
 
     /// Header `Range: bytes=<awal>-<akhir>` → pasangan inklusif, dipotong ke
@@ -3507,6 +3677,253 @@ vod.m3u8
         });
         assert_eq!(first_report, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── jendela unduhan paralel per segmen (M4 butir 4d) ──
+
+    #[tokio::test]
+    async fn segments_are_fetched_in_parallel_up_to_the_window() {
+        // Enam segmen dengan jendela tiga. Yang dibuktikan di sini bukan
+        // hasilnya — berkas yang isinya benar bisa datang dari unduhan
+        // sekuensial maupun paralel — melainkan bahwa server benar-benar
+        // melayani beberapa segmen sekaligus, dan tidak pernah lebih banyak
+        // daripada jendelanya.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(6).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AA"),
+            route("/p/s1.ts", "video/mp2t", b"BBBB"),
+            route("/p/s2.ts", "video/mp2t", b"CC"),
+            route("/p/s3.ts", "video/mp2t", b"DDDDDD"),
+            route("/p/s4.ts", "video/mp2t", b"EE"),
+            route("/p/s5.ts", "video/mp2t", b"FFFF"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(40)).await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("paralel");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("stream dengan jendela paralel berhasil");
+
+        // Isi berkas mengikuti urutan playlist, walau segmen mana pun bisa
+        // selesai lebih dulu. Ukuran saja tidak cukup: susunan yang terbalik
+        // berukuran sama persis.
+        let output = dir.join(&info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AABBBBCCDDDDDDEEFFFF");
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Completed { .. }),
+            "event terakhir: {last:?}"
+        );
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak >= 2,
+            "segmen masih diambil satu per satu: puncak {peak}"
+        );
+        assert!(peak <= 3, "jendela dilewati: puncak {peak}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_completion_still_merges_in_playlist_order() {
+        // Jendela empat untuk empat segmen, dan segmen PERTAMA dilepas paling
+        // akhir (150 ms versus 10 ms). Menggabungkan menurut urutan selesai
+        // adalah godaan yang wajar begitu unduhannya paralel, dan hasilnya
+        // video yang rusak dengan ukuran berkas yang terlihat benar.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(4).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AAAA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s2.ts", "video/mp2t", b"CCCC"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+        ];
+        let server = serve_holding(routes, false, |path| {
+            if path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else if path.ends_with("s0.ts") {
+                std::time::Duration::from_millis(150)
+            } else {
+                std::time::Duration::from_millis(10)
+            }
+        })
+        .await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("acak");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        result.expect("stream dengan jendela empat berhasil");
+
+        // Urutan pelepasan diklaim lebih dulu, supaya tes ini tidak lulus
+        // diam-diam di mesin yang kebetulan menyelesaikan segmen berurutan.
+        let selesai = server.finished.lock().unwrap().clone();
+        let segmen: Vec<&str> = selesai
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with(".ts"))
+            .collect();
+        assert_eq!(segmen.len(), 4, "yang dilayani: {selesai:?}");
+        assert_eq!(segmen[3], "/p/s0.ts", "harus lepas terakhir: {selesai:?}");
+
+        let output = dir.join(&info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBCCCCDD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_window_drops_the_segments_in_flight() {
+        // Enam segmen, jendela tiga, setiap segmen ditahan 500 ms. Token
+        // dibatalkan sesudah puncak in-flight mencapai tiga, jadi yang diuji
+        // benar-benar "tiga segmen sedang terbang lalu user menjeda" — bukan
+        // tidur 100 ms lalu berharap mesinnya cukup cepat.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(6).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s2.ts", "video/mp2t", b"CC"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+            route("/p/s4.ts", "video/mp2t", b"EE"),
+            route("/p/s5.ts", "video/mp2t", b"FF"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(500)).await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("batal-jendela");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let pemantau = cancel.clone();
+        let puncak = server.peak.clone();
+        tokio::spawn(async move {
+            for _ in 0..2000 {
+                if puncak.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            pemantau.cancel();
+        });
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("pembatalan bukan kegagalan");
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak >= 3, "jendela tidak pernah penuh: puncak {peak}");
+
+        let last = events.last().expect("ada event");
+        assert!(
+            matches!(last, super::DownloadEvent::Paused { .. }),
+            "event terakhir: {last:?}"
+        );
+        // Tidak ada berkas final, dan tidak ada segmen yang ditandai lengkap:
+        // rename baru terjadi sesudah seluruh byte masuk dan di-fsync. Part
+        // file yang tertinggal itulah penanda resume.
+        let output = dir.join(&info.filename);
+        assert!(!output.exists(), "tidak boleh ada berkas final");
+        let work = super::stream_work_dir(&output);
+        assert!(work.exists(), "direktori kerja dibiarkan untuk resume");
+        let lengkap = std::fs::read_dir(&work)
+            .expect("direktori kerja terbaca")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| !name.to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(lengkap, 0, "segmen setengah jadi terlihat lengkap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_failed_segment_aborts_the_whole_window() {
+        // Empat segmen dengan jendela empat. Segmen ke-3 tidak punya rute (404
+        // permanen, dijawab seketika) sementara tiga lainnya ditahan 300 ms,
+        // jadi kegagalannya datang saat tiga segmen lain masih terbang.
+        // Seluruh unduhan harus berhenti: video yang bolong di tengah lebih
+        // merusak daripada tidak ada video, dan ukurannya tidak mengkhianati.
+        let routes = vec![
+            route("/p/index.m3u8", PLAYLIST_TYPE, playlist_of(4).as_bytes()),
+            route("/p/s0.ts", "video/mp2t", b"AAAA"),
+            route("/p/s1.ts", "video/mp2t", b"BB"),
+            route("/p/s3.ts", "video/mp2t", b"DD"),
+            // /p/s2.ts sengaja tidak ada.
+        ];
+        let server = serve_holding(routes, false, |path| {
+            if path.ends_with("s2.ts") || path.ends_with(".m3u8") {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(300)
+            }
+        })
+        .await;
+        let info = probe_url(&format!("{}/p/index.m3u8", server.base)).await;
+        let dir = work_dir_for_test("gagal-jendela");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        let error = result.expect_err("segmen yang mati harus menggagalkan unduhan");
+        let message = format!("{error:#}");
+        assert!(message.contains("404"), "{message}");
+        // Nomornya tetap nomor di PLAYLIST, walau yang kembali lebih dulu ke
+        // loop adalah kegagalan itu dan bukan segmen pertama.
+        assert!(message.contains("segmen ke-3"), "{message}");
+        assert!(!is_transient_error(&error), "404 tidak di-retry: {message}");
+        assert!(!dir.join(&info.filename).exists(), "tanpa berkas final");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_stream_skips_existing_segments_in_parallel_too() {
+        // Resume dan jendela paralel bertemu di satu tempat yang mudah salah:
+        // daftar segmen yang harus diambil disusun SEKALI, sebelum jendelanya
+        // dibuka. Kalau segmen yang sudah utuh ikut masuk daftar, ia diunduh
+        // ulang dan puncak in-flight-nya bertambah satu.
+        let dir = work_dir_for_test("resume-paralel");
+        let output_path = dir.join("index.ts");
+        let work_dir = super::stream_work_dir(&output_path);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("seg-00000"), b"AAAA").unwrap();
+        std::fs::write(work_dir.join("seg-00001.part"), b"BB").unwrap();
+
+        // Server sengaja menjawab seg0 dengan isi BERBEDA: kalau "XXXX" ikut
+        // tergabung, berarti segmen yang sudah ada diunduh ulang.
+        let routes = vec![
+            route("/vod/index.m3u8", PLAYLIST_TYPE, VOD_PLAYLIST.as_bytes()),
+            route("/vod/seg0.ts", "video/mp2t", b"XXXX"),
+            route("/vod/seg1.ts", "video/mp2t", b"BBBBBB"),
+            route("/vod/seg2.ts", "video/mp2t", b"CC"),
+        ];
+        let server = serve_holding(routes, false, hold_segments(120)).await;
+        let mut info = probed("index.ts", false, false);
+        info.url = format!("{}/vod/index.m3u8", server.base);
+        let playlist_url = info.url.clone();
+        info.manifest = Some(crate::stream::ManifestSummary::from_media(
+            &media_playlist(3, false),
+            &playlist_url,
+            false,
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download_window(&info, &dir, cancel, 3).await;
+        result.expect("resume dengan jendela paralel berhasil");
+
+        assert_eq!(
+            std::fs::read(dir.join("index.ts")).unwrap(),
+            b"AAAABBBBBBCC",
+            "segmen dari sesi sebelumnya dipakai apa adanya"
+        );
+        // Hanya dua segmen yang kurang, jadi puncaknya dua. Tiga berarti
+        // segmen yang sudah utuh di disk ikut diminta ulang.
+        let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(peak, 2, "segmen yang sudah ada diminta ulang");
+        let first_report = events.iter().find_map(|event| match event {
+            super::DownloadEvent::StreamProgress { segments_done, .. } => Some(*segments_done),
+            _ => None,
+        });
+        assert_eq!(first_report, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_segment_window_is_never_zero() {
+        // `buffer_unordered(0)` tidak pernah menghasilkan item sama sekali,
+        // jadi jendela nol bukan "satu segmen pada satu waktu" melainkan
+        // unduhan yang menggantung selamanya tanpa error apa pun. `Config`
+        // sudah meng-clamp `num_chunks`, tapi `Downloader` bisa dibangun dari
+        // angka mana pun — termasuk oleh tes.
+        assert_eq!(segment_window(0), 1);
+        assert_eq!(segment_window(1), 1);
+        assert_eq!(segment_window(4), 4);
+        assert_eq!(segment_window(32), 32);
     }
 
     #[tokio::test]
