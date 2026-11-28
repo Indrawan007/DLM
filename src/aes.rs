@@ -520,12 +520,14 @@ mod tests {
         // 9·x harus sama dengan xtime(xtime(xtime(x))) ^ x, dan 9·1 = 9.
         assert_eq!(MUL9[1], 9);
         assert_eq!(MUL9[0], 0);
-        for index in 0..256usize {
+        // Tabelnya dibaca lewat iterator, bukan `for index in 0..256` yang
+        // lalu dipakai mengindeks `MUL9` lagi — `enumerate` memberi keduanya.
+        for (index, &nine) in MUL9.iter().enumerate() {
             let value = index as u8;
             let two = xtime(value);
             let four = xtime(two);
             let eight = xtime(four);
-            assert_eq!(MUL9[index], eight ^ value, "9·{value}");
+            assert_eq!(nine, eight ^ value, "9·{value}");
         }
         // Sifat lapangan yang harus tetap berlaku: a·1 = a dan a·0 = 0.
         for index in 0..256usize {
