@@ -5122,6 +5122,14 @@ s0.ts
             !message.contains("padding"),
             "gejalanya bukan di segmen: {message}"
         );
+        // Kalimat ini hanya bisa datang dari pagar yang ditegakkan sambil body
+        // diterima. Tanpanya tes ini tetap lolos kalau `Content-Length` entah
+        // bagaimana terbaca dan cabang LAMA yang menolak — artinya cabang barunya
+        // tidak terbukti pernah bekerja.
+        assert!(
+            message.contains("masih berlanjut"),
+            "yang menolak harus pagar streaming: {message}"
+        );
         let _ = std::fs::remove_dir_all(&uji.dir);
     }
 
@@ -5188,11 +5196,13 @@ s0.ts
             0,
             "segmen tidak diminta"
         );
+        // Event TERAKHIR, bukan sekadar "ada": sesudah `Paused` tidak boleh ada
+        // apa pun lagi, dan bentuk assertion-nya sama dengan dua tes
+        // pembatalan di jalur jendela paralel.
+        let last = events.last().expect("ada event");
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, super::DownloadEvent::Paused { .. })),
-            "task-nya Paused, bukan gagal"
+            matches!(last, super::DownloadEvent::Paused { .. }),
+            "task-nya Paused, bukan gagal: {last:?}"
         );
         // Tidak ada yang digabung dan tidak ada part file yang di-rename:
         // resume nanti mulai dari nol untuk playlist ini, dan itu benar.
