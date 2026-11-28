@@ -1048,17 +1048,20 @@ video.m3u8
             text.push_str("#EXTINF:1,\n");
             text.push_str(&format!("s{index}.ts\n"));
         }
-        let error = parse_playlist(&text, "https://cdn.test/i.m3u8")
-            .expect_err("playlist terlalu panjang");
+        let error =
+            parse_playlist(&text, "https://cdn.test/i.m3u8").expect_err("playlist terlalu panjang");
         assert!(error.to_string().contains("segmen"), "{error}");
     }
 
     #[test]
     fn relative_urls_resolve_against_the_final_manifest_url() {
         // Sesudah redirect, URI relatif harus diselesaikan terhadap URL final —
-        // bukan terhadap URL asal yang bisa berada di host lain.
+        // bukan terhadap URL asal yang bisa berada di host lain. Tiga bentuk URI
+        // diuji sekaligus karena ketiganya muncul di playlist sungguhan: relatif
+        // terhadap DIREKTORI manifest, mutlak dari root host, dan relatif biasa.
+        // Query string URL final dibuang dalam ketiga kasus.
         let playlist = match parse_playlist(
-            "#EXTM3U\n#EXTINF:2,\n../seg/a.ts\n",
+            "#EXTM3U\n#EXTINF:2,\n../seg/a.ts\n#EXTINF:2,\n/mutlak/b.ts\n#EXTINF:2,\nc.ts\n",
             "https://cdn.test/hls/vod/index.m3u8?token=abc",
         )
         .expect("playlist sah")
@@ -1066,7 +1069,11 @@ video.m3u8
             Playlist::Media(playlist) => playlist,
             Playlist::Master(_) => panic!("diharapkan media playlist"),
         };
-        assert_eq!(playlist.segments[0].url, "https://cdn.test/seg/a.ts");
+        let segmen = &playlist.segments;
+        assert_eq!(segmen.len(), 3);
+        assert_eq!(segmen[0].url, "https://cdn.test/hls/seg/a.ts");
+        assert_eq!(segmen[1].url, "https://cdn.test/mutlak/b.ts");
+        assert_eq!(segmen[2].url, "https://cdn.test/hls/vod/c.ts");
     }
 
     #[test]

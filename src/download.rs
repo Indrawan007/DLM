@@ -3021,7 +3021,16 @@ mod tests {
                     let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
                     let mut fields = request.split_whitespace();
                     let method = fields.next().unwrap_or("GET").to_string();
-                    let path = fields.next().unwrap_or("/").to_string();
+                    let target = fields.next().unwrap_or("/").to_string();
+                    // Query string bukan bagian dari path. Server sungguhan
+                    // mencocokkan path lebih dulu, dan tes pengenalan manifest
+                    // justru memakai URL bertoken (`/manifest?token=abc`) —
+                    // tanpa pemotongan ini rute tidak pernah cocok dan server
+                    // uji membalas 404 untuk request yang sebenarnya sah.
+                    let path = match target.split_once('?') {
+                        Some((path, _)) => path,
+                        None => target.as_str(),
+                    };
                     let hit = routes.iter().find(|(route, _, _)| *route == path);
                     let (status, content_type, body) = match hit {
                         Some((_, content_type, body)) => {
@@ -3178,7 +3187,11 @@ seg2.ts
             .iter()
             .filter(|event| matches!(event, super::DownloadEvent::ChunkProgress { .. }))
             .count();
-        assert_eq!(progress, 4, "laporan awal + satu per segmen: {events:?}");
+        // Lima, bukan empat: laporan awal sebelum segmen pertama diambil, satu
+        // per segmen, lalu laporan akhir sesudah penggabungan. app.rs memakai
+        // ChunkProgress untuk memperbarui `downloaded`, jadi laporan akhir itulah
+        // yang membuat ukuran di TUI sama dengan berkas di disk.
+        assert_eq!(progress, 5, "awal + 3 segmen + akhir: {events:?}");
         // Laporan terakhir harus memakai ukuran PASTI hasil penggabungan, bukan
         // perkiraan: angka inilah yang ditampilkan sebagai ukuran berkas.
         let final_report = events.iter().rev().find_map(|event| match event {
@@ -3326,7 +3339,11 @@ frag1.m4s
         ];
         let (info, result, dir, _) = probe_and_download(routes, "/vod/index.m3u8", "hilang").await;
         let error = result.expect_err("segmen hilang harus gagal");
-        let message = error.to_string();
+        // Worker mengirim `format!("{error:#}")` ke app.rs, jadi rantai penuhlah
+        // yang dilihat user: konteks posisi segmen DAN penyebabnya. Menguji
+        // `to_string()` saja berarti menguji kalimat yang tidak pernah
+        // ditampilkan ke siapa pun.
+        let message = format!("{error:#}");
         assert!(message.contains("404"), "{message}");
         assert!(message.contains("segmen ke-2"), "{message}");
         // 404 permanen: tidak boleh di-retry diam-diam sampai tiga kali.
