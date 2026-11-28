@@ -1197,8 +1197,7 @@ impl Downloader {
         let mut results = Box::pin(
             futures_util::stream::iter(todo.into_iter())
                 .map(|(position, url, destination, byte_range)| async move {
-                    self
-                        .fetch_segment(url, byte_range, &destination, info, token)
+                    self.fetch_segment(url, byte_range, &destination, info, token)
                         .await
                         .with_context(|| format!("segmen ke-{} gagal", position + 1))
                 })
