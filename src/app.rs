@@ -605,7 +605,12 @@ impl App {
             let cookie = cookie.as_ref();
             match dl.probe(&url, referer, cookie, hint, max_bandwidth).await {
                 Ok(info) => {
-                    tx.send(DownloadEvent::Probed { task_id, info }).await.ok();
+                    tx.send(DownloadEvent::Probed {
+                        task_id,
+                        info: Box::new(info),
+                    })
+                    .await
+                    .ok();
                 }
                 Err(e) => {
                     tx.send(DownloadEvent::ProbeFailed {
@@ -1258,6 +1263,7 @@ impl App {
     fn handle_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Probed { task_id, info } => {
+                let info = *info;
                 if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
                     // Nama dari server atau query URL didahulukan.
                     // Jika tidak tersedia, pertahankan nama yang sudah ada saat retry.

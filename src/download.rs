@@ -269,9 +269,17 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
+    /// Hasil probe satu URL.
+    ///
+    /// [`FileInfo`] dibungkus `Box`. Event ini lewat di channel yang sama
+    /// dengan `ChunkProgress` dan `StreamProgress` yang dikirim berpuluh kali
+    /// per detik; tanpa `Box` setiap event kecil itu ikut memindahkan seluruh
+    /// isi `FileInfo` (URL, nama berkas, ringkasan manifest) bersamanya. Sejak
+    /// 0.16.0 `FileInfo` memuat label kualitas terpilih, dan clippy menolak
+    /// perbedaan ukuran antar-variant sebesar itu.
     Probed {
         task_id: String,
-        info: FileInfo,
+        info: Box<FileInfo>,
     },
     ProbeFailed {
         task_id: String,
