@@ -2167,6 +2167,12 @@ struct PendingSegment {
 
 /// Kunci satu posisi di `plan` sebagaimana tertulis di playlist, sebelum URI-nya
 /// benar-benar diunduh.
+///
+/// `Debug` diturunkan karena tes menolak hasil yang salah lewat `expect_err`
+/// atas `Result<Option<SegmentKey>>`, dan `expect_err` menuntut sisi `Ok` bisa
+/// dicetak. Yang ikut tercetak hanya URI dan IV — byte kuncinya sendiri tidak
+/// pernah disimpan di struct ini, jadi tidak ada rahasia yang bocor ke log tes.
+#[derive(Debug)]
 struct SegmentKey {
     uri: String,
     iv: [u8; aes::BLOCK_SIZE],
@@ -2249,9 +2255,10 @@ impl SegmentDecryptor {
         // tidak ada yang tahu berapa byte dari blok itu yang plaintext asli.
         let ditahan = self.carry.len().saturating_sub(aes::BLOCK_SIZE);
         let whole = ditahan - ditahan % aes::BLOCK_SIZE;
-        for chunk in self.carry[..whole].chunks_exact(aes::BLOCK_SIZE) {
-            let block: [u8; aes::BLOCK_SIZE] = chunk.try_into().expect("16 byte");
-            let plain = self.aes.cbc_decrypt_block(&block, &mut self.iv);
+        // `whole` kelipatan 16, jadi ekor yang dikembalikan `as_chunks` di sini
+        // selalu kosong: tidak ada ciphertext yang terlewat tanpa kabar.
+        for block in self.carry[..whole].as_chunks::<{ aes::BLOCK_SIZE }>().0 {
+            let plain = self.aes.cbc_decrypt_block(block, &mut self.iv);
             out.extend_from_slice(&plain);
         }
         self.carry.drain(..whole);
@@ -4750,7 +4757,9 @@ s0.ts
         // Nomor urutnya 0, tapi IV yang tertulis menyebut 9 — yang tertulis yang
         // menang. Situs memakai IV eksplisit justru supaya segmen bisa diambil
         // tidak berurutan tanpa mengubah hasil dekripsi.
-        let request = segment_key(Some(&tertulis), Some(0)).expect("IV eksplisit sah");
+        let request = segment_key(Some(&tertulis), Some(0))
+            .expect("IV eksplisit sah")
+            .expect("segmen terenkripsi pasti punya kunci");
         assert_eq!(request.uri, uri);
         assert_eq!(request.iv, crate::stream::sequence_iv(9));
 
@@ -4758,7 +4767,9 @@ s0.ts
             uri: uri.into(),
             iv: None,
         };
-        let request = segment_key(Some(&tanpa_iv), Some(5)).expect("IV dari nomor urut");
+        let request = segment_key(Some(&tanpa_iv), Some(5))
+            .expect("IV dari nomor urut")
+            .expect("segmen terenkripsi pasti punya kunci");
         assert_eq!(request.uri, uri);
         assert_eq!(request.iv, crate::stream::sequence_iv(5));
 
@@ -4830,7 +4841,9 @@ s0.ts
         let mut decryptor = SegmentDecryptor::new(cipher);
         let mut out: Vec<u8> = Vec::new();
         decryptor.push(&hex(E0_CT)[..20], &mut out);
-        let error = decryptor.finish(&mut out).expect_err("20 byte bukan kelipatan 16");
+        let error = decryptor
+            .finish(&mut out)
+            .expect_err("20 byte bukan kelipatan 16");
         assert!(error.to_string().contains("kelipatan 16"), "{error}");
         assert!(!is_transient_error(&error), "bukan gangguan jaringan");
     }
@@ -4916,7 +4929,11 @@ s0.ts
         // padding itu tidak dibuang, hasilnya punya 16 byte sampah persis di
         // depan kotak `moov` dan pemutar menolaknya tanpa pesan yang jelas.
         let routes = vec![
-            route("/hls/vod.m3u8", PLAYLIST_TYPE, INIT_KEYED_PLAYLIST.as_bytes()),
+            route(
+                "/hls/vod.m3u8",
+                PLAYLIST_TYPE,
+                INIT_KEYED_PLAYLIST.as_bytes(),
+            ),
             route("/hls/key", "application/octet-stream", KEY_SATU),
             route("/hls/init.mp4", "video/mp4", &hex(B1_CT)),
             route("/hls/s0.ts", "video/mp4", &hex(A0_CT)),
@@ -5009,7 +5026,10 @@ s0.ts
         let error = uji.result.expect_err("halaman HTML bukan kunci");
         let message = format!("{error:#}");
         assert!(message.contains("bukan kunci"), "{message}");
-        assert!(!message.contains("padding"), "gejalanya bukan di segmen: {message}");
+        assert!(
+            !message.contains("padding"),
+            "gejalanya bukan di segmen: {message}"
+        );
         let _ = std::fs::remove_dir_all(&uji.dir);
     }
 

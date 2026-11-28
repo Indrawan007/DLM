@@ -287,22 +287,6 @@ impl KeyMethod {
     pub fn is_supported(&self) -> bool {
         matches!(self, KeyMethod::Aes128 { .. })
     }
-
-    /// URI kunci, hanya untuk AES-128.
-    pub fn key_uri(&self) -> Option<&str> {
-        match self {
-            KeyMethod::Aes128 { uri, .. } => Some(uri),
-            _ => None,
-        }
-    }
-
-    /// Nilai atribut `IV` apa adanya, kalau playlist menyebutnya.
-    pub fn iv_text(&self) -> Option<&str> {
-        match self {
-            KeyMethod::Aes128 { iv, .. } => iv.as_deref(),
-            _ => None,
-        }
-    }
 }
 
 /// IV bawaan untuk segmen bernomor `sequence`: angkanya sebagai bilangan 128
@@ -1818,13 +1802,18 @@ video.m3u8
             detail: String::new(),
             quality: None,
         };
-        let reason = summary.blocker().expect("metode kunci tak didukung ditolak");
+        let reason = summary
+            .blocker()
+            .expect("metode kunci tak didukung ditolak");
         assert!(reason.contains("enkripsi"), "{reason}");
         // Metodenya wajib disebut: "playlist terenkripsi" saja tidak bisa
         // ditindaklanjuti user, dan untuk SAMPLE-AES jawabannya memang
         // "tidak akan pernah bisa", bukan "coba lagi nanti".
         assert!(reason.contains("SAMPLE-AES"), "{reason}");
-        assert!(reason.contains("AES-128"), "alternatifnya disebut: {reason}");
+        assert!(
+            reason.contains("AES-128"),
+            "alternatifnya disebut: {reason}"
+        );
     }
 
     #[test]

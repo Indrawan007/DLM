@@ -193,7 +193,10 @@ pub struct Aes128 {
 impl Aes128 {
     pub fn new(key: &[u8; KEY_SIZE]) -> Self {
         let mut words = [[0u8; 4]; WORDS];
-        for (word, chunk) in words.iter_mut().zip(key.chunks_exact(4)) {
+        // `as_chunks`, bukan `chunks_exact`: ukurannya konstan, jadi tiap
+        // potongannya langsung bertipe `[u8; 4]` — word kuncinya persis empat
+        // byte dan tidak ada ekor yang perlu diperiksa.
+        for (word, chunk) in words.iter_mut().zip(key.as_chunks::<4>().0) {
             word.copy_from_slice(chunk);
         }
         // `while`, bukan `for index in 4..WORDS`: tiap langkah membaca
@@ -315,7 +318,7 @@ fn inv_shift_rows(state: &mut [u8; BLOCK_SIZE]) {
 /// InvMixColumns: campur empat byte tiap kolom dengan polinomial `14, 11, 13, 9`.
 fn inv_mix_columns(state: &mut [u8; BLOCK_SIZE]) {
     let source = *state;
-    for (column, target) in state.chunks_exact_mut(4).enumerate() {
+    for (column, target) in state.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let mixed = inv_mix_column(&source[4 * column..4 * column + 4]);
         target.copy_from_slice(&mixed);
     }
@@ -373,7 +376,7 @@ fn shift_rows(state: &mut [u8; BLOCK_SIZE]) {
 #[cfg(test)]
 fn mix_columns(state: &mut [u8; BLOCK_SIZE]) {
     let source = *state;
-    for (column, target) in state.chunks_exact_mut(4).enumerate() {
+    for (column, target) in state.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let mixed = mix_column(&source[4 * column..4 * column + 4]);
         target.copy_from_slice(&mixed);
     }
@@ -431,9 +434,8 @@ mod tests {
         let aes = Aes128::new(key);
         let mut iv = *iv;
         let mut plain: Vec<u8> = Vec::with_capacity(data.len());
-        for chunk in data.chunks_exact(BLOCK_SIZE) {
-            let cipher_block: [u8; BLOCK_SIZE] = chunk.try_into().expect("16 byte");
-            let plain_block = aes.cbc_decrypt_block(&cipher_block, &mut iv);
+        for cipher_block in data.as_chunks::<BLOCK_SIZE>().0 {
+            let plain_block = aes.cbc_decrypt_block(cipher_block, &mut iv);
             plain.extend_from_slice(&plain_block);
         }
         plain
@@ -576,18 +578,14 @@ mod tests {
         // SP 800-38A F.2.1 "CBC-AES128.Decrypt", empat blok penuh.
         let aes_key = kunci("2b7e151628aed2a6abf7158809cf4f3c");
         let iv = block("000102030405060708090a0b0c0d0e0f");
-        let cipher = hex(
-            "7649abac8119b246cee98e9b12e9197d\
+        let cipher = hex("7649abac8119b246cee98e9b12e9197d\
              5086cb9b507219ee95db113a917678b2\
              73bed6b8e3c1743b7116e69e22229516\
-             3ff1caa1681fac09120eca307586e1a7",
-        );
-        let expected = hex(
-            "6bc1bee22e409f96e93d7e117393172a\
+             3ff1caa1681fac09120eca307586e1a7");
+        let expected = hex("6bc1bee22e409f96e93d7e117393172a\
              ae2d8a571e03ac9c9eb76fac45af8e51\
              30c81c46a35ce411e5fbc1191a0a52ef\
-             f69f2445df4f9b17ad2b417be66c3710",
-        );
+             f69f2445df4f9b17ad2b417be66c3710");
         assert_eq!(expected, decrypt_blocks(&aes_key, &iv, &cipher));
     }
 
@@ -601,9 +599,8 @@ mod tests {
         let aes = Aes128::new(&aes_key);
         let mut running = block("000102030405060708090a0b0c0d0e0f");
         let mut plain: Vec<u8> = Vec::new();
-        for chunk in cipher.chunks_exact(BLOCK_SIZE) {
-            let cipher_block: [u8; BLOCK_SIZE] = chunk.try_into().expect("16 byte");
-            let plain_block = aes.cbc_decrypt_block(&cipher_block, &mut running);
+        for cipher_block in cipher.as_chunks::<BLOCK_SIZE>().0 {
+            let plain_block = aes.cbc_decrypt_block(cipher_block, &mut running);
             plain.extend_from_slice(&plain_block);
         }
         let tail_start = cipher.len() - BLOCK_SIZE;
@@ -619,8 +616,16 @@ mod tests {
         // berhenti di blok pertama.
         let aes_key = kunci("2b7e151628aed2a6abf7158809cf4f3c");
         let cipher = hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2");
-        let asli = decrypt_blocks(&aes_key, &block("000102030405060708090a0b0c0d0e0f"), &cipher);
-        let lain = decrypt_blocks(&aes_key, &block("ff0102030405060708090a0b0c0d0e0f"), &cipher);
+        let asli = decrypt_blocks(
+            &aes_key,
+            &block("000102030405060708090a0b0c0d0e0f"),
+            &cipher,
+        );
+        let lain = decrypt_blocks(
+            &aes_key,
+            &block("ff0102030405060708090a0b0c0d0e0f"),
+            &cipher,
+        );
         assert_ne!(asli[..16], lain[..16], "blok pertama bergantung IV");
         assert_eq!(asli[16..], lain[16..], "blok kedua tidak");
     }
@@ -687,10 +692,8 @@ mod tests {
         // Ciphertext yang panjangnya SAMA dengan plaintext berarti enkripsinya
         // bukan PKCS#7, dan memotongnya akan menghilangkan 16 byte terakhir.
         let aes_key = b"0123456789abcdef";
-        let cipher = hex(
-            "f1cdcb107d4a9e9136a54e561c0e43ee\
-             28fda0f34d43d449c0e274998a75187e",
-        );
+        let cipher = hex("f1cdcb107d4a9e9136a54e561c0e43ee\
+             28fda0f34d43d449c0e274998a75187e");
         let iv = sequence_iv(1);
         let plain = decrypt_all(aes_key, &iv, &cipher).expect("padding sah");
         assert_eq!(b"0123456789abcdef".as_slice(), plain.as_slice());
@@ -702,15 +705,13 @@ mod tests {
         // Segmen sungguhan berukuran ratusan kilobyte, jadi jalur yang diuji
         // harus lebih dari satu blok: di situlah rantai IV bekerja.
         let aes_key = b"0123456789abcdef";
-        let cipher = hex(
-            "815b697bfb386c7e247bc856a3928371\
+        let cipher = hex("815b697bfb386c7e247bc856a3928371\
              299ba4aa8103eaa2355c80bba25d35ac\
              1f19c7eb49268f3b437d8f2f0c0e46ed\
              77b6e60083619090d9faa9b5815f86a7\
              0336f3b6856bff1acb725fa9f129fb2a\
              351c8924302fb974bf95421e07983fb7\
-             e1c4b7ba57fdf57ffedeb32f31cd3f59",
-        );
+             e1c4b7ba57fdf57ffedeb32f31cd3f59");
         let iv = sequence_iv(0);
         let plain = decrypt_all(aes_key, &iv, &cipher).expect("padding sah");
         assert_eq!(plain.len(), 100);

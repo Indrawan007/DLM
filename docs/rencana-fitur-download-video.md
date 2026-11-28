@@ -531,7 +531,7 @@ Yang tidak cocok / mahal:
 | --- | --- | --- |
 | Parser M3U8 + tes fixture | — | 300–450 baris |
 | Downloader segmen + resume | — | 400–600 baris |
-| Dekripsi AES-128 | — | 100–150 baris + 2 crate baru (kenyataannya `0.18.0`: 760 baris di `src/aes.rs` — 397 produksi + 363 tes — dan nol crate) |
+| Dekripsi AES-128 | — | 100–150 baris + 2 crate baru (kenyataannya `0.18.0`: 761 baris di `src/aes.rs` — 400 baris di luar `mod tests` + 361 baris tes — dan nol crate) |
 | Integrasi ffmpeg (spawn, progress, cancel) | 250–350 baris | 120–180 baris |
 | Proxy loopback penyuntik header | 200–300 baris | 200–300 baris (kalau cookie dibutuhkan ffmpeg) |
 | Migrasi DB + status TUI | ~100 baris | ~200 baris |
@@ -1034,10 +1034,11 @@ Butir 7 sampai 10 adalah pekerjaan M4; keempatnya sekarang terjawab:
    menulis AES-128 lengkap (ekspansi kunci, ronde maju untuk round-trip tes,
    ronde inversi untuk produksi) plus CBC dan pemeriksaan PKCS#7, diuji terhadap
    vektor FIPS-197/SP 800-38A dan fixture yang dibangkitkan pycryptodome. Dua
-   perkiraan di atas meleset. Ukurannya: "~200 baris" jadi 760 baris (397
-   produksi, 363 tes), karena hampir separuh pekerjaannya adalah membuktikan
-   dirinya benar — tabel yang dihitung dari definisinya, vektor terbitan, dan
-   pasangan round-trip. Arahnya: rencana "setengah AES" (dekripsi CBC disusun
+   perkiraan di atas meleset. Ukurannya: "~200 baris" jadi 761 baris — 400
+   baris di luar `mod tests` (termasuk paro cipher maju yang hanya dikompilasi
+   untuk tes) dan 361 baris tes — karena hampir separuh pekerjaannya adalah
+   membuktikan dirinya benar: tabel yang dihitung dari definisinya, vektor
+   terbitan, dan pasangan round-trip. Arahnya: rencana "setengah AES" (dekripsi CBC disusun
    dari cipher maju) ternyata keliru, karena dekripsi CBC membutuhkan cipher
    INVERS (§6.5). Panel sekarang menawarkan tombol kirim untuk `AES-128` dan
    tetap menyembunyikannya untuk metode lain.
