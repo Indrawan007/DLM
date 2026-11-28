@@ -651,7 +651,7 @@ Batas `filename_hint` adalah `MAX_HINT_LEN = 256` **byte** di
 `browser/dlm-host.py` dan `background.js`. Nilainya bukan string jadi tidak ada
 permukaan injeksi baru, tapi aturannya tetap harus sama di tiga tempat — kalau
 host meloloskan angka yang ditolak DLM, user melihat pilihannya "terkirim" lalu
-diabaikan tanpa pesan. Di ketiga lapisan nilai yang tidak masuk akal (0,
+diabaikan tanpa pesan. Di SETIAP lapisan nilai yang tidak masuk akal (0,
 negatif, pecahan, di atas batas) DIBUANG, bukan membuat request ditolak:
 kehilangan batas kualitas berarti user dapat kualitas terbaik, sedangkan
 menolak request berarti user tidak dapat apa-apa.
@@ -991,7 +991,9 @@ penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh dua 
 (pemilih kualitas) menambah field `max_bandwidth` di protokol socket dan
 menyentuh `src/{server,app,db,stats,ui,download,stream}.rs`,
 `browser/extension/{popup.js,popup.html,background.js}`, `browser/dlm-host.py`,
-dan kedua berkas tes browser — juga tanpa berkas baru.
+dan keempat berkas tes yang sudah ada (`sniffer_logic_test.js`,
+`extension_logic_test.js`, `dlm_host_test.py`, `mock_dlm_server.py`) — juga
+tanpa berkas baru.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |
@@ -1030,4 +1032,6 @@ Dua hal yang layak dicatat dari kolom F3:
   mengantisipasi perlu mengirim `kind`/`duration_secs` dari browser; ternyata
   tidak perlu, karena DLM mengenali jenis stream dari jawaban server sendiri.
   Satu lapangan protokol yang tidak jadi ditambah adalah satu permukaan yang
-  tidak perlu dijaga selamanya.
+  tidak perlu dijaga selamanya. (Catatan ini hanya berlaku untuk F3: `0.16.0`
+  menambah satu field, `max_bandwidth`, dan `dlm-host.py` ikut menyaringnya —
+  §7.1.)

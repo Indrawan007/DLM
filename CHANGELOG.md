@@ -55,7 +55,7 @@ diperiksa; batas di bawah semua variant tetap mengunduh yang terkecil; parsing
 `max_bandwidth` termasuk batas atasnya; round-trip SQLite; `ceiling_or_none`;
 baris detail TUI) sehingga 190 tes Rust. Di sisi browser: 17 assertion
 `cleanBandwidth`, 20 assertion panel (tangga kualitas, "otomatis" = null, isi
-payload), dan 8 tes end-to-end native host terhadap mock server yang meniru
+payload), dan 13 tes end-to-end native host terhadap mock server yang meniru
 `parse_request`.
 
 ## [0.15.0] - 2026-11-28
