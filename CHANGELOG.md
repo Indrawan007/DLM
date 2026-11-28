@@ -9,6 +9,98 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.18.0] - 2026-11-28
+
+### Added
+
+- **Stream HLS `AES-128` bisa diunduh** (M4 butir 4a). `#EXT-X-KEY:METHOD=AES-128`
+  menyebut URI kunci, dan SELURUH segmen adalah ciphertext AES-128-CBC penuh
+  dengan padding PKCS#7 — jadi membukanya tidak perlu tahu apa pun tentang isi
+  segmennya, dan kuncinya memang tersedia di playlist (beda dengan DRM, yang
+  kuncinya tidak pernah diekspos ke halaman). Sampai 0.17.0 playlist seperti ini
+  ditolak walau downloader segmennya sudah ada.
+- **`src/aes.rs`** — AES-128 lengkap ditulis sendiri: ekspansi kunci, ronde maju
+  (dipakai hanya di tes, sebagai pasangan round-trip), ronde inversi (yang dipakai
+  produksi), CBC, dan pemeriksaan PKCS#7. Ini bukan pilihan gaya: CI memakai
+  `--locked` dan crates.io tidak tersedia, jadi crate `aes`/`cbc` tidak bisa
+  ditambah, sedangkan shell out ke `openssl` melanggar "tanpa ffmpeg, tanpa proses
+  anak" dan mengembalikan masalah argv — URI kunci serta cookie akan terbaca user
+  lokal lain lewat `/proc/<pid>/cmdline`.
+- **Kunci diunduh sekali per URI**, sebelum jendela paralel dibuka, dengan
+  `Referer` dan cookie halaman yang sama seperti yang dikirim ke segmen (URI kunci
+  biasanya dijaga perlindungan hotlink yang sama), timeout 30 detik, dan byte-nya
+  ikut dihitung `RateLimiter`. Jawabannya ditolak kalau `Content-Length`-nya di
+  atas 64 KB (halaman login yang menyamar sebagai kunci) atau kalau panjangnya
+  bukan tepat 16 byte. Sekali per URI bukan sekadar penghematan: server kunci yang
+  memakai nonce sekali pakai bisa membalas kunci BERBEDA untuk permintaan kedua,
+  dan segmen yang tadinya benar jadi tidak terbuka.
+- **IV mengikuti RFC 8216 §5.2**: atribut `IV=0x…` menang; kalau playlist tidak
+  menyebutnya, dipakai nomor urut segmen (`#EXT-X-MEDIA-SEQUENCE` + posisinya di
+  daftar `#EXTINF`) sebagai 16 byte big-endian. Rotasi kunci di tengah playlist
+  ikut didukung — kunci yang berlaku untuk satu segmen adalah `#EXT-X-KEY`
+  terakhir sebelum segmen itu.
+- **Dekripsi mengalir, bukan menampung.** `SegmentDecryptor` hanya menyimpan sisa
+  yang belum genap satu blok (maksimal 15 byte), IV yang sedang berjalan, dan SATU
+  blok terakhir yang ditahan sampai aliran selesai karena di situlah padding
+  berada. Jadi pemakaian memori tidak bergantung pada ukuran segmen maupun lebar
+  jendela paralel, dan part file selalu berisi plaintext: resume tidak pernah
+  menggabungkan ciphertext dengan plaintext, dan unduhan yang dilanjutkan sesudah
+  token kuncinya kedaluwarsa tetap bisa selesai.
+- **Panel browser menawarkan tombol kirim untuk `AES-128`.** `popup.js` menyaring
+  metode kunci lewat `unsupportedKeyMethods()` dengan aturan yang sama persis
+  seperti `KeyMethod::is_supported` di `src/stream.rs`, karena tombol di panel
+  menjanjikan apa yang akan dilakukan DLM.
+
+### Changed
+
+- **Penolakan stream terenkripsi sekarang menyebut metodenya dan batasnya.**
+  `ManifestSummary` mendapat `unsupported_key: Option<String>` di samping
+  `encrypted: bool`, karena satu boolean tidak bisa membedakan "terenkripsi tapi
+  bisa dibuka" dari "terenkripsi dan tidak bisa": pesannya menjadi *playlist
+  terenkripsi dengan SAMPLE-AES; yang bisa dibuka DLM sendiri hanya AES-128
+  (#EXT-X-KEY:METHOD=AES-128)*. `SAMPLE-AES` tetap ditolak — yang terenkripsi di
+  sana hanya sebagian NAL unit, jadi mendekripsi seluruh segmen sebagai CBC tidak
+  menghasilkan video.
+- **Peringatan di panel untuk stream `AES-128` berubah dari penolakan menjadi
+  penjelasan** ("DLM mengunduh kuncinya dari URI di playlist dan membuka
+  segmennya sendiri"), dan peringatan live tidak lagi tertutup olehnya: stream
+  live yang terenkripsi sekarang mengatakan keduanya, karena "snapshot, bukan
+  seluruh siaran" menentukan apa yang didapat user.
+- **Kunci yang salah dilaporkan sebagai kunci yang salah.** Kegagalan padding
+  berbunyi `kunci atau IV salah untuk segmen ini: byte terakhir 0x4b, di luar
+  0x01..0x10` dan sengaja TIDAK dibungkus `TransientError`: empat percobaan ulang
+  dengan kunci yang sama tidak akan pernah berhasil, jadi retry hanya menunda
+  satu-satunya informasi yang dibutuhkan user.
+
+### Fixed
+
+- **`#EXT-X-MEDIA-SEQUENCE` tidak lagi diabaikan parser.** Tag-nya jatuh ke lengan
+  `_ => {}`, jadi nomor urut segmen selalu dianggap mulai dari 0. Untuk playlist
+  tanpa enkripsi itu tidak berpengaruh; untuk playlist `AES-128` itu berarti IV
+  yang salah di setiap segmen dan berkas hasil yang tidak bisa diputar. Nilainya
+  yang bukan angka sekarang dilaporkan sebagai error, bukan diam-diam jadi 0.
+
+### Security
+
+- Kunci AES-128 hanya hidup di memori dan tidak pernah dipersisten: tidak ke
+  `downloads.db`, tidak ke log diagnostik (yang dicatat hanya jumlah segmen
+  terenkripsi dan jumlah URI kunci), dan tidak ke argv proses mana pun karena
+  tidak ada proses anak. Cookie tetap hanya dikirim ke origin asalnya
+  (`Cookie::applies_to`), termasuk pada request kunci.
+
+Tes: 31 tes Rust baru sehingga 227 — 16 di `src/aes.rs`, 14 di jalur unduhan dan
+dekripsi, 1 di parser. Vektor ujinya terbitan resmi (FIPS-197 Lampiran B, vektor
+all-zero, SP 800-38A F.2.1 CBC-AES128.Decrypt) dan fixture segmennya dibangkitkan
+pycryptodome lalu didekripsi balik sebelum dipakai, jadi tidak ada satu pun tes
+yang membandingkan `src/aes.rs` dengan keluarannya sendiri. Panel browser bertambah
+7 pemeriksaan sehingga 305. Satu pelajaran yang layak dicatat di
+`docs/rencana-fitur-download-video.md` §6.5: rencana awalnya "setengah AES" —
+menyusun dekripsi CBC dari cipher maju, `P_i = E_K(C_i) ⊕ C_{i-1}` — dan itu
+keliru, karena bentuk tersebut adalah CBC *enkripsi*; dekripsinya
+`P_i = D_K(C_i) ⊕ C_{i-1}` (FIPS-197 §5.3), jadi tabel inversi dan ketiga ronde
+inversnya wajib ada. Kekeliruan itu tertangkap oleh oracle Python sebelum satu
+baris pun masuk repo.
+
 ## [0.17.0] - 2026-11-28
 
 ### Added

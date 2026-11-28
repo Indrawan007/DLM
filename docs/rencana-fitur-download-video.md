@@ -500,7 +500,7 @@ Yang tidak cocok / mahal:
 
 | Masalah | Detail |
 | --- | --- |
-| `#EXT-X-KEY:METHOD=AES-128` | Butuh dekripsi AES-128-CBC → crate `aes`+`cbc` (dependensi baru) atau shell out ke `openssl`. IV bisa eksplisit atau diturunkan dari nomor urut segmen. |
+| `#EXT-X-KEY:METHOD=AES-128` | Butuh dekripsi AES-128-CBC → crate `aes`+`cbc` (dependensi baru) atau shell out ke `openssl`. IV bisa eksplisit atau diturunkan dari nomor urut segmen. **Dikerjakan di M4 (`0.18.0`) tanpa keduanya** — lihat §6.5. |
 | fMP4 (`.m4s`) | Ada `#EXT-X-MAP` (init segment) yang wajib ditulis lebih dulu; kalau tidak, hasilnya tidak bisa diputar. |
 | `#EXT-X-DISCONTINUITY` | Penanda bahwa parameter stream berubah — aman untuk concat TS, bermasalah untuk muxing. |
 | `#EXT-X-BYTERANGE` | Satu URL bisa dipakai beberapa segmen dengan offset — perlu dukungan Range. |
@@ -531,7 +531,7 @@ Yang tidak cocok / mahal:
 | --- | --- | --- |
 | Parser M3U8 + tes fixture | — | 300–450 baris |
 | Downloader segmen + resume | — | 400–600 baris |
-| Dekripsi AES-128 | — | 100–150 baris + 2 crate baru |
+| Dekripsi AES-128 | — | 100–150 baris + 2 crate baru (kenyataannya `0.18.0`: 760 baris di `src/aes.rs` — 397 produksi + 363 tes — dan nol crate) |
 | Integrasi ffmpeg (spawn, progress, cancel) | 250–350 baris | 120–180 baris |
 | Proxy loopback penyuntik header | 200–300 baris | 200–300 baris (kalau cookie dibutuhkan ffmpeg) |
 | Migrasi DB + status TUI | ~100 baris | ~200 baris |
@@ -544,7 +544,7 @@ tabel §6.2 dan §6.4:
 
 | Rencana | Pelaksanaan | Alasan |
 | --- | --- | --- |
-| Dekripsi AES-128 (100–150 baris + 2 crate) | **Ditunda**, stream terenkripsi ditolak dengan pesan | `aes`/`cbc` tidak bisa ditambah offline (sandbox tanpa crates.io, dan CI memakai `--locked`). Menolak lebih jujur daripada menghasilkan berkas yang tidak bisa diputar. |
+| Dekripsi AES-128 (100–150 baris + 2 crate) | **Awalnya ditunda, lalu dikerjakan di M4 (`0.18.0`) tanpa crate apa pun**: `src/aes.rs` menulis AES-128 lengkap (ekspansi kunci, ronde maju untuk round-trip tes, ronde inversi untuk produksi) plus CBC dan pemeriksaan PKCS#7; dekripsinya mengalir di dalam `fetch_segment_once`, dan kuncinya diunduh sekali per URI sebelum jendela paralel dibuka. `SAMPLE-AES` tetap ditolak. | `aes`/`cbc` tetap tidak bisa ditambah offline (sandbox tanpa crates.io, CI memakai `--locked`), dan shell out ke `openssl` melanggar Opsi B murni sekaligus mengembalikan masalah argv §6.1 — URI kunci dan cookie akan terbaca user lokal lain lewat `/proc/<pid>/cmdline`. Menolak selamanya berarti menolak stream yang kuncinya justru tersedia di playlist, jadi yang dikerjakan adalah menulis sendiri. Pelengkapnya di bawah tabel ini. |
 | DASH | **Ditunda**, ditolak di probe dengan pesan | Sesuai §6.3: video+audio terpisah wajib di-mux, dan muxer MP4 sendiri jauh di luar cakupan satu milestone. |
 | `install.sh` / PKGBUILD `optdepends` | **Tidak disentuh** | Konsekuensi langsung Opsi B murni: tidak ada dependensi runtime baru. |
 | `src/config.rs` bagian `[video]` | **Tidak disentuh** | Tidak ada yang perlu dikonfigurasi user: kualitas dipilih otomatis dan `stream_backend` tidak masuk akal lagi tanpa ffmpeg. Ditunda sampai pemilih kualitas ada. |
@@ -557,8 +557,9 @@ tabel §6.2 dan §6.4:
 Yang ternyata **lebih murah** dari perkiraan §6.4: parser M3U8 (~350 baris
 termasuk ~40 tes) dan engine segmen (~400 baris termasuk tes end-to-end terhadap
 server HTTP lokal). Yang lebih mahal: bagian "berkata tidak" — setiap kombinasi
-yang tidak didukung (DASH, enkripsi, audio terpisah, playlist kosong, manifest
-raksasa, container yang berubah di tengah jalan) butuh pesan sendiri, karena
+yang tidak didukung (DASH, metode kunci yang tidak bisa dibuka, audio terpisah,
+playlist kosong, manifest raksasa, container yang berubah di tengah jalan) butuh
+pesan sendiri, karena
 pesan yang menyalahkan jaringan membuat user menekan retry untuk sesuatu yang
 tidak akan pernah berhasil.
 
@@ -609,6 +610,78 @@ Sejak `0.16.0` (M4 butir 4b) pemilih interaktifnya ada, dan bentuknya adalah
   `ManifestSummary::quality`, dan batasnya ikut disebut di baris log master
   (`🎬 HLS master (batas 1500 kbps): …`) supaya "dipilih 640x360" terbaca
   sebagai permintaan user, bukan sebagai kesalahan.
+
+**Soal membuka stream terenkripsi (`0.18.0`, M4 butir 4a).** Rencana §6.2
+menawarkan dua jalan — crate `aes`+`cbc`, atau shell out ke `openssl` — dan
+keduanya tertutup: CI memakai `--locked` tanpa crates.io, dan shell out
+melanggar Opsi B murni (§6.3) sekaligus mengembalikan masalah argv §6.1. Yang
+tersisa menulis AES-128-CBC sendiri, dan itu layak dikerjakan karena kunci
+segmen HLS justru tersedia di URI yang tertulis di playlist — beda dengan DRM,
+yang kuncinya tidak pernah diekspos ke halaman.
+
+- **Yang dibutuhkan hanya satu arah, tapi arah itu INVERSI.** Rencana awalnya
+  "setengah AES": dekripsi CBC disusun dari cipher maju,
+  `P_i = E_K(C_i) ⊕ C_{i-1}`. Bentuk itu adalah CBC *enkripsi*; dekripsinya
+  `P_i = D_K(C_i) ⊕ C_{i-1}` (FIPS-197 §5.3), jadi `InvSubBytes`,
+  `InvShiftRows`, `InvMixColumns`, dan tabel inversinya wajib ada. Kekeliruan
+  ini tertangkap sebelum satu baris pun masuk repo karena tiap langkah diuji
+  silang terhadap pycryptodome lewat transliterasi Python. Cipher maju-nya tetap
+  disimpan, tapi hanya `#[cfg(test)]` sebagai pasangan round-trip.
+- **Tabelnya dihitung dari definisinya, bukan disalin.** `SBOX`/`INV_SBOX`
+  dibangun `const fn` dari inversi di GF(2⁸) dan transformasi afine, lalu
+  tesnya membandingkan hasilnya dengan angka terbitan (FIPS-197: `SBOX[0x00]` =
+  `0x63`, `[0x53]` = `0xed`, `[0xff]` = `0x16`) dan memeriksa bahwa SBOX-nya
+  bijektif serta `INV_SBOX[SBOX[i]] == i`. Menyalin 256 angka hex dari sumber
+  lain adalah 256 kesempatan salah ketik yang tidak akan ditemukan dengan
+  membaca ulang.
+- **Vektor ujinya terbitan resmi, fixture segmennya dari implementasi lain.**
+  FIPS-197 Lampiran B, vektor all-zero, dan SP 800-38A F.2.1
+  (CBC-AES128.Decrypt) dipakai apa adanya; fixture HLS (kunci ASCII, IV dari
+  nomor urut, `#EXT-X-MEDIA-SEQUENCE` yang menggeser IV, rotasi kunci, plaintext
+  tepat satu blok, segmen multi-blok, dan satu kontrol negatif kunci salah)
+  dibangkitkan pycryptodome dan tiap fixture didekripsi balik sebelum dipakai.
+  Tidak ada satu pun tes yang membandingkan `src/aes.rs` dengan keluarannya
+  sendiri.
+- **Tanpa AES-NI, dan itu tidak mengganggu.** Dekripsi berjalan sambil byte
+  segmen tiba dari jaringan, jadi waktu menunggu socket jauh lebih besar
+  daripada waktu ronde AES; tabelnya juga dihitung saat kompilasi, sehingga
+  biaya runtime-nya hanya beberapa kilobyte data tanpa inisialisasi.
+- **Kunci diunduh SEKALI per URI, sebelum jendela paralel dibuka**, dengan
+  `Referer` dan cookie halaman yang sama seperti segmennya (URI kunci biasanya
+  dijaga perlindungan hotlink yang sama), timeout 30 detik, byte-nya ikut
+  dihitung `RateLimiter`, ditolak kalau `Content-Length`-nya di atas 64 KB, dan
+  harus tepat 16 byte. "Sekali per URI" bukan sekadar penghematan: server kunci
+  yang memakai nonce sekali pakai bisa membalas kunci BERBEDA untuk permintaan
+  kedua, dan segmen yang tadinya benar jadi tidak terbuka. Hanya segmen yang
+  belum ada di disk yang butuh kunci, jadi resume tidak menyentuh server kunci
+  sama sekali — dan itu justru sering menentukan, karena token kunci kedaluwarsa
+  selama jeda unduhan yang panjang.
+- **IV mengikuti RFC 8216 §5.2**: atribut `IV=0x…` menang; kalau tidak disebut,
+  dipakai nomor urut segmen (`#EXT-X-MEDIA-SEQUENCE` + posisinya di daftar
+  `#EXTINF`) sebagai 16 byte big-endian. Init segment tidak punya nomor urut,
+  jadi `#EXT-X-MAP` terenkripsi TANPA `IV` ditolak dengan menyebut RFC 8216
+  §4.3.4.4: menebak nol atau nomor segmen pertama sama-sama karangan, dan
+  hasilnya berkas yang tidak bisa diputar tanpa pesan yang menjelaskannya.
+- **Dekripsi mengalir, bukan menampung.** `SegmentDecryptor` hanya menyimpan
+  sisa yang belum genap satu blok (maksimal 15 byte), IV yang sedang berjalan,
+  dan SATU blok terakhir yang ditahan sampai aliran selesai karena di situlah
+  padding PKCS#7 berada. Jadi memori tidak bergantung pada ukuran segmen maupun
+  lebar jendela paralel, dan direktori kerja selalu berisi plaintext — resume
+  tidak pernah menggabungkan ciphertext dengan plaintext.
+- **Padding rusak = kunci salah = bukan kegagalan sementara.** `strip_pkcs7`
+  memeriksa `1..=16` dan bahwa seluruh byte padding-nya sama; kegagalannya
+  dilaporkan apa adanya (`kunci atau IV salah untuk segmen ini: byte terakhir
+  0x4b, di luar 0x01..0x10`) dan sengaja TIDAK dibungkus `TransientError`,
+  karena empat percobaan ulang dengan kunci yang sama hanya menunda satu-satunya
+  informasi yang dibutuhkan user.
+- **`SAMPLE-AES` tetap ditolak, dan sekarang alasannya bisa disebut.**
+  `ManifestSummary.unsupported_key` memuat deskripsi metode pertama yang tidak
+  bisa dibuka, jadi pesannya berbunyi "playlist terenkripsi dengan SAMPLE-AES;
+  yang bisa dibuka DLM sendiri hanya AES-128 (#EXT-X-KEY:METHOD=AES-128)".
+  `encrypted: bool` tidak cukup untuk itu: AES-128 juga "terenkripsi" tapi bisa
+  diunduh, dan satu boolean tidak bisa membedakan keduanya. `popup.js` menyaring
+  metode dengan aturan yang sama persis (`unsupportedKeyMethods`), karena tombol
+  di panel menjanjikan apa yang akan dilakukan DLM.
 
 ---
 
@@ -892,8 +965,9 @@ M3  Fase 3 — HLS  (keputusan: OPSI B MURNI, tanpa ffmpeg)
                                                     └─ RILIS 0.14.0
 
 M4  — sisa yang sadar ditunda di §6.5
-    ├─ 4a  dekripsi AES-128 (crate `aes`+`cbc` tidak bisa ditambah offline;
-    │      jalan lainnya menulis AES-128-CBC sendiri ~250 baris + vektor NIST)
+    ├─ 4a  ✔ dekripsi AES-128 — src/aes.rs ditulis sendiri (crate      RILIS 0.18.0
+    │      tidak bisa ditambah offline); kunci diambil sekali per URI, dekripsi
+    │      mengalir di dalam fetch_segment_once, SAMPLE-AES tetap ditolak
     ├─ 4b  ✔ pemilih kualitas — batas bitrate dari panel sampai ke     RILIS 0.16.0
     │      pick_variant, kualitas terpilih tampil di baris detail TUI
     ├─ 4c  ✔ #EXT-X-BYTERANGE — satu URL, banyak segmen ber-offset     RILIS 0.15.0
@@ -929,7 +1003,9 @@ tidak didukung dan tidak akan didukung.
 
 ## 14. Pertanyaan terbuka
 
-Enam pertanyaan pertama sudah terjawab; yang tersisa adalah pekerjaan M4.
+Seluruh butir di bagian ini sudah terjawab. Enam yang pertama terjawab sebelum
+M3 dikerjakan; butir 7 sampai 10 adalah pekerjaan M4, dan hasilnya dicatat di
+masing-masing butir supaya dugaan yang meleset ikut terbaca.
 
 1. **Opsi A (delegasi ffmpeg) atau Opsi B (engine segmen asli)?** — **dijawab:
    Opsi B murni** (keputusan owner, 2026-11-28). Tidak ada `ffmpeg` di runtime,
@@ -952,11 +1028,19 @@ Enam pertanyaan pertama sudah terjawab; yang tersisa adalah pekerjaan M4.
    dikenali DLM sendiri dari jawabannya server. Kolom `kind`/`manifest_url`/
    `duration_secs` hanya ada di `downloads.db`.
 
-Masih terbuka untuk M4:
+Butir 7 sampai 10 adalah pekerjaan M4; keempatnya sekarang terjawab:
 
-7. **AES-128** — butuh crate `aes` + `cbc` (atau implementasi AES-128-CBC
-   sendiri ~200 baris + tes vektor resmi). Sampai itu ada, stream terenkripsi
-   ditolak, dan panel tidak menawarkan tombol kirimnya.
+7. **AES-128** — ✔ dikerjakan di M4 (`0.18.0`) tanpa crate baru. `src/aes.rs`
+   menulis AES-128 lengkap (ekspansi kunci, ronde maju untuk round-trip tes,
+   ronde inversi untuk produksi) plus CBC dan pemeriksaan PKCS#7, diuji terhadap
+   vektor FIPS-197/SP 800-38A dan fixture yang dibangkitkan pycryptodome. Dua
+   perkiraan di atas meleset. Ukurannya: "~200 baris" jadi 760 baris (397
+   produksi, 363 tes), karena hampir separuh pekerjaannya adalah membuktikan
+   dirinya benar — tabel yang dihitung dari definisinya, vektor terbitan, dan
+   pasangan round-trip. Arahnya: rencana "setengah AES" (dekripsi CBC disusun
+   dari cipher maju) ternyata keliru, karena dekripsi CBC membutuhkan cipher
+   INVERS (§6.5). Panel sekarang menawarkan tombol kirim untuk `AES-128` dan
+   tetap menyembunyikannya untuk metode lain.
 8. **Pemilih kualitas** — ✔ dikerjakan di M4 (`0.16.0`). Jalur angkanya ternyata
    memang satu-satunya yang kurang, dan dugaan di atas terbukti: protokol socket
    diperluas secara aditif (`max_bandwidth`, §7.1) tanpa mengubah satu pun
@@ -1004,7 +1088,7 @@ Masih terbuka untuk M4:
 
 **Ketiga kolom sudah dikerjakan** (rilis `0.12.0`, `0.13.0`, `0.14.0`):
 ✔ = selesai, ✏️ = diubah, ➕ = berkas baru, — = tidak tersentuh. Catatan
-penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh tiga
+penyimpangannya ada di §4.6 (F1), §5.5 (F2), dan §6.5 (F3). M4 menyentuh empat
 hal: `0.15.0` (`#EXT-X-BYTERANGE`) hanya mengubah `src/stream.rs` dan
 `src/download.rs` tanpa berkas baru dan tanpa perubahan protokol; `0.16.0`
 (pemilih kualitas) menambah field `max_bandwidth` di protokol socket dan
@@ -1014,11 +1098,16 @@ dan keempat berkas tes yang sudah ada (`sniffer_logic_test.js`,
 `extension_logic_test.js`, `dlm_host_test.py`, `mock_dlm_server.py`); `0.17.0`
 (jendela paralel) hanya mengubah `src/download.rs` — produksinya sekaligus
 harness tesnya — karena format berkas di disk, protokol socket, dan browser
-tidak perlu ikut berubah. Ketiganya tanpa berkas baru.
+tidak perlu ikut berubah; `0.18.0` (dekripsi AES-128) menambah SATU berkas
+sumber baru, `src/aes.rs`, dan mengubah `src/{main,stream,download,app}.rs`
+plus `browser/extension/{popup.js,popup.html}` dan `tests/sniffer_logic_test.js`
+— protokol socket, skema DB, format berkas di disk, `install.sh`, dan
+`packaging/*` tidak tersentuh. Tiga yang pertama tanpa berkas baru.
 
 | Berkas | F1 | F2 | F3 |
 | --- | :-: | :-: | :-: |
 | `src/stream.rs` | — | — | ✔ ➕ |
+| `src/aes.rs` | — | — | — (➕ di M4 `0.18.0`, bukan di F3) |
 | `src/download.rs` | ✔ ✏️ | — | ✔ ✏️ |
 | `src/app.rs` | ✔ ✏️ | — | ✔ ✏️ |
 | `src/db.rs` | — | — | ✔ ✏️ |
@@ -1044,7 +1133,7 @@ tidak perlu ikut berubah. Ketiganya tanpa berkas baru.
 | `install.sh`, `packaging/PKGBUILD` | — | — | — (Opsi B murni: tanpa `optdepends`) |
 | `README.md`, `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock` | ✔ ✏️ | ✔ ✏️ | ✔ ✏️ |
 
-Dua hal yang layak dicatat dari kolom F3:
+Tiga hal yang layak dicatat dari kolom F3 dan dari M4:
 
 - **`install.sh`/PKGBUILD tidak tersentuh sama sekali** — itu konsekuensi
   langsung Opsi B murni. Rencana §12 langkah 3f (`optdepends: ffmpeg` +
@@ -1056,3 +1145,11 @@ Dua hal yang layak dicatat dari kolom F3:
   tidak perlu dijaga selamanya. (Catatan ini hanya berlaku untuk F3: `0.16.0`
   menambah satu field, `max_bandwidth`, dan `dlm-host.py` ikut menyaringnya —
   §7.1.)
+- **`0.18.0` menambah satu berkas sumber tanpa mengubah protokol socket maupun
+  format berkas di disk.** AES-128 dikerjakan seluruhnya di dalam proses yang
+  sudah ada, jadi yang berubah di sisi browser hanya kalimatnya: `AES-128`
+  pindah dari "tombol kirim disembunyikan" menjadi "boleh dikirim", dan
+  `popup.js` menyaring metode kunci dengan aturan yang sama persis seperti
+  `KeyMethod::is_supported` di `src/stream.rs`. Keduanya memang harus setuju —
+  tombol di panel menjanjikan apa yang akan dilakukan DLM, dan janji yang
+  berbeda dari kenyataan hanya menghasilkan baris error yang membingungkan.

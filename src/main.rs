@@ -1,3 +1,4 @@
+mod aes;
 mod app;
 mod clipboard;
 mod config;

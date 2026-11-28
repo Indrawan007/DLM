@@ -11,10 +11,13 @@
 //! - **HLS saja.** DASH ditolak dengan pesan jelas: video dan audionya berada
 //!   di `Representation` terpisah dan wajib di-mux, yang tanpa ffmpeg berarti
 //!   menulis multiplexer MP4 sendiri.
-//! - **Stream terenkripsi ditolak, bukan dirusak.** `#EXT-X-KEY:METHOD=AES-128`
-//!   butuh dekripsi AES-128-CBC. Sampai itu ada, playlist seperti itu
-//!   dilaporkan sebagai terenkripsi supaya user tidak menerima berkas yang
-//!   tidak bisa diputar dan mengira unduhannya berhasil.
+//! - **AES-128 dibuka sendiri; metode lain ditolak.** `METHOD=AES-128` menyebut
+//!   URI kuncinya di dalam playlist, jadi kuncinya diunduh dan segmennya
+//!   didekripsi di sini (lihat `crate::aes`). SAMPLE-AES dan metode lain tetap
+//!   ditolak, dan pesannya menyebut metodenya: hanya sebagian NAL unit yang
+//!   terenkripsi di sana, jadi mendekripsi seluruh segmen sebagai CBC
+//!   menghasilkan berkas yang tidak bisa diputar — lebih buruk daripada tidak
+//!   mengunduh.
 //! - **Audio terpisah (`#EXT-X-MEDIA:TYPE=AUDIO`) ikut ditandai.** Menggabungkan
 //!   segmen video saja akan menghasilkan berkas bisu, dan itu lebih buruk
 //!   daripada tidak mengunduh.
@@ -210,6 +213,14 @@ pub struct Segment {
     /// berkas: hasilnya bukan video rusak biasa, melainkan berkas berukuran
     /// puluhan kali lipat yang isinya pengulangan.
     pub byte_range: Option<ByteRange>,
+    /// `#EXT-X-KEY` yang berlaku untuk segmen INI.
+    ///
+    /// Disimpan per segmen, bukan sekali per playlist, karena satu playlist
+    /// boleh mengganti kunci di tengah: tag kunci berlaku untuk semua segmen
+    /// sesudahnya sampai tag kunci berikutnya, dan `METHOD=NONE` mematikan
+    /// enkripsi untuk sisanya. Menyimpan satu kunci "milik playlist" akan
+    /// mendekripsi segmen awal dengan kunci segmen akhir.
+    pub key: Option<KeyMethod>,
 }
 
 /// Rentang byte satu segmen di dalam berkas yang dipakai bersama.
@@ -239,8 +250,9 @@ impl ByteRange {
 /// Metode enkripsi yang disebut `#EXT-X-KEY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyMethod {
-    /// AES-128-CBC atas seluruh segmen. Satu-satunya yang bisa dibuka sendiri
-    /// (kuncinya diunduh dari `uri`), dan belum diimplementasikan.
+    /// AES-128-CBC atas seluruh segmen. Satu-satunya yang bisa dibuka DLM
+    /// sendiri: kuncinya diunduh dari `uri` dan dekripsinya dikerjakan
+    /// `crate::aes` sambil byte segmen tiba.
     Aes128 { uri: String, iv: Option<String> },
     /// SAMPLE-AES (umum di HLS Apple): hanya sebagian NAL unit yang terenkripsi,
     /// jadi tidak bisa dibuka dengan dekripsi CBC biasa.
@@ -250,7 +262,7 @@ pub enum KeyMethod {
 }
 
 impl KeyMethod {
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             KeyMethod::Aes128 { uri, iv } => match iv {
                 Some(iv) => format!("AES-128 (kunci {uri}, IV {iv})"),
@@ -260,6 +272,71 @@ impl KeyMethod {
             KeyMethod::Other(method) => method.clone(),
         }
     }
+
+    /// Apakah DLM bisa membuka metode ini sendiri.
+    ///
+    /// Hanya AES-128. Kuncinya tersedia di URI yang tertulis di playlist dan
+    /// SELURUH segmen adalah ciphertext AES-128-CBC penuh dengan padding
+    /// PKCS#7, jadi membukanya tidak perlu tahu apa pun tentang isi segmennya.
+    ///
+    /// SAMPLE-AES sengaja di luar jangkauan: yang terenkripsi di sana hanya sebagian
+    /// NAL unit, dan sisanya (header, tabel PAT/PMT, kotak `moof`) dibiarkan
+    /// terbuka. Membuka seluruh segmen sebagai CBC tidak menghasilkan video —
+    /// untuk itu perlu parser TS/MP4 yang tahu bagian mana yang terenkripsi,
+    /// dan hasilnya tetap tidak bisa diputar pemutar biasa tanpa dekripsi CENC.
+    pub fn is_supported(&self) -> bool {
+        matches!(self, KeyMethod::Aes128 { .. })
+    }
+
+    /// URI kunci, hanya untuk AES-128.
+    pub fn key_uri(&self) -> Option<&str> {
+        match self {
+            KeyMethod::Aes128 { uri, .. } => Some(uri),
+            _ => None,
+        }
+    }
+
+    /// Nilai atribut `IV` apa adanya, kalau playlist menyebutnya.
+    pub fn iv_text(&self) -> Option<&str> {
+        match self {
+            KeyMethod::Aes128 { iv, .. } => iv.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// IV bawaan untuk segmen bernomor `sequence`: angkanya sebagai bilangan 128
+/// bit big-endian (RFC 8216 §5.2).
+///
+/// Dipakai kalau `#EXT-X-KEY` tidak menyebut `IV`. Nomornya sendiri adalah
+/// `media_sequence` playlist ditambah posisi segmen.
+pub fn sequence_iv(sequence: u64) -> [u8; crate::aes::BLOCK_SIZE] {
+    let mut iv = [0u8; crate::aes::BLOCK_SIZE];
+    let tail = crate::aes::BLOCK_SIZE - 8;
+    iv[tail..].copy_from_slice(&sequence.to_be_bytes());
+    iv
+}
+
+/// Nilai atribut `IV` pada `#EXT-X-KEY` → 16 byte.
+///
+/// RFC 8216 §4.3.4.4 mendefinisikannya sebagai bilangan bulat 128 bit dalam
+/// heksadesimal, dengan awalan `0x`/`0X`. Digitnya boleh kurang dari 32, dan
+/// itu berarti nol DI DEPAN — `IV=0x1` adalah angka satu, bukan satu byte di
+/// ujung. Membacanya sebagai `u128` lalu mengambil byte big-endian membuat
+/// aturan itu berlaku sendiri tanpa perlu diisi nol manual.
+pub fn parse_iv(text: &str) -> Result<[u8; crate::aes::BLOCK_SIZE]> {
+    let text = text.trim();
+    let lowered = text.to_ascii_lowercase();
+    let digits = lowered.strip_prefix("0x").unwrap_or(&lowered);
+    if digits.len() > 2 * crate::aes::BLOCK_SIZE {
+        bail!("#EXT-X-KEY IV=\"{text}\" lebih dari 32 digit heksadesimal (128 bit)");
+    }
+    // Panjangnya sudah dibatasi 32 digit, jadi satu-satunya cara gagal di sini
+    // adalah digit yang bukan heksadesimal (atau IV yang kosong).
+    let Ok(number) = u128::from_str_radix(digits, 16) else {
+        bail!("#EXT-X-KEY IV=\"{text}\" bukan angka heksadesimal 128 bit");
+    };
+    Ok(number.to_be_bytes())
 }
 
 /// Media playlist: daftar segmen yang benar-benar diunduh.
@@ -269,6 +346,13 @@ pub struct MediaPlaylist {
     /// Jumlah `#EXTINF`, dibulatkan ke milidetik.
     pub total_duration: f64,
     pub target_duration: Option<f64>,
+    /// `#EXT-X-MEDIA-SEQUENCE`: nomor segmen PERTAMA di playlist.
+    ///
+    /// Bukan hiasan. Kalau `#EXT-X-KEY` tidak menyebut `IV`, IV-nya adalah
+    /// nomor urut segmen (RFC 8216 §5.2), dan nomor itu = nilai ini + posisi
+    /// segmen. Playlist live yang digeser mulai dari ratusan ribu, jadi
+    /// menganggapnya nol membuat setiap segmen terdekripsi jadi sampah.
+    pub media_sequence: u64,
     /// `#EXT-X-ENDLIST` ada: playlist lengkap (VOD), bukan live yang tumbuh.
     pub ended: bool,
     pub playlist_type: Option<String>,
@@ -298,15 +382,37 @@ impl MediaPlaylist {
         }
     }
 
+    /// Playlist ini menyebut setidaknya satu kunci.
+    ///
+    /// "Terenkripsi" TIDAK sama dengan "tidak bisa diunduh": AES-128 dibuka DLM
+    /// sendiri. Yang menentukan bisa-tidaknya adalah [`unsupported_key`], jadi
+    /// keduanya dilaporkan terpisah ke `ManifestSummary`.
+    ///
+    /// [`unsupported_key`]: MediaPlaylist::unsupported_key
     pub fn encrypted(&self) -> bool {
         !self.keys.is_empty()
     }
 
+    /// Metode kunci pertama yang tidak bisa dibuka DLM, untuk pesan penolakan.
+    ///
+    /// `None` berarti playlist ini bisa diunduh: tidak menyebut kunci sama
+    /// sekali, atau seluruh kuncinya AES-128.
+    pub fn unsupported_key(&self) -> Option<String> {
+        for key in &self.keys {
+            if !key.is_supported() {
+                return Some(key.describe());
+            }
+        }
+        None
+    }
+
     /// Satu baris ringkasan untuk log diagnostik dan pesan ke user.
     ///
-    /// Sengaja menyebut hal-hal yang membuat stream TIDAK bisa diunduh
-    /// (enkripsi, audio terpisah, live) supaya alasan penolakan terlihat
-    /// tanpa harus membaca playlist-nya sendiri.
+    /// Sengaja menyebut hal-hal yang membuat stream TIDAK bisa diunduh (audio
+    /// terpisah, live, metode kunci yang tidak bisa dibuka) DAN hal-hal yang
+    /// mengubah cara unduhannya dikerjakan (enkripsi AES-128, segmen yang
+    /// berbagi berkas, discontinuity), supaya alasan penolakan — dan pekerjaan
+    /// ekstra yang akan terjadi — terlihat tanpa membaca playlist-nya sendiri.
     pub fn describe(&self) -> String {
         let mut parts = vec![format!("{} segmen", self.segments.len())];
         parts.push(format!("durasi {} dtk", self.total_duration));
@@ -431,7 +537,18 @@ pub struct ManifestSummary {
     pub segment_count: usize,
     pub duration_secs: f64,
     pub ended: bool,
+    /// Playlist menyebut setidaknya satu `#EXT-X-KEY` yang aktif.
+    ///
+    /// Ini BUKAN alasan penolakan lagi: AES-128 terenkripsi dan tetap bisa
+    /// diunduh. Yang menolak adalah [`unsupported_key`](Self::unsupported_key).
     pub encrypted: bool,
+    /// Metode `#EXT-X-KEY` yang tidak bisa dibuka DLM, kalau ada.
+    ///
+    /// Dipisah dari `encrypted` supaya alasan penolakan bisa menyebut
+    /// metodenya. "Playlist terenkripsi" saja tidak bisa ditindaklanjuti user:
+    /// untuk AES-128 jawabannya "coba versi DLM yang lebih baru", untuk
+    /// SAMPLE-AES jawabannya "tidak akan pernah bisa".
+    pub unsupported_key: Option<String>,
     pub external_audio: bool,
     /// Ekstensi berkas hasil penggabungan segmen: `ts` atau `mp4`.
     pub container: &'static str,
@@ -462,6 +579,7 @@ impl ManifestSummary {
             duration_secs: media.total_duration,
             ended: media.ended,
             encrypted: media.encrypted(),
+            unsupported_key: media.unsupported_key(),
             external_audio,
             container: media.output_extension(),
             detail: media.describe(),
@@ -481,12 +599,12 @@ impl ManifestSummary {
                     .to_string(),
             );
         }
-        if self.encrypted {
-            return Some(
-                "playlist terenkripsi (#EXT-X-KEY); dekripsi AES-128 belum \
-                 diimplementasikan"
-                    .to_string(),
+        if let Some(method) = &self.unsupported_key {
+            let reason = format!(
+                "playlist terenkripsi dengan {method}; yang bisa dibuka DLM \
+                 sendiri hanya AES-128 (#EXT-X-KEY:METHOD=AES-128)"
             );
+            return Some(reason);
         }
         if self.external_audio {
             return Some(
@@ -545,6 +663,10 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
     let mut playlist_type: Option<String> = None;
     let mut init_segment: Option<Segment> = None;
     let mut keys: Vec<KeyMethod> = Vec::new();
+    // Kunci yang berlaku untuk segmen BERIKUTNYA. `keys` di atas hanya daftar
+    // untuk ringkasan; yang menentukan dekripsi tiap segmen adalah nilai ini.
+    let mut current_key: Option<KeyMethod> = None;
+    let mut media_sequence = 0u64;
     let mut discontinuities = 0usize;
 
     // State tag yang menunggu baris URI berikutnya.
@@ -590,6 +712,7 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                     url,
                     duration,
                     byte_range,
+                    key: current_key.clone(),
                 });
                 total_duration += duration;
             } else {
@@ -654,16 +777,26 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                         url: resolve(&base, uri)?,
                         duration: 0.0,
                         byte_range,
+                        key: current_key.clone(),
                     });
                 }
             }
             "EXT-X-KEY" => {
-                if let Some(key) = parse_key(&base, value)? {
-                    if !keys.contains(&key) {
-                        keys.push(key);
+                // Berlaku untuk semua segmen SESUDAH tag ini sampai tag kunci
+                // berikutnya. `METHOD=NONE` dilaporkan `parse_key` sebagai
+                // `None`, dan artinya sisa playlist tidak terenkripsi — jadi
+                // kuncinya harus benar-benar dikosongkan, bukan dibiarkan.
+                match parse_key(&base, value)? {
+                    Some(key) => {
+                        if !keys.contains(&key) {
+                            keys.push(key.clone());
+                        }
+                        current_key = Some(key);
                     }
+                    None => current_key = None,
                 }
             }
+            "EXT-X-MEDIA-SEQUENCE" => media_sequence = parse_media_sequence(value)?,
             "EXT-X-DISCONTINUITY" => discontinuities += 1,
             "EXT-X-MEDIA" => {
                 let attrs = parse_attributes(value);
@@ -674,8 +807,8 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                     _ => {}
                 }
             }
-            // Tag lain (VERSION, MEDIA-SEQUENCE, PROGRAM-DATE-TIME, …) tidak
-            // memengaruhi cara segmen diunduh.
+            // Tag lain (VERSION, PROGRAM-DATE-TIME, …) tidak memengaruhi cara
+            // segmen diunduh.
             _ => {}
         }
     }
@@ -695,12 +828,27 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
         segments,
         total_duration: round_millis(total_duration),
         target_duration,
+        media_sequence,
         ended,
         playlist_type,
         init_segment,
         keys,
         discontinuities,
     }))
+}
+
+/// `#EXT-X-MEDIA-SEQUENCE:<n>` — nomor segmen pertama di playlist.
+///
+/// Angka yang rusak ditolak, bukan dianggap nol: nilai ini adalah IV bawaan
+/// setiap segmen yang kuncinya tidak menyebut `IV`. Menebaknya berarti
+/// mendekripsi seluruh segmen dengan IV yang salah, dan hasilnya berkas yang
+/// tampak utuh ukurannya tapi tidak bisa diputar.
+fn parse_media_sequence(value: &str) -> Result<u64> {
+    let text = value.trim();
+    let Ok(number) = text.parse::<u64>() else {
+        bail!("#EXT-X-MEDIA-SEQUENCE bukan angka: {value}");
+    };
+    Ok(number)
 }
 
 /// Angka durasi yang layak dipakai: hingga dan positif.
@@ -1656,7 +1804,7 @@ video.m3u8
     }
 
     #[test]
-    fn encrypted_stream_explains_itself() {
+    fn an_unsupported_key_method_names_itself_in_the_refusal() {
         let summary = ManifestSummary {
             kind: Kind::Hls,
             playlist_url: "https://cdn.test/i.m3u8".to_string(),
@@ -1664,17 +1812,45 @@ video.m3u8
             duration_secs: 40.0,
             ended: true,
             encrypted: true,
+            unsupported_key: Some("SAMPLE-AES".to_string()),
             external_audio: false,
             container: "ts",
             detail: String::new(),
             quality: None,
         };
-        let reason = summary.blocker().expect("stream terenkripsi ditolak");
+        let reason = summary.blocker().expect("metode kunci tak didukung ditolak");
         assert!(reason.contains("enkripsi"), "{reason}");
+        // Metodenya wajib disebut: "playlist terenkripsi" saja tidak bisa
+        // ditindaklanjuti user, dan untuk SAMPLE-AES jawabannya memang
+        // "tidak akan pernah bisa", bukan "coba lagi nanti".
+        assert!(reason.contains("SAMPLE-AES"), "{reason}");
+        assert!(reason.contains("AES-128"), "alternatifnya disebut: {reason}");
+    }
+
+    #[test]
+    fn aes128_is_encrypted_but_is_no_longer_a_blocker() {
+        // Persis keadaan yang dulu ditolak: `encrypted` true, tapi tidak ada
+        // metode yang di luar jangkauan, jadi tidak ada alasan untuk menolak.
+        let summary = ManifestSummary {
+            kind: Kind::Hls,
+            playlist_url: "https://cdn.test/i.m3u8".to_string(),
+            segment_count: 10,
+            duration_secs: 40.0,
+            ended: true,
+            encrypted: true,
+            unsupported_key: None,
+            external_audio: false,
+            container: "ts",
+            detail: String::new(),
+            quality: None,
+        };
+        assert_eq!(summary.blocker(), None);
     }
 
     #[test]
     fn dash_is_refused_before_anything_else() {
+        // Ketiga penghalang lain diisi sekaligus: yang diuji adalah URUTAN,
+        // jadi pesannya harus yang DASH walau kunci dan audio juga bermasalah.
         let summary = ManifestSummary {
             kind: Kind::Dash,
             playlist_url: "https://cdn.test/m.mpd".to_string(),
@@ -1682,6 +1858,7 @@ video.m3u8
             duration_secs: 0.0,
             ended: false,
             encrypted: true,
+            unsupported_key: Some("SAMPLE-AES".to_string()),
             external_audio: true,
             container: "ts",
             detail: String::new(),
@@ -1700,6 +1877,7 @@ video.m3u8
             duration_secs: 40.0,
             ended: true,
             encrypted: false,
+            unsupported_key: None,
             external_audio: true,
             container: "ts",
             detail: String::new(),
@@ -1718,6 +1896,7 @@ video.m3u8
             duration_secs: 0.0,
             ended: false,
             encrypted: false,
+            unsupported_key: None,
             external_audio: false,
             container: "ts",
             detail: String::new(),
@@ -1735,6 +1914,7 @@ video.m3u8
             duration_secs: 1800.0,
             ended: true,
             encrypted: false,
+            unsupported_key: None,
             external_audio: false,
             container: "ts",
             detail: String::new(),

@@ -708,10 +708,11 @@ impl App {
             return;
         }
 
-        // Stream yang jelas tidak bisa diunduh (DASH, terenkripsi, audio di
-        // playlist terpisah) ditolak DI SINI, bukan dari worker: worker akan
-        // mengulang kegagalan yang sama beberapa kali lewat retry otomatis, dan
-        // pesannya perlu menyebut apa yang terdeteksi beserta durasinya.
+        // Stream yang jelas tidak bisa diunduh (DASH, metode kunci yang tidak
+        // bisa dibuka DLM, audio di playlist terpisah) ditolak DI SINI, bukan
+        // dari worker: worker akan mengulang kegagalan yang sama beberapa kali
+        // lewat retry otomatis, dan pesannya perlu menyebut apa yang terdeteksi
+        // beserta durasinya.
         let blocked = task.manifest.as_ref().and_then(|summary| {
             let reason = summary.blocker()?;
             Some(format!(
@@ -1889,6 +1890,7 @@ mod tests {
             duration_secs: 18.0,
             ended: true,
             encrypted: false,
+            unsupported_key: None,
             external_audio: false,
             container: "ts",
             detail: "3 segmen".into(),

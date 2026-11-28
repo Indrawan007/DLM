@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+use crate::aes;
 use crate::stream;
 
 // ═══════════════════════════════════════════
@@ -343,6 +344,14 @@ pub enum DownloadEvent {
 /// lebih murah daripada mengulang seluruh unduhan — tetapi retry tanpa batas
 /// akan menyembunyikan playlist yang memang sudah kedaluwarsa.
 const MAX_SEGMENT_ATTEMPTS: u32 = 4;
+
+/// Batas ukuran jawaban server kunci, dalam byte.
+///
+/// Kunci AES-128 SELALU 16 byte (RFC 8216 §4.3.4.4), jadi angka ini bukan
+/// kelonggaran melainkan pagar: URI kunci yang ternyata dilayani halaman login
+/// atau pesan galat CDN bisa mengirim ratusan kilobyte, dan body sebesar itu
+/// tidak perlu dibaca untuk tahu bahwa jawabannya bukan kunci.
+const MAX_KEY_BYTES: u64 = 65_536;
 
 /// Hasil satu percobaan mengunduh satu segmen.
 enum SegmentOutcome {
@@ -1136,12 +1145,20 @@ impl Downloader {
         // mengunduh berkas itu seluruhnya.
         let mut plan: Vec<(String, &str, Option<stream::ByteRange>)> =
             Vec::with_capacity(media.segments.len() + 1);
+        // Kunci tiap posisi, sejajar dengan `plan`. Disusun di sini karena IV
+        // bawaan bergantung pada NOMOR segmen, dan nomor itu = nilai
+        // `#EXT-X-MEDIA-SEQUENCE` + posisi segmen di dalam daftar `#EXTINF`.
+        let mut pending_keys: Vec<Option<SegmentKey>> = Vec::with_capacity(plan.capacity());
         if let Some(init) = &media.init_segment {
             plan.push((
                 stream::INIT_SEGMENT_NAME.to_string(),
                 init.url.as_str(),
                 init.byte_range,
             ));
+            // Init segment tidak punya nomor urut sendiri, jadi kalau ia
+            // terenkripsi playlist WAJIB menyebut IV (RFC 8216 §4.3.4.4).
+            let request = segment_key(init.key.as_ref(), None)?;
+            pending_keys.push(request);
         }
         for (index, segment) in media.segments.iter().enumerate() {
             plan.push((
@@ -1149,6 +1166,9 @@ impl Downloader {
                 segment.url.as_str(),
                 segment.byte_range,
             ));
+            let sequence = media.media_sequence.saturating_add(index as u64);
+            let request = segment_key(segment.key.as_ref(), Some(sequence))?;
+            pending_keys.push(request);
         }
 
         // Resume: segmen yang berkasnya sudah ada (tanpa akhiran `.part`) tidak
@@ -1160,8 +1180,7 @@ impl Downloader {
         // segment ikut terhitung). Nomor itulah yang disebut pesan error, jadi
         // nomornya tidak boleh bergeser walau pengambilannya tidak berurutan.
         let mut state = StreamState::new(plan.len());
-        let mut todo: Vec<(usize, String, PathBuf, Option<stream::ByteRange>)> =
-            Vec::with_capacity(plan.len());
+        let mut todo: Vec<PendingSegment> = Vec::with_capacity(plan.len());
         for (position, (name, url, byte_range)) in plan.iter().enumerate() {
             let destination = work_dir.join(name);
             let size = file_size(&destination).await;
@@ -1170,14 +1189,21 @@ impl Downloader {
                 state.done += 1;
                 continue;
             }
-            // URL-nya di-`String`, bukan dipinjam dari `plan`. Closure yang
-            // argumennya berisi pinjaman membuat future di dalamnya
-            // higher-ranked terhadap lifetime itu, dan rustc lalu gagal
-            // membuktikan `Send` untuk seluruh `download_stream` — errornya
-            // ("implementation of `FnOnce` is not general enough") muncul jauh
-            // dari sini, di setiap `tokio::spawn` yang membungkus unduhan.
-            // Satu alokasi per segmen jauh lebih murah daripada request-nya.
-            todo.push((position, (*url).to_string(), destination, *byte_range));
+            // Isinya owned semua, termasuk URL yang di-`String` alih-alih
+            // dipinjam dari `plan`. Closure yang argumennya berisi pinjaman
+            // membuat future di dalamnya higher-ranked terhadap lifetime itu,
+            // dan rustc lalu gagal membuktikan `Send` untuk seluruh
+            // `download_stream` — errornya ("implementation of `FnOnce` is not
+            // general enough") muncul jauh dari sini, di setiap `tokio::spawn`
+            // yang membungkus unduhan. `cipher` diisi sesudah lintasan ini,
+            // karena kunci hanya perlu diambil untuk segmen yang belum ada.
+            todo.push(PendingSegment {
+                position,
+                url: (*url).to_string(),
+                destination,
+                byte_range: *byte_range,
+                cipher: None,
+            });
         }
         if state.done > 0 {
             crate::diag::log(format!(
@@ -1186,6 +1212,49 @@ impl Downloader {
             ));
         }
         state.report(&tx, &tid, true).await;
+
+        // Kunci AES-128 diunduh sekarang, sebelum jendela dibuka, dan hanya
+        // untuk segmen yang benar-benar akan diunduh: unduhan yang dilanjutkan
+        // dengan seluruh segmen sudah di disk tidak boleh menyentuh server
+        // kunci sama sekali.
+        //
+        // Satu URI diambil SEKALI lalu dipakai bersama. Selain menghemat
+        // ratusan request identik, ini juga soal kebenaran: server kunci yang
+        // memakai nonce sekali pakai bisa membalas kunci BERBEDA (atau 403)
+        // untuk permintaan kedua, dan segmen yang tadinya sudah benar jadi
+        // tidak bisa dibuka.
+        //
+        // Cache-nya daftar kecil yang dipindai linear, bukan `HashMap`:
+        // playlist nyata menyebut satu atau dua URI kunci.
+        let mut cache: Vec<(String, [u8; aes::KEY_SIZE])> = Vec::new();
+        let mut terenkripsi = 0usize;
+        for pending in todo.iter_mut() {
+            let Some(request) = &pending_keys[pending.position] else {
+                continue;
+            };
+            let uri = request.uri.clone();
+            let known = cache.iter().position(|(cached, _)| *cached == uri);
+            let key = match known {
+                Some(index) => cache[index].1,
+                None => {
+                    let fetched = self.fetch_key(&uri, referer, cookie, &cancel).await?;
+                    cache.push((uri.clone(), fetched));
+                    fetched
+                }
+            };
+            pending.cipher = Some(SegmentCipher {
+                key,
+                iv: request.iv,
+            });
+            terenkripsi += 1;
+        }
+        if terenkripsi > 0 {
+            crate::diag::log(format!(
+                "🔑 {} segmen AES-128, {} URI kunci diunduh",
+                terenkripsi,
+                cache.len()
+            ));
+        }
 
         // Jendela paralel. Paralel aman di sini karena tiga hal yang sudah
         // benar lebih dulu: nama part file diturunkan dari INDEKS segmen
@@ -1203,10 +1272,15 @@ impl Downloader {
         // menuntutnya.
         let mut results = Box::pin(
             futures_util::stream::iter(todo)
-                .map(|(position, url, destination, byte_range)| async move {
-                    self.fetch_segment(&url, byte_range, &destination, info, token)
+                .map(|segment| async move {
+                    // Disalin lebih dulu: closure pesan error tidak boleh
+                    // meminjam `segment` lagi sesudah await-nya selesai, dan
+                    // nomor segmen yang disebut pesan tetap nomor menurut
+                    // playlist walau segmennya selesai tidak berurutan.
+                    let nomor = segment.position + 1;
+                    self.fetch_segment(&segment, info, token)
                         .await
-                        .with_context(|| format!("segmen ke-{} gagal", position + 1))
+                        .with_context(|| format!("segmen ke-{nomor} gagal"))
                 })
                 .buffer_unordered(window),
         );
@@ -1282,25 +1356,26 @@ impl Downloader {
     /// Part file hanya di-rename setelah seluruh segmen masuk dan di-fsync,
     /// jadi berkas tanpa akhiran `.part` selalu berarti "segmen ini utuh" —
     /// itulah penanda resume-nya, dan alasan satu segmen yang terpotong tidak
-    /// pernah masuk ke hasil penggabungan.
+    /// pernah masuk ke hasil penggabungan. Untuk segmen terenkripsi "utuh"
+    /// berarti juga sudah TERDEKRIPSI: isi direktori kerja selalu plaintext,
+    /// jadi resume tidak pernah menggabungkan ciphertext dengan plaintext.
     async fn fetch_segment(
         &self,
-        url: &str,
-        byte_range: Option<stream::ByteRange>,
-        destination: &Path,
+        segment: &PendingSegment,
         info: &FileInfo,
         cancel: &CancellationToken,
     ) -> Result<SegmentOutcome> {
-        let part_path = segment_part_path(destination);
+        let part_path = segment_part_path(&segment.destination);
         let mut attempt = 0u32;
         loop {
-            match self
-                .fetch_segment_once(url, byte_range, &part_path, info, cancel)
-                .await
-            {
+            // Satu percobaan = satu future yang dibuat dari nol: part file
+            // ditulis ulang tiap percobaan, jadi tidak ada state yang dibawa
+            // antar percobaan kecuali nomor attempt di atas.
+            let percobaan = self.fetch_segment_once(segment, &part_path, info, cancel);
+            match percobaan.await {
                 Ok(SegmentOutcome::Cancelled) => return Ok(SegmentOutcome::Cancelled),
                 Ok(SegmentOutcome::Complete(bytes)) => {
-                    tokio::fs::rename(&part_path, destination).await?;
+                    tokio::fs::rename(&part_path, &segment.destination).await?;
                     return Ok(SegmentOutcome::Complete(bytes));
                 }
                 Err(error) => {
@@ -1316,7 +1391,7 @@ impl Downloader {
                     }
                     crate::diag::log(format!(
                         "↻ {} dicoba ulang ({attempt}/{}): {error}",
-                        crate::ui::truncate(url, 48),
+                        crate::ui::truncate(&segment.url, 48),
                         MAX_SEGMENT_ATTEMPTS
                     ));
                     let backoff = Duration::from_secs(1u64 << attempt.min(4));
@@ -1330,14 +1405,21 @@ impl Downloader {
     }
 
     /// Satu percobaan mengambil satu segmen ke part file-nya.
+    ///
+    /// Untuk segmen terenkripsi, byte yang datang dari jaringan adalah
+    /// ciphertext dan yang ditulis ke part file adalah plaintext-nya. Dekripsi
+    /// berjalan di dalam loop penerimaan yang sama, bukan dalam lintasan
+    /// terpisah sesudah segmen selesai, supaya segmen sebesar apa pun tidak
+    /// pernah perlu ditahan utuh di memori.
     async fn fetch_segment_once(
         &self,
-        url: &str,
-        byte_range: Option<stream::ByteRange>,
+        segment: &PendingSegment,
         part_path: &Path,
         info: &FileInfo,
         cancel: &CancellationToken,
     ) -> Result<SegmentOutcome> {
+        let url = segment.url.as_str();
+        let byte_range = segment.byte_range;
         let mut request = with_context_headers(
             self.client.get(url),
             url,
@@ -1387,17 +1469,36 @@ impl Downloader {
         // boleh di-append, karena concat menuntut tiap segmen utuh.
         let mut file = File::create(part_path).await?;
         let mut chunks = resp.bytes_stream();
+        // Dua penghitung yang berbeda dan tidak boleh ditukar: `written` adalah
+        // byte CIPHERTEXT yang datang dari jaringan (dipakai memeriksa panjang
+        // `#EXT-X-BYTERANGE` dan batas bandwidth), `disimpan` adalah byte
+        // PLAINTEXT yang masuk part file (dipakai progress dan hasil akhir).
         let mut written = 0u64;
+        let mut disimpan = 0u64;
+        let mut decryptor = segment.cipher.map(SegmentDecryptor::new);
+        // Dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
+        let mut buffer: Vec<u8> = Vec::new();
         while let Some(chunk) = chunks.next().await {
             if cancel.is_cancelled() {
                 drop(file);
                 return Ok(SegmentOutcome::Cancelled);
             }
             let data = chunk.context("koneksi segmen terputus")?;
-            file.write_all(&data).await?;
+            match decryptor.as_mut() {
+                Some(decryptor) => {
+                    decryptor.push(&data, &mut buffer);
+                    file.write_all(&buffer).await?;
+                    disimpan += buffer.len() as u64;
+                }
+                None => {
+                    file.write_all(&data).await?;
+                    disimpan += data.len() as u64;
+                }
+            }
             written += data.len() as u64;
             // Limiter yang sama dengan unduhan berkas: batas di config berlaku
-            // untuk TOTAL bandwidth aplikasi, bukan per-unduhan.
+            // untuk TOTAL bandwidth aplikasi, bukan per-unduhan. Yang dihitung
+            // adalah byte jaringan, jadi enkripsi tidak membuatnya lebih murah.
             self.limiter.acquire(data.len() as u64).await;
         }
         if let Some(range) = byte_range {
@@ -1415,12 +1516,122 @@ impl Downloader {
             // Segmen kosong hampir selalu jawaban server yang terpotong.
             return Err(transient("server mengirim segmen kosong"));
         }
+        // Blok terakhir baru bisa dikerjakan di sini: padding PKCS#7 ada di
+        // blok itu, jadi panjang plaintext yang sebenarnya baru diketahui
+        // sesudah seluruh ciphertext masuk.
+        if let Some(decryptor) = decryptor.as_mut() {
+            decryptor.finish(&mut buffer)?;
+            file.write_all(&buffer).await?;
+            disimpan += buffer.len() as u64;
+        }
         // fsync SEBELUM rename. Tanpa ini, crash sesaat setelah rename bisa
         // meninggalkan segmen 0 byte yang dianggap lengkap oleh resume dan
         // ikut tergabung sebagai lubang di tengah video.
         sync_file(&mut file).await?;
         drop(file);
-        Ok(SegmentOutcome::Complete(written))
+        Ok(SegmentOutcome::Complete(disimpan))
+    }
+
+    /// Unduh kunci AES-128 untuk segmen terenkripsi, dengan retry untuk
+    /// kegagalan sementara.
+    ///
+    /// Kunci diambil SEKALI per URI, bukan sekali per segmen: playlist biasa
+    /// menyebut satu URI untuk ratusan segmen, dan beberapa server kunci memakai
+    /// nonce sekali pakai — permintaan kedua bisa dibalas kunci yang berbeda atau
+    /// 403, yang akan merusak segmen yang sudah benar.
+    async fn fetch_key(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; aes::KEY_SIZE]> {
+        let mut attempt = 0u32;
+        loop {
+            match self.fetch_key_once(url, referer, cookie).await {
+                Ok(key) => return Ok(key),
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Err(error);
+                    }
+                    attempt += 1;
+                    if !is_transient_error(&error) || attempt >= MAX_SEGMENT_ATTEMPTS {
+                        return Err(error);
+                    }
+                    crate::diag::log(format!(
+                        "↻ kunci {} dicoba ulang ({attempt}/{}): {error}",
+                        crate::ui::truncate(url, 48),
+                        MAX_SEGMENT_ATTEMPTS
+                    ));
+                    let backoff = Duration::from_secs(1u64 << attempt.min(4));
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = cancel.cancelled() => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Satu percobaan mengambil kunci.
+    ///
+    /// Batas ukuran jawabannya kecil dengan sengaja. Kunci AES-128 SELALU 16
+    /// byte, jadi jawaban yang jauh lebih besar hampir pasti bukan kunci:
+    /// halaman login, pesan galat CDN yang dibungkus HTTP 200, atau redirect ke
+    /// beranda. Menyimpan 200 KB hanya untuk mendapati kuncinya salah membuang
+    /// memori dan menutupi penyebabnya, karena 16 byte pertama HTML itu akan
+    /// dipakai sebagai kunci dan gejalanya jadi "padding rusak" di segmen.
+    async fn fetch_key_once(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cookie: Option<&Cookie>,
+    ) -> Result<[u8; aes::KEY_SIZE]> {
+        let resp = with_context_headers(self.client.get(url), url, referer, cookie)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            if is_retryable_status(status) {
+                return Err(transient(format!("HTTP {status} saat mengambil kunci")));
+            }
+            anyhow::bail!("HTTP {status} saat mengambil kunci AES-128");
+        }
+        // Ditolak SEBELUM body-nya dibaca: server yang menjawab URI kunci
+        // dengan halaman login bisa mengirim ratusan kilobyte, dan mengunduh
+        // itu hanya untuk mendapati panjangnya bukan 16 byte membuang memori
+        // sekaligus menunda pesan error-nya sampai ke user.
+        //
+        // Tanpa header `Content-Length` pemeriksaan ini lolos sendiri dan
+        // panjang yang sebenarnya ketahuan dari pemeriksaan "harus 16 byte" di
+        // bawah — sama jelasnya, hanya saja sesudah body-nya sudah masuk.
+        let declared = resp.content_length().unwrap_or(0);
+        if declared > MAX_KEY_BYTES {
+            anyhow::bail!(
+                "server kunci mengaku mengirim {declared} byte, di atas batas \
+                 {MAX_KEY_BYTES} byte; kemungkinan halaman HTML, bukan kunci"
+            );
+        }
+        let bytes = resp.bytes().await.context("gagal membaca kunci")?;
+        // Kunci ikut dihitung ke batas bandwidth: byte yang benar-benar lewat
+        // jaringan harus selalu terlihat oleh limiter, sekecil apa pun.
+        self.limiter.acquire(bytes.len() as u64).await;
+        if bytes.len() != aes::KEY_SIZE {
+            // Pesan ini menyebut ukuran apa adanya karena penyebabnya hampir
+            // selalu terlihat dari angkanya: 0 byte = kunci kosong, belasan
+            // sampai ribuan byte = halaman error atau JSON pembungkus.
+            anyhow::bail!(
+                "kunci dari {} berukuran {} byte, seharusnya {} byte",
+                crate::ui::truncate(url, 48),
+                bytes.len(),
+                aes::KEY_SIZE
+            );
+        }
+        let mut key = [0u8; aes::KEY_SIZE];
+        key.copy_from_slice(&bytes);
+        Ok(key)
     }
 
     // ── Chunked ──
@@ -1924,6 +2135,153 @@ pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
     let mut s = output_path.as_os_str().to_os_string();
     s.push(format!(".part.{}", index));
     PathBuf::from(s)
+}
+
+/// Kunci + IV satu segmen, sudah dalam bentuk siap pakai.
+///
+/// `Copy` dan hanya 32 byte, jadi bisa ikut dipindahkan ke dalam closure
+/// jendela paralel tanpa pinjaman apa pun — alasan yang sama dengan `String`
+/// untuk URL segmen di M4 4d: argumen closure yang berisi referensi membuat
+/// rustc gagal membuktikan `Send` untuk seluruh `download_stream`.
+#[derive(Clone, Copy)]
+struct SegmentCipher {
+    key: [u8; aes::KEY_SIZE],
+    iv: [u8; aes::BLOCK_SIZE],
+}
+
+/// Satu segmen yang masih harus diunduh.
+///
+/// Struct, bukan tuple: isinya dipindahkan ke dalam closure jendela paralel dan
+/// seluruh field-nya owned. `position` ikut dibawa supaya pesan error tetap
+/// menyebut nomor segmen menurut playlist walau segmennya selesai tidak
+/// berurutan.
+struct PendingSegment {
+    /// Posisi di `plan`, termasuk init segment kalau ada.
+    position: usize,
+    url: String,
+    destination: PathBuf,
+    byte_range: Option<stream::ByteRange>,
+    /// `None` untuk segmen yang tidak terenkripsi.
+    cipher: Option<SegmentCipher>,
+}
+
+/// Kunci satu posisi di `plan` sebagaimana tertulis di playlist, sebelum URI-nya
+/// benar-benar diunduh.
+struct SegmentKey {
+    uri: String,
+    iv: [u8; aes::BLOCK_SIZE],
+}
+
+/// Terjemahkan `#EXT-X-KEY` satu segmen menjadi kunci + IV yang pasti.
+///
+/// `sequence` adalah nomor urut segmen menurut `#EXT-X-MEDIA-SEQUENCE`. Untuk
+/// init segment nomornya `None`: init segment bukan bagian dari urutan `#EXTINF`,
+/// dan RFC 8216 §4.3.4.4 mewajibkan atribut `IV` tertulis kalau `#EXT-X-MAP`
+/// ikut terenkripsi. Tanpa IV tidak ada angka yang bisa dipakai menebak —
+/// memakai nomor segmen pertama atau nol sama-sama karangan, dan hasilnya
+/// berkas yang tidak bisa diputar.
+fn segment_key(
+    key: Option<&stream::KeyMethod>,
+    sequence: Option<u64>,
+) -> Result<Option<SegmentKey>> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let stream::KeyMethod::Aes128 { uri, iv } = key else {
+        // Sudah ditolak lebih dulu oleh `ManifestSummary::blocker`; cabang ini
+        // hanya tercapai kalau playlist berubah antara probe dan unduhan.
+        anyhow::bail!("metode kunci {} tidak bisa dibuka DLM", key.describe());
+    };
+    let iv_bytes = match (iv.as_deref(), sequence) {
+        (Some(text), _) => stream::parse_iv(text)?,
+        (None, Some(number)) => stream::sequence_iv(number),
+        (None, None) => anyhow::bail!(
+            "init segment terenkripsi AES-128 tanpa atribut IV; RFC 8216 §4.3.4.4 \
+             mewajibkannya untuk #EXT-X-MAP"
+        ),
+    };
+    Ok(Some(SegmentKey {
+        uri: uri.clone(),
+        iv: iv_bytes,
+    }))
+}
+
+/// Dekripsi AES-128-CBC yang berjalan sambil byte segmen tiba.
+///
+/// Segmen HLS berukuran ratusan kilobyte sampai beberapa megabyte, dan jendela
+/// paralel bisa memegang `num_chunks` segmen sekaligus — jadi menahan seluruh
+/// segmen di memori sebelum menulis apa pun akan mengalikan pemakaian memori
+/// dengan lebar jendela. CBC tidak menuntut itu: tiap blok hanya butuh blok
+/// ciphertext sebelumnya, jadi yang disimpan di sini cuma sisa yang belum genap
+/// satu blok (paling banyak 15 byte) dan IV yang sedang berjalan.
+///
+/// Blok TERAKHIR ditahan sampai aliran selesai, karena di situlah padding
+/// PKCS#7 berada dan hanya di situ panjang plaintext yang sebenarnya diketahui.
+struct SegmentDecryptor {
+    aes: aes::Aes128,
+    iv: [u8; aes::BLOCK_SIZE],
+    /// Ciphertext yang belum genap satu blok.
+    carry: Vec<u8>,
+    /// Byte plaintext yang sudah dikeluarkan sejauh ini.
+    emitted: u64,
+}
+
+impl SegmentDecryptor {
+    fn new(cipher: SegmentCipher) -> Self {
+        SegmentDecryptor {
+            aes: aes::Aes128::new(&cipher.key),
+            iv: cipher.iv,
+            carry: Vec::with_capacity(aes::BLOCK_SIZE * 2),
+            emitted: 0,
+        }
+    }
+
+    /// Masukkan ciphertext yang baru datang; plaintext yang sudah pasti
+    /// dikeluarkan lewat `out` (yang dikosongkan lebih dulu).
+    ///
+    /// `out` dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
+    fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        self.carry.extend_from_slice(data);
+        // SATU blok selalu ditahan di `carry`, yaitu blok terakhir dari apa
+        // yang sudah masuk. Blok itu baru boleh dibuka di `finish`: PKCS#7
+        // menaruh padding di sana, jadi sampai aliran benar-benar selesai
+        // tidak ada yang tahu berapa byte dari blok itu yang plaintext asli.
+        let ditahan = self.carry.len().saturating_sub(aes::BLOCK_SIZE);
+        let whole = ditahan - ditahan % aes::BLOCK_SIZE;
+        for chunk in self.carry[..whole].chunks_exact(aes::BLOCK_SIZE) {
+            let block: [u8; aes::BLOCK_SIZE] = chunk.try_into().expect("16 byte");
+            let plain = self.aes.cbc_decrypt_block(&block, &mut self.iv);
+            out.extend_from_slice(&plain);
+        }
+        self.carry.drain(..whole);
+        self.emitted += out.len() as u64;
+    }
+
+    /// Dekripsi blok terakhir dan buang padding PKCS#7.
+    ///
+    /// Gagal di sini berarti kuncinya salah — bukan gangguan jaringan — jadi
+    /// kesalahannya tidak dibuat "sementara": mencoba lagi dengan kunci yang
+    /// sama tidak akan mengubah apa pun, dan user perlu tahu bahwa yang keliru
+    /// adalah kuncinya.
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        // `push` selalu menyisakan tepat satu blok, jadi sesudah seluruh
+        // ciphertext masuk `carry` harus berisi 16 byte persis. Sisa yang lebih
+        // panjang berarti panjang ciphertext-nya sendiri yang bukan kelipatan
+        // 16: jawaban server terpotong, atau segmennya bukan AES-128-CBC.
+        if self.carry.len() != aes::BLOCK_SIZE {
+            let total = self.emitted + self.carry.len() as u64;
+            anyhow::bail!("ciphertext {total} byte bukan kelipatan 16, bukan AES-128-CBC");
+        }
+        let tail = self.carry.as_slice();
+        let block: [u8; aes::BLOCK_SIZE] = tail.try_into().expect("16 byte");
+        let plain = self.aes.cbc_decrypt_block(&block, &mut self.iv);
+        let keep = aes::strip_pkcs7(&plain).context("kunci atau IV salah untuk segmen ini")?;
+        out.extend_from_slice(&plain[..keep]);
+        self.emitted += keep as u64;
+        Ok(())
+    }
 }
 
 /// Lebar jendela unduhan segmen: berapa segmen diambil pada satu waktu.
@@ -2491,8 +2849,8 @@ mod tests {
         apply_filename_hint, chunk_plan, content_disposition_filename, extract_filename,
         is_retryable_status, is_transient_error, parse_content_range_start,
         parse_content_range_total, parse_unsatisfied_content_range, refill_and_spend,
-        sanitize_filename, segment_window, supports_ranges, transient, Cookie, FileInfo,
-        FilenameHint, RateLimiter, BURST_SECS,
+        sanitize_filename, segment_key, segment_window, supports_ranges, transient, Cookie,
+        FileInfo, FilenameHint, RateLimiter, SegmentCipher, SegmentDecryptor, BURST_SECS,
     };
 
     #[test]
@@ -2969,7 +3327,7 @@ mod tests {
     // ── Stream HLS: ditolak, bukan disimpan sebagai berkas video ──
 
     /// `FileInfo` berbentuk hasil probe sebuah playlist HLS.
-    fn hls(segment_count: usize, encrypted: bool, external_audio: bool) -> FileInfo {
+    fn hls(segment_count: usize, metode_kunci: Option<&str>, external_audio: bool) -> FileInfo {
         let mut info = probed("index.ts", false, false);
         info.manifest = Some(crate::stream::ManifestSummary {
             kind: crate::stream::Kind::Hls,
@@ -2977,7 +3335,8 @@ mod tests {
             segment_count,
             duration_secs: 1800.0,
             ended: true,
-            encrypted,
+            encrypted: metode_kunci.is_some(),
+            unsupported_key: metode_kunci.map(str::to_string),
             external_audio,
             container: "ts",
             detail: format!("{segment_count} segmen; VOD"),
@@ -2993,6 +3352,7 @@ mod tests {
                 url: "https://cdn.test/vod/init.mp4".into(),
                 duration: 0.0,
                 byte_range: None,
+                key: None,
             })
         } else {
             None
@@ -3003,10 +3363,12 @@ mod tests {
                     url: format!("https://cdn.test/vod/seg{index}.ts"),
                     duration: 6.0,
                     byte_range: None,
+                    key: None,
                 })
                 .collect(),
             total_duration: 6.0 * segments as f64,
             target_duration: Some(6.0),
+            media_sequence: 0,
             ended: true,
             playlist_type: Some("VOD".into()),
             init_segment: init,
@@ -4154,7 +4516,8 @@ frag1.m4s
         // berulang kali untuk sesuatu yang tidak akan pernah berhasil.
         let dir = work_dir_for_test("enkripsi");
         let cancel = tokio_util::sync::CancellationToken::new();
-        let (result, events) = run_download(&hls(10, true, false), &dir, cancel).await;
+        let info = hls(10, Some("SAMPLE-AES"), false);
+        let (result, events) = run_download(&info, &dir, cancel).await;
         let message = result.expect_err("stream terenkripsi ditolak").to_string();
         assert!(message.contains("enkripsi"), "{message}");
         assert!(events.is_empty(), "tidak boleh ada event: {events:?}");
@@ -4166,7 +4529,7 @@ frag1.m4s
     async fn audio_in_a_separate_playlist_is_refused_because_the_result_would_be_silent() {
         let dir = work_dir_for_test("audio");
         let cancel = tokio_util::sync::CancellationToken::new();
-        let (result, _) = run_download(&hls(10, false, true), &dir, cancel).await;
+        let (result, _) = run_download(&hls(10, None, true), &dir, cancel).await;
         let message = result.expect_err("audio terpisah ditolak").to_string();
         assert!(message.contains("bisu"), "{message}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4178,7 +4541,7 @@ frag1.m4s
         // 0 byte yang terlihat seperti unduhan berhasil.
         let dir = work_dir_for_test("kosong");
         let cancel = tokio_util::sync::CancellationToken::new();
-        let (result, _) = run_download(&hls(0, false, false), &dir, cancel).await;
+        let (result, _) = run_download(&hls(0, None, false), &dir, cancel).await;
         let message = result.expect_err("playlist kosong ditolak").to_string();
         assert!(message.contains("tidak memuat segmen"), "{message}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4196,6 +4559,7 @@ frag1.m4s
             duration_secs: 600.0,
             ended: true,
             encrypted: false,
+            unsupported_key: None,
             external_audio: false,
             container: "ts",
             detail: "12 segmen".into(),
@@ -4207,6 +4571,477 @@ frag1.m4s
         let message = result.expect_err("DASH ditolak").to_string();
         assert!(message.contains("DASH"), "{message}");
         assert!(message.contains("mux"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── AES-128: kunci, IV, dan dekripsi segmen HLS (M4 butir 4a) ──
+    //
+    // Seluruh ciphertext di bawah adalah FIXTURE: dibangkitkan pycryptodome
+    // (implementasi AES lain, bukan modul yang diuji) dan diverifikasi dua arah,
+    // enkripsi lalu dekripsi mengembalikan plaintext aslinya. Jadi tes di bagian
+    // ini tidak pernah membandingkan `src/aes.rs` dengan keluarannya sendiri —
+    // kalau ada yang keliru di S-box, di inversinya, atau di urutan ronde, byte
+    // hasilnya berbeda dan tesnya gagal.
+    //
+    // Dua kunci fixture dipakai bergantian:
+    //   KEY1 = ASCII `0123456789abcdef`
+    //   KEY2 = ASCII `kunci-kedua-1234`
+    // IV-nya nomor urut segmen sebagai 16 byte big-endian (RFC 8216 §5.2).
+    const KEY_SATU: &[u8] = b"0123456789abcdef";
+    const KEY_DUA: &[u8] = b"kunci-kedua-1234";
+
+    /// `AAAA` + padding, KEY1, IV 0.
+    const A0_CT: &str = "bf9970ef08619e83d1ff08b9e81d9b89";
+    /// `BBBBBB` + padding, KEY1, IV 1.
+    const A1_CT: &str = "1bf5fa3cd079139ad338daa42e1d45dd";
+    /// `CC` + padding, KEY1, IV 2.
+    const A2_CT: &str = "ab6ce4939524ba2ebf3fef269e0c1c68";
+    /// `0123456789abcdef` — plaintext tepat satu blok, jadi paddingnya satu
+    /// blok penuh dan ciphertext-nya 32 byte. KEY1, IV 1.
+    const B1_CT: &str = "\
+        f1cdcb107d4a9e9136a54e561c0e43ee\
+        28fda0f34d43d449c0e274998a75187e";
+    /// `DDDDDDDD` + padding, KEY2, IV 2.
+    const C2_CT: &str = "d84a10753e55cbef2954b70eecb09177";
+    /// `EEEE` + padding, KEY1, IV 5.
+    const D0_CT: &str = "0ac167e753a2f2a76e895ab7aad471b3";
+    /// `FFFFFFFFFF` + padding, KEY1, IV 6.
+    const D1_CT: &str = "3129f1599fd2cf8cea093da0ef660c21";
+    /// 100 byte `(i * 7 + 3) % 256` + padding → 112 byte ciphertext, KEY1,
+    /// IV 0. Satu-satunya fixture multi-blok: hanya ini yang memaksa dekriptor
+    /// bekerja lebih dari satu kali dalam satu segmen.
+    const E0_CT: &str = "\
+        815b697bfb386c7e247bc856a3928371\
+        299ba4aa8103eaa2355c80bba25d35ac\
+        1f19c7eb49268f3b437d8f2f0c0e46ed\
+        77b6e60083619090d9faa9b5815f86a7\
+        0336f3b6856bff1acb725fa9f129fb2a\
+        351c8924302fb974bf95421e07983fb7\
+        e1c4b7ba57fdf57ffedeb32f31cd3f59";
+
+    /// Hex tanpa spasi → byte, supaya fixture bisa ditulis persis seperti di
+    /// catatannya dan mudah dibandingkan dengan sumbernya.
+    fn hex(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() / 2);
+        for index in (0..text.len()).step_by(2) {
+            let pair = &text[index..index + 2];
+            bytes.push(u8::from_str_radix(pair, 16).expect("hex sah"));
+        }
+        bytes
+    }
+
+    /// Playlist AES-128 tiga segmen tanpa atribut `IV`: IV tiap segmen harus
+    /// diturunkan dari nomor urutnya, cocok dengan fixture A0/A1/A2.
+    const KEYED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXTINF:6.0,
+s1.ts
+#EXTINF:4.5,
+s2.ts
+#EXT-X-ENDLIST
+";
+
+    /// Playlist yang sama dengan `#EXT-X-MEDIA-SEQUENCE:5`: nomor urut segmen
+    /// pertama bukan nol lagi, jadi IV-nya bergeser lima (fixture D0/D1).
+    const SHIFTED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MEDIA-SEQUENCE:5
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXTINF:6.0,
+s1.ts
+#EXT-X-ENDLIST
+";
+
+    /// Rotasi kunci di tengah playlist: `#EXT-X-KEY` kedua mengganti yang
+    /// pertama dan menyebut IV eksplisit (fixture A0 lalu C2).
+    const ROTATING_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key1\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-KEY:METHOD=AES-128,URI=\"key2\",IV=0x00000000000000000000000000000002
+#EXTINF:6.0,
+s1.ts
+#EXT-X-ENDLIST
+";
+
+    /// Init segment terenkripsi. Kuncinya menyebut IV eksplisit — wajib, karena
+    /// `#EXT-X-MAP` tidak punya nomor urut (fixture B1 untuk init, A0 untuk
+    /// segmen pertama).
+    const INIT_KEYED_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x00000000000000000000000000000001
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-ENDLIST
+";
+
+    /// Init segment terenkripsi TANPA IV. Tidak ada nomor urut yang bisa
+    /// menebaknya, jadi harus ditolak sebelum satu byte pun diunduh.
+    const INIT_WITHOUT_IV_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-KEY:METHOD=AES-128,URI=\"key\"
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:6.0,
+s0.ts
+#EXT-X-ENDLIST
+";
+
+    /// Hasil satu unduhan yang diamati dari sisi server.
+    struct Observed {
+        server: TestServer,
+        info: FileInfo,
+        result: anyhow::Result<()>,
+        dir: std::path::PathBuf,
+    }
+
+    /// Probe lalu unduh, dan kembalikan juga pegangan ke server uji.
+    ///
+    /// [`probe_and_download`] tidak cukup untuk bagian ini: "satu URI kunci
+    /// diambil sekali untuk ratusan segmen" hanya terlihat dari sisi server.
+    async fn download_observed(
+        routes: Vec<(String, String, Vec<u8>)>,
+        path: &str,
+        label: &str,
+    ) -> Observed {
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}{path}", server.base)).await;
+        let dir = work_dir_for_test(label);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        Observed {
+            server,
+            info,
+            result,
+            dir,
+        }
+    }
+
+    /// Berapa kali server uji menjawab satu path.
+    fn requests_for(server: &TestServer, path: &str) -> usize {
+        let selesai = server.finished.lock().unwrap();
+        selesai.iter().filter(|item| *item == path).count()
+    }
+
+    #[test]
+    fn the_iv_written_in_the_playlist_beats_the_segment_number() {
+        let uri = "https://kunci.test/satu";
+        let tertulis = crate::stream::KeyMethod::Aes128 {
+            uri: uri.into(),
+            iv: Some("0x00000000000000000000000000000009".into()),
+        };
+        // Nomor urutnya 0, tapi IV yang tertulis menyebut 9 — yang tertulis yang
+        // menang. Situs memakai IV eksplisit justru supaya segmen bisa diambil
+        // tidak berurutan tanpa mengubah hasil dekripsi.
+        let request = segment_key(Some(&tertulis), Some(0)).expect("IV eksplisit sah");
+        assert_eq!(request.uri, uri);
+        assert_eq!(request.iv, crate::stream::sequence_iv(9));
+
+        let tanpa_iv = crate::stream::KeyMethod::Aes128 {
+            uri: uri.into(),
+            iv: None,
+        };
+        let request = segment_key(Some(&tanpa_iv), Some(5)).expect("IV dari nomor urut");
+        assert_eq!(request.uri, uri);
+        assert_eq!(request.iv, crate::stream::sequence_iv(5));
+
+        // Segmen yang tidak punya `#EXT-X-KEY` berlaku tidak meminta kunci.
+        assert!(segment_key(None, Some(0)).expect("tanpa kunci").is_none());
+    }
+
+    #[test]
+    fn an_encrypted_init_segment_without_iv_cites_the_rule_it_breaks() {
+        let tanpa_iv = crate::stream::KeyMethod::Aes128 {
+            uri: "https://kunci.test/satu".into(),
+            iv: None,
+        };
+        let error = segment_key(Some(&tanpa_iv), None).expect_err("init segment tanpa IV");
+        let message = error.to_string();
+        // Bukan "kunci salah" yang samar. Yang kurang adalah atribut IV pada
+        // `#EXT-X-KEY` yang berlaku untuk `#EXT-X-MAP`, dan itu bisa diperbaiki
+        // oleh siapa pun yang membaca pesannya.
+        assert!(message.contains("IV"), "{message}");
+        assert!(message.contains("#EXT-X-MAP"), "{message}");
+    }
+
+    #[test]
+    fn a_key_method_dlm_cannot_open_is_named_even_on_the_download_path() {
+        // Di jalur normal `ManifestSummary::blocker` menolak lebih dulu. Cabang
+        // ini tercapai kalau playlist live berubah antara probe dan unduhan,
+        // jadi ia tetap harus menyebut metodenya — bukan diam-diam memakai
+        // nomor segmen sebagai IV lalu menghasilkan berkas rusak.
+        let metode = crate::stream::KeyMethod::SampleAes;
+        let error = segment_key(Some(&metode), Some(0)).expect_err("SAMPLE-AES ditolak");
+        assert!(error.to_string().contains("SAMPLE-AES"), "{error}");
+    }
+
+    #[test]
+    fn the_decryptor_survives_chunk_edges_that_ignore_block_boundaries() {
+        // Chunk dari jaringan tidak pernah rapi 16 byte: TLS memotong di mana
+        // saja. Ciphertext 112 byte disuapkan 7 byte sekali supaya setiap batas
+        // blok jatuh di tengah chunk, dan plaintextnya harus tetap persis.
+        let cipher = SegmentCipher {
+            key: KEY_SATU.try_into().expect("16 byte"),
+            iv: crate::stream::sequence_iv(0),
+        };
+        let mut decryptor = SegmentDecryptor::new(cipher);
+        let mut out: Vec<u8> = Vec::new();
+        let mut plain: Vec<u8> = Vec::new();
+        for chunk in hex(E0_CT).chunks(7) {
+            decryptor.push(chunk, &mut out);
+            plain.extend_from_slice(&out);
+        }
+        decryptor.finish(&mut out).expect("padding sah");
+        plain.extend_from_slice(&out);
+
+        let expected: Vec<u8> = (0..100u32)
+            .map(|index| ((index * 7 + 3) % 256) as u8)
+            .collect();
+        assert_eq!(plain, expected);
+        assert_eq!(plain.len(), 100, "padding terbuang, bukan ikut tertulis");
+    }
+
+    #[test]
+    fn a_segment_that_is_not_a_whole_number_of_blocks_is_reported() {
+        // Server yang memutus jawaban di tengah blok menghasilkan ciphertext
+        // yang panjangnya bukan kelipatan 16. Menebak — membuang sisanya —
+        // memberi user video rusak tanpa penjelasan apa pun.
+        let cipher = SegmentCipher {
+            key: KEY_SATU.try_into().expect("16 byte"),
+            iv: crate::stream::sequence_iv(0),
+        };
+        let mut decryptor = SegmentDecryptor::new(cipher);
+        let mut out: Vec<u8> = Vec::new();
+        decryptor.push(&hex(E0_CT)[..20], &mut out);
+        let error = decryptor.finish(&mut out).expect_err("20 byte bukan kelipatan 16");
+        assert!(error.to_string().contains("kelipatan 16"), "{error}");
+        assert!(!is_transient_error(&error), "bukan gangguan jaringan");
+    }
+
+    #[tokio::test]
+    async fn aes128_segments_reach_disk_decrypted() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(A1_CT)),
+            route("/hls/s2.ts", "video/mp2t", &hex(A2_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-dasar").await;
+        uji.result.expect("playlist AES-128 diunduh");
+
+        let manifest = uji.info.manifest.expect("manifest");
+        assert!(manifest.encrypted, "playlist ini memang terenkripsi");
+        assert!(manifest.blocker().is_none(), "AES-128 bukan alasan menolak");
+
+        // AAAA + BBBBBB + CC. Padding tiap segmen terbuang, jadi hasilnya persis
+        // plaintext asli dan bukan kelipatan 16 byte — itulah bedanya "terbuka"
+        // dari "ciphertext disimpan apa adanya".
+        let output = uji.dir.join(&uji.info.filename);
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
+        assert!(!super::stream_work_dir(&output).exists(), "sisa segmen");
+        // Satu URI untuk tiga segmen = SATU request kunci.
+        assert_eq!(requests_for(&uji.server, "/hls/key"), 1);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn the_media_sequence_shifts_the_iv_of_every_segment() {
+        // Playlist live dan arsip TV mulai dari nomor yang bukan nol. Kalau
+        // IV-nya dihitung dari posisi di dalam daftar (0, 1, 2) dan bukan dari
+        // `#EXT-X-MEDIA-SEQUENCE` + posisi, setiap segmen terbuka jadi sampah
+        // walau kuncinya sudah benar.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, SHIFTED_PLAYLIST.as_bytes()),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/s0.ts", "video/mp2t", &hex(D0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(D1_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-urutan").await;
+        uji.result.expect("playlist dengan MEDIA-SEQUENCE diunduh");
+        assert_eq!(uji.info.manifest.expect("manifest").segment_count, 2);
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"EEEEFFFFFFFFFF"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_ext_x_key_rotates_the_key_mid_playlist() {
+        // Rotasi kunci terjadi tiap beberapa menit di siaran berbayar. Kunci
+        // yang berlaku untuk satu segmen adalah `#EXT-X-KEY` terakhir SEBELUM
+        // segmen itu, dan boleh menyebut IV sendiri.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, ROTATING_PLAYLIST.as_bytes()),
+            route("/hls/key1", "application/octet-stream", KEY_SATU),
+            route("/hls/key2", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+            route("/hls/s1.ts", "video/mp2t", &hex(C2_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-rotasi").await;
+        uji.result.expect("rotasi kunci diunduh");
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"AAAADDDDDDDD"
+        );
+        // Masing-masing URI diambil sekali, tidak lebih.
+        assert_eq!(requests_for(&uji.server, "/hls/key1"), 1);
+        assert_eq!(requests_for(&uji.server, "/hls/key2"), 1);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_init_segment_keeps_its_padding_block_out() {
+        // `#EXT-X-MAP` ikut terenkripsi pada HLS fMP4. Fixturnya sengaja
+        // plaintext tepat satu blok: PKCS#7 lalu menambah SATU BLOK PENUH
+        // padding, jadi ciphertext-nya 32 byte untuk 16 byte isi. Kalau blok
+        // padding itu tidak dibuang, hasilnya punya 16 byte sampah persis di
+        // depan kotak `moov` dan pemutar menolaknya tanpa pesan yang jelas.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, INIT_KEYED_PLAYLIST.as_bytes()),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/init.mp4", "video/mp4", &hex(B1_CT)),
+            route("/hls/s0.ts", "video/mp4", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-init").await;
+        uji.result.expect("init segment terenkripsi diunduh");
+        assert_eq!(uji.info.manifest.expect("manifest").container, "mp4");
+        assert_eq!(
+            std::fs::read(uji.dir.join(&uji.info.filename)).unwrap(),
+            b"0123456789abcdefAAAA"
+        );
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_init_segment_without_iv_is_refused_before_anything_is_fetched() {
+        let routes = vec![
+            route(
+                "/hls/vod.m3u8",
+                PLAYLIST_TYPE,
+                INIT_WITHOUT_IV_PLAYLIST.as_bytes(),
+            ),
+            route("/hls/key", "application/octet-stream", KEY_SATU),
+            route("/hls/init.mp4", "video/mp4", &hex(B1_CT)),
+            route("/hls/s0.ts", "video/mp4", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-init-tanpa-iv").await;
+        let error = uji.result.expect_err("init segment tanpa IV ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("#EXT-X-MAP"), "{message}");
+        // Tidak ada yang diunduh. Menolak di depan lebih murah daripada
+        // mengunduh init segment lalu mendapati hasilnya tidak bisa diputar.
+        assert_eq!(requests_for(&uji.server, "/hls/init.mp4"), 0);
+        assert_eq!(requests_for(&uji.server, "/hls/s0.ts"), 0);
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_reported_as_a_wrong_key_not_as_a_flaky_network() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // Kunci yang salah untuk fixture kelompok A.
+            route("/hls/key", "application/octet-stream", KEY_DUA),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-salah").await;
+        let error = uji.result.expect_err("kunci salah harus gagal");
+        let message = format!("{error:#}");
+        // Kunci yang salah muncul sebagai padding yang rusak. Itu BUKAN
+        // kegagalan sementara: mengulang dengan kunci yang sama tidak akan
+        // pernah berhasil, jadi empat percobaan hanya menunda satu-satunya
+        // informasi yang dibutuhkan user.
+        assert!(message.contains("kunci atau IV salah"), "{message}");
+        assert!(message.contains("0x4b"), "{message}");
+        assert!(!is_transient_error(&error), "bukan kegagalan sementara");
+        assert_eq!(requests_for(&uji.server, "/hls/s0.ts"), 1, "tanpa retry");
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_key_answer_that_is_not_sixteen_bytes_names_its_length() {
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // Bentuk yang nyata: proxy kunci menjawab JSON pembungkus, bukan 16
+            // byte mentahnya.
+            route("/hls/key", "application/json", &[b'7'; 32]),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-32").await;
+        let error = uji.result.expect_err("kunci 32 byte ditolak");
+        let message = format!("{error:#}");
+        assert!(message.contains("32 byte"), "{message}");
+        assert!(message.contains("16 byte"), "{message}");
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_key_uri_that_answers_a_web_page_is_refused_before_its_body_is_read() {
+        // URI kunci yang kedaluwarsa sering dibelokkan ke halaman login dengan
+        // HTTP 200. Membaca puluhan kilobyte hanya untuk mendapati kuncinya
+        // salah juga menyembunyikan penyebabnya: 16 byte pertama HTML itu akan
+        // dipakai sebagai kunci dan gejalanya pindah jadi "padding rusak".
+        let halaman = vec![b'.'; super::MAX_KEY_BYTES as usize + 2_048];
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            route("/hls/key", "text/html", &halaman),
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let uji = download_observed(routes, "/hls/vod.m3u8", "aes-kunci-html").await;
+        let error = uji.result.expect_err("halaman HTML bukan kunci");
+        let message = format!("{error:#}");
+        assert!(message.contains("bukan kunci"), "{message}");
+        assert!(!message.contains("padding"), "gejalanya bukan di segmen: {message}");
+        let _ = std::fs::remove_dir_all(&uji.dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_encrypted_stream_never_asks_the_key_server() {
+        // Unduhan yang dilanjutkan dengan seluruh segmen sudah di disk tidak
+        // butuh kunci lagi: isinya sudah plaintext. Selain menghemat request,
+        // inilah yang membuat resume tetap selesai sesudah token kunci
+        // kedaluwarsa — yang justru sering terjadi karena jeda unduhan panjang.
+        let routes = vec![
+            route("/hls/vod.m3u8", PLAYLIST_TYPE, KEYED_PLAYLIST.as_bytes()),
+            // "/hls/key" sengaja TIDAK terdaftar: kalau kodenya masih
+            // menanyakannya, server menjawab 404 dan tes ini gagal terang-
+            // terangan, bukan lolos diam-diam.
+            route("/hls/s0.ts", "video/mp2t", &hex(A0_CT)),
+        ];
+        let server = serve_holding(routes, false, |_| std::time::Duration::ZERO).await;
+        let info = probe_url(&format!("{}/hls/vod.m3u8", server.base)).await;
+        let dir = work_dir_for_test("aes-resume");
+        let output = dir.join(&info.filename);
+        let work = super::stream_work_dir(&output);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(0)), b"AAAA").unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(1)), b"BBBBBB").unwrap();
+        std::fs::write(work.join(crate::stream::segment_name(2)), b"CC").unwrap();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("resume tanpa menyentuh server kunci");
+        assert_eq!(std::fs::read(&output).unwrap(), b"AAAABBBBBBCC");
+        assert_eq!(requests_for(&server, "/hls/key"), 0);
+        assert_eq!(requests_for(&server, "/hls/s0.ts"), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

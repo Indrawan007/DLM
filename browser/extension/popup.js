@@ -270,8 +270,9 @@ function renderStreams() {
                 "satu sendiri (tanpa ffmpeg), memilih kualitas dari master playlist — " +
                 "yang terbaik, atau yang terbaik di bawah batas yang Anda pilih di " +
                 "kartu stream — dan menyimpan hasilnya sebagai .ts atau .mp4. Stream " +
-                "terenkripsi ditolak DLM dengan alasannya, jadi tombolnya " +
-                "disembunyikan di sini."
+                "AES-128 ikut terunduh: DLM mengambil kuncinya dari URI yang tertulis " +
+                "di playlist lalu membuka segmennya sendiri. Metode lain (SAMPLE-AES) " +
+                "ditolak dengan alasannya, jadi tombolnya disembunyikan di sini."
         );
     }
     if (countKind(streams, "dash") > 0) {
@@ -332,12 +333,13 @@ function countKind(streams, kind) {
 // Boleh dikirim ke DLM kalau:
 //   - berkas media biasa (jalur Fase 1: URL http(s) yang diunduh apa adanya) dan
 //     jumlahnya masih masuk akal untuk satu halaman, ATAU
-//   - manifest HLS yang tidak terenkripsi (jalur Fase 3: DLM mengunduh segmen
-//     sendiri dan memilih kualitas dari master playlist).
+//   - manifest HLS yang kuncinya bisa dibuka DLM sendiri (jalur Fase 3: DLM
+//     mengunduh segmen sendiri dan memilih kualitas dari master playlist).
 //
-// DASH dan HLS terenkripsi tidak pernah ditawar: DLM menolaknya dengan alasan
-// yang jelas, dan tombol yang hanya menghasilkan baris error di DLM tidak
-// membantu siapa pun. Alasannya tetap ditampilkan sebagai peringatan di kartu.
+// DASH dan HLS dengan metode kunci yang tidak bisa dibuka DLM tidak pernah
+// ditawar: DLM menolaknya dengan alasan yang jelas, dan tombol yang hanya
+// menghasilkan baris error di DLM tidak membantu siapa pun. Alasannya tetap
+// ditampilkan sebagai peringatan di kartu.
 function canSend(stream, streams) {
     if (!stream) {
         return false;
@@ -365,13 +367,28 @@ function isDownloadableHls(stream) {
     if (!manifest || manifest.error) {
         return true;
     }
-    return activeKeyMethods(manifest).length === 0;
+    return unsupportedKeyMethods(manifest).length === 0;
 }
 
 // Metode enkripsi yang benar-benar aktif (`METHOD=NONE` bukan enkripsi).
 function activeKeyMethods(manifest) {
     const methods = manifest && Array.isArray(manifest.keyMethods) ? manifest.keyMethods : [];
     return methods.filter((method) => method !== "NONE");
+}
+
+// Metode aktif yang TIDAK bisa dibuka DLM sendiri.
+//
+// Cermin `KeyMethod::is_supported` di src/stream.rs — keduanya harus setuju,
+// karena tombol di panel ini menjanjikan apa yang akan dilakukan DLM.
+//
+// AES-128 bisa dibuka: kuncinya diunduh dari URI yang tertulis di playlist dan
+// SELURUH segmen adalah ciphertext AES-128-CBC penuh dengan padding PKCS#7,
+// jadi membukanya tidak perlu tahu apa pun tentang isi segmennya. SAMPLE-AES
+// tidak: yang terenkripsi di sana hanya sebagian NAL unit, sisanya dibiarkan
+// terbuka, jadi membukanya butuh parser TS/MP4 dan hasilnya tetap tidak bisa
+// diputar pemutar biasa tanpa dekripsi CENC.
+function unsupportedKeyMethods(manifest) {
+    return activeKeyMethods(manifest).filter((method) => method !== "AES-128");
 }
 
 function renderStream(stream, streams) {
@@ -557,18 +574,30 @@ function manifestWarning(stream) {
     if (stream.kind === "dash" && manifest.contentProtections > 0) {
         return "Ada ContentProtection — kemungkinan ber-DRM dan tidak bisa diunduh.";
     }
-    const methods = activeKeyMethods(manifest);
-    if (methods.length) {
-        // AES-128 sekalipun: kuncinya bisa diunduh, tapi dekripsi CBC-nya belum
-        // ada di DLM, dan berkas hasil concat segmen terenkripsi tidak bisa
-        // diputar. Mengatakan "di luar cakupan downloader segmen biasa" ketika
-        // downloader-nya sudah ada hanya membingungkan.
-        return "Enkripsi " + methods.join("/") + " — downloader segmen DLM belum " +
-            "membuka stream terenkripsi, jadi tombol kirim disembunyikan.";
+    const ditolak = unsupportedKeyMethods(manifest);
+    if (ditolak.length) {
+        return "Enkripsi " + ditolak.join("/") + " — DLM hanya bisa membuka " +
+            "AES-128 sendiri, jadi tombol kirim disembunyikan.";
     }
-    if (stream.kind === "hls" && !manifest.ended && !manifest.isMaster) {
-        return "Stream live: tidak ada #EXT-X-ENDLIST, jadi yang diunduh DLM adalah " +
-            "snapshot segmen yang terdaftar saat ini.";
+    const live = stream.kind === "hls" && !manifest.ended && !manifest.isMaster;
+    if (live) {
+        // "Live" didahulukan dari catatan enkripsi: yang satu menentukan APA
+        // yang didapat user (snapshot, bukan seluruh siaran), yang lain hanya
+        // menjelaskan caranya. Keduanya dikatakan kalau keduanya berlaku.
+        const snapshot = "Stream live: tidak ada #EXT-X-ENDLIST, jadi yang diunduh " +
+            "DLM adalah snapshot segmen yang terdaftar saat ini.";
+        if (activeKeyMethods(manifest).length) {
+            return snapshot + " Segmennya AES-128: kuncinya diambil dari URI di playlist.";
+        }
+        return snapshot;
+    }
+    if (activeKeyMethods(manifest).length) {
+        // Bukan peringatan penolakan, tapi tetap dikatakan: user perlu tahu
+        // berkasnya terenkripsi dan kuncinya akan diminta dari URI di playlist
+        // (yang bisa saja butuh Referer dan cookie halaman, atau sudah
+        // kedaluwarsa sebelum unduhannya selesai).
+        return "Stream terenkripsi AES-128: DLM mengunduh kuncinya dari URI di " +
+            "playlist dan membuka segmennya sendiri.";
     }
     return "";
 }

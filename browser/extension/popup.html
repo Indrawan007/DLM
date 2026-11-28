@@ -11,10 +11,11 @@
       terlihat lewat webRequest (bagian "Media di jaringan").
 
   Yang bisa dikirim ke DLM: URL berkas langsung (http(s) biasa) dan manifest HLS
-  yang tidak terenkripsi — DLM mengunduh segmen HLS sendiri, tanpa ffmpeg dan
-  tanpa proses anak (Fase 3 di docs/rencana-fitur-download-video.md). Manifest
-  DASH dan stream terenkripsi hanya dilaporkan: keduanya ditolak DLM dengan
-  alasannya, jadi tombol kirimnya tidak ditampilkan.
+  yang kuncinya bisa dibuka DLM sendiri — DLM mengunduh segmen HLS sendiri
+  (termasuk mendekripsi AES-128), tanpa ffmpeg dan tanpa proses anak (Fase 3 dan
+  M4 butir 4a di docs/rencana-fitur-download-video.md). Manifest DASH dan stream
+  dengan metode kunci lain (SAMPLE-AES) hanya dilaporkan: keduanya ditolak DLM
+  dengan alasannya, jadi tombol kirimnya tidak ditampilkan.
 
   Semua data halaman dirender lewat textContent di popup.js, tidak pernah
   innerHTML: URL dan judul stream berasal dari lalu lintas jaringan, jadi

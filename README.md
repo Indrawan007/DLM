@@ -307,10 +307,13 @@ tidak ditawar panel adalah manifest yang hasilnya sudah pasti gagal:
 
 - **DASH** — video dan audionya berada di track terpisah dan wajib di-mux. DLM
   menolak dengan alasan itu, jadi panel hanya menyediakan *Salin URL*.
-- **HLS terenkripsi** (`#EXT-X-KEY`, termasuk `AES-128`) — downloader segmen
-  belum membuka stream terenkripsi. Tombolnya disembunyikan dan peringatannya
-  menjelaskan alasannya, karena tombol yang hanya menghasilkan baris error di
-  DLM tidak membantu siapa pun.
+- **HLS dengan metode kunci yang tidak bisa dibuka DLM** (`#EXT-X-KEY` selain
+  `METHOD=AES-128`, misalnya `SAMPLE-AES`) — yang terenkripsi di sana hanya
+  sebagian NAL unit, jadi mendekripsi seluruh segmen tidak menghasilkan video.
+  Tombolnya disembunyikan dan peringatannya menjelaskan alasannya, karena tombol
+  yang hanya menghasilkan baris error di DLM tidak membantu siapa pun.
+  `AES-128` justru **bisa** dikirim sejak 0.18.0 dan dibuka DLM sendiri — lihat
+  [Unduh stream HLS](#unduh-stream-hls-tanpa-ffmpeg).
 
 Manifest HLS yang **gagal dibaca ekstensi** tetap boleh dikirim: ekstensi
 membacanya tanpa `Referer` halaman, sedangkan DLM mem-probe sendiri dengan
@@ -397,6 +400,31 @@ biasa, lalu disambung jadi satu berkas.
   menyimpannya berarti berkas itu ditulis sekali per segmen lalu digabung — dan
   memeriksa panjang jawaban terhadap playlist, jadi segmen yang terpotong
   dikenali saat itu juga, bukan dari video yang patah sesudahnya.
+- **Stream `AES-128` dibuka sendiri.** `#EXT-X-KEY:METHOD=AES-128` menyebut URI
+  kunci, dan SELURUH segmen adalah ciphertext AES-128-CBC penuh dengan padding
+  PKCS#7 — jadi membukanya tidak perlu tahu apa pun tentang isi segmennya. DLM
+  mengambil kuncinya **sekali per URI** (playlist biasa menyebut satu URI untuk
+  ratusan segmen, dan server kunci yang memakai nonce sekali pakai bisa membalas
+  kunci berbeda untuk permintaan kedua), dengan `Referer` dan cookie halaman yang
+  sama seperti yang dikirim ke segmennya, lalu mendekripsi tiap segmen sambil
+  byte-nya tiba: yang ditahan di memori hanya sisa yang belum genap satu blok
+  (maksimal 15 byte) dan IV yang sedang berjalan, jadi pemakaian memori tidak
+  ikut melebar bersama jendela paralel. Dekripsi AES-128-CBC-nya ditulis sendiri
+  di `src/aes.rs` dan diuji terhadap vektor terbitan FIPS-197 dan SP 800-38A —
+  bukan terhadap keluaran modul itu sendiri — karena CI memakai `--locked` dan
+  crates.io tidak tersedia, jadi crate `aes`/`cbc` tidak bisa ditambah.
+  IV-nya mengikuti RFC 8216 §5.2: atribut `IV=0x…` menang, dan kalau playlist
+  tidak menyebutnya dipakai nomor urut segmen (`#EXT-X-MEDIA-SEQUENCE` + posisi
+  segmen di daftar `#EXTINF`). Direktori kerja selalu berisi plaintext, jadi
+  resume tidak pernah menggabungkan ciphertext dengan plaintext, dan unduhan yang
+  dilanjutkan sesudah token kuncinya kedaluwarsa tetap bisa selesai. Kunci yang
+  salah muncul sebagai pesan `kunci atau IV salah untuk segmen ini` dan **tidak**
+  di-retry: mengulang dengan kunci yang sama tidak akan pernah berhasil.
+- **`SAMPLE-AES` tetap ditolak.** Yang terenkripsi di sana hanya sebagian NAL
+  unit — header serta tabel PAT/PMT dibiarkan terbuka — jadi mendekripsi seluruh
+  segmen sebagai CBC tidak menghasilkan video, dan hasilnya tetap tidak bisa
+  diputar pemutar biasa tanpa dekripsi CENC. Panel browser menyembunyikan tombol
+  kirim untuk metode ini dan menampilkannya untuk `AES-128`.
 - **Beberapa segmen diambil sekaligus.** Lebar jendelanya adalah `num_chunks`
   dari config (default 4, dibatasi 1..=32) — knob "berapa koneksi paralel untuk
   SATU unduhan" yang sudah ada, jadi tidak ada key config baru untuk hal yang
@@ -426,7 +454,8 @@ biasa, lalu disambung jadi satu berkas.
   titik selesai, jadi DLM mengambil segmen yang terdaftar saat itu, mencatatnya
   di log diagnostik (`[l]`), lalu selesai. Mengekor live stream tanpa batas
   bukan yang diminta user saat menekan unduh.
-- **Yang ditolak, ditolak terang-terangan.** DASH, stream terenkripsi, playlist
+- **Yang ditolak, ditolak terang-terangan.** DASH, stream dengan metode kunci
+  yang tidak bisa dibuka DLM (`SAMPLE-AES` dan apa pun selain `AES-128`), playlist
   yang audionya terpisah (`#EXT-X-MEDIA:TYPE=AUDIO` — menggabung videonya saja
   menghasilkan berkas bisu), dan playlist tanpa segmen semuanya gagal dengan
   pesan yang menyebut alasannya, dan pesan itu dipersisten ke `downloads.db`

@@ -335,7 +335,8 @@ function loadPopup() {
         POPUP_SOURCE +
             "\n;var __popup = { normalizeSettings, formatDuration, formatBandwidth, " +
             "kindLabel, kindClass, canSend, countKind, MAX_SENDABLE_FILES, " +
-            "isDownloadableHls, activeKeyMethods, hintFor, streamLabel, " +
+            "isDownloadableHls, activeKeyMethods, unsupportedKeyMethods, " +
+            "hintFor, streamLabel, " +
             "manifestSummary, manifestWarning, variantList, qualityOptions, " +
             "qualityLabel, ceilingFor, sendUrl };",
         sandbox
@@ -1043,13 +1044,24 @@ async function main() {
         checkTrue("enkripsi: metode kunci disebut", /enkripsi=SAMPLE-AES/.test(rowsToString(panel.manifestSummary({ kind: "hls", manifest: drm }))));
         checkTrue("enkripsi: diperingatkan", /SAMPLE-AES/.test(panel.manifestWarning({ kind: "hls", manifest: drm })));
         const aes = parsePlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n', base);
-        // Sejak Fase 3 downloader segmen-nya ADA, jadi alasan penolakannya bukan
-        // lagi "di luar cakupan downloader segmen biasa": AES-128 belum dibuka
-        // karena dekripsi CBC-nya belum diimplementasikan.
-        checkTrue("AES-128 diperingatkan", /AES-128/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
-        checkTrue("AES-128: alasannya dekripsi", /terenkripsi/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
-        check("AES-128 tidak bisa dikirim", panel.canSend({ kind: "hls", manifest: aes }), false);
+        // Sejak 0.18.0 DLM membuka AES-128 sendiri (dekripsi CBC ditulis di
+        // src/aes.rs), jadi panel tidak lagi menyembunyikan tombolnya. Yang
+        // dikatakan berubah dari "ditolak" menjadi "kuncinya diunduh dari URI di
+        // playlist" — janji yang harus sama dengan yang dilakukan DLM.
+        checkTrue("AES-128: kuncinya disebut", /kunci/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
+        checkTrue("AES-128: bukan penolakan", !/disembunyikan/.test(panel.manifestWarning({ kind: "hls", manifest: aes })));
+        check("AES-128 bisa dikirim", panel.canSend({ kind: "hls", manifest: aes }), true);
         check("SAMPLE-AES tidak bisa dikirim", panel.canSend({ kind: "hls", manifest: drm }), false);
+        // Penolakan menyebut batasnya, bukan hanya metodenya: user harus tahu
+        // mengapa yang ini berbeda dari AES-128 di atas.
+        checkTrue("SAMPLE-AES: batasnya disebut", /AES-128/.test(panel.manifestWarning({ kind: "hls", manifest: drm })));
+
+        // Live DAN terenkripsi: keduanya harus dikatakan. "Live" menentukan apa
+        // yang didapat user (snapshot), jadi ia tidak boleh tertutup catatan
+        // enkripsi.
+        const liveAes = parsePlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n#EXTINF:2,\na.ts\n', base);
+        checkTrue("live AES-128: snapshot disebut", /snapshot/.test(panel.manifestWarning({ kind: "hls", manifest: liveAes })));
+        checkTrue("live AES-128: kuncinya disebut", /kunci/.test(panel.manifestWarning({ kind: "hls", manifest: liveAes })));
 
         const mpd = summarizeMpd(MPD);
         const dashSummary = rowsToString(panel.manifestSummary({ kind: "dash", manifest: mpd }));
@@ -1135,6 +1147,27 @@ async function main() {
             0
         );
         check("manifest tanpa keyMethods boleh dikirim", panel.isDownloadableHls({}), true);
+        // AES-128 bukan alasan menahan tombol; metode lain tetap alasan.
+        check(
+            "AES-128 bukan metode yang ditolak",
+            panel.unsupportedKeyMethods({ keyMethods: ["AES-128"] }).length,
+            0
+        );
+        check(
+            "satu metode yang tidak bisa dibuka sudah cukup untuk menahan",
+            panel.unsupportedKeyMethods({ keyMethods: ["AES-128", "SAMPLE-AES"] }).join(","),
+            "SAMPLE-AES"
+        );
+        check(
+            "playlist AES-128 boleh dikirim",
+            panel.isDownloadableHls({ kind: "hls", manifest: { keyMethods: ["NONE", "AES-128"] } }),
+            true
+        );
+        check(
+            "playlist SAMPLE-AES tidak boleh dikirim",
+            panel.isDownloadableHls({ kind: "hls", manifest: { keyMethods: ["SAMPLE-AES"] } }),
+            false
+        );
 
         // Nama usulan: hanya untuk manifest HLS. Nama turunan URL manifest
         // hampir selalu "index.m3u8" atau token CDN, jadi tanpa usulan setiap
