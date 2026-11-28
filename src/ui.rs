@@ -661,9 +661,9 @@ mod tests {
             stream_detail("HLS", Some("1280x720 @ 2800 kbps"), "segmen 3/3", "18:00"),
             " 🎬 HLS · 1280x720 @ 2800 kbps · segmen 3/3 · durasi 18:00"
         );
-        // Media playlist langsung tidak punya tangga kualitas. Barisnya tetap
-        // seperti semula: menyebut "kualitas tidak disebut" hanya menambah
-        // panjang baris tanpa menambah informasi.
+        // Media playlist langsung tidak punya tangga kualitas, jadi barisnya
+        // tetap seperti semula: menulis "kualitas tidak diketahui" hanya
+        // memperpanjang baris tanpa menambah informasi.
         assert_eq!(
             stream_detail("HLS", None, "segmen 3/3", "18:00"),
             " 🎬 HLS · segmen 3/3 · durasi 18:00"

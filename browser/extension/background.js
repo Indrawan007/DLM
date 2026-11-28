@@ -137,6 +137,20 @@ function cookiesFor(url) {
 // per request, jadi CR/LF di dalam field apa pun memecah satu request menjadi
 // dua dan bisa menyelundupkan URL lain ke antrian unduh. Alasannya persis
 // seperti cookie ditolak utuh alih-alih dirapikan.
+function cleanHint(value) {
+    if (typeof value !== "string") {
+        return null;
+    }
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return null;
+    }
+    return truncateToBytes(trimmed, MAX_HINT);
+}
+
 // Batas bitrate (bit/detik) yang layak diteruskan ke DLM, atau null.
 //
 // Pecahan ditolak walau DLM juga akan menolaknya: lebih baik satu aturan
@@ -155,20 +169,6 @@ function cleanBandwidth(value) {
         return null;
     }
     return number;
-}
-
-function cleanHint(value) {
-    if (typeof value !== "string") {
-        return null;
-    }
-    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
-        return null;
-    }
-    const trimmed = value.trim();
-    if (!trimmed) {
-        return null;
-    }
-    return truncateToBytes(trimmed, MAX_HINT);
 }
 
 // Potong ke batas BYTE UTF-8, bukan jumlah karakter.
