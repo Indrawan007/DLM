@@ -51,6 +51,9 @@ const DlmSniffer = (function () {
     let flushTimer = 0;
     let settings = { enabled: true, disabledSites: [] };
     let rehydrated = false;
+    // Diisi install(): false berarti webRequest tidak tersedia dan tidak ada
+    // satu pun stream yang akan terlihat. Panel menampilkannya sebagai alasan.
+    let detecting = false;
 
     // ═══════════════════════════════════════════
     //  LOGIKA MURNI (diuji tests/extension_logic_test.js)
@@ -795,7 +798,11 @@ const DlmSniffer = (function () {
                     ok: true,
                     streams: snapshot.streams,
                     segments: snapshot.segments,
-                    sessionStorage: hasSessionStorage()
+                    sessionStorage: hasSessionStorage(),
+                    // webRequest benar-benar terpasang. Kalau false, daftar
+                    // kosong itu bukan "tidak ada stream" melainkan "tidak
+                    // bisa melihat" — dan panel harus bisa membedakan keduanya.
+                    detecting: detecting
                 });
             });
             return true; // sendResponse dipanggil asinkron
@@ -834,15 +841,22 @@ const DlmSniffer = (function () {
     }
 
     function install() {
-        if (!chrome.webRequest || !chrome.webRequest.onResponseStarted) {
+        // webRequest bisa saja tidak ada — permission-nya dihapus dari
+        // manifest, atau browser tidak menyediakannya. Kalau itu terjadi,
+        // deteksi memang mati, TAPI listener pesan dan penyimpanan preferensi
+        // tetap dipasang: panel harus bisa memberi tahu user kenapa daftarnya
+        // kosong, bukan diam saja. Kegagalan yang terlihat jauh lebih berguna
+        // daripada kegagalan yang sunyi.
+        if (chrome.webRequest && chrome.webRequest.onResponseStarted) {
+            chrome.webRequest.onResponseStarted.addListener(
+                onResponse,
+                { urls: ["<all_urls>"], types: OBSERVED_TYPES },
+                ["responseHeaders"]
+            );
+            detecting = true;
+        } else {
             console.warn("DLM: webRequest tidak tersedia — deteksi stream nonaktif");
-            return;
         }
-        chrome.webRequest.onResponseStarted.addListener(
-            onResponse,
-            { urls: ["<all_urls>"], types: OBSERVED_TYPES },
-            ["responseHeaders"]
-        );
 
         if (chrome.tabs) {
             chrome.tabs.onRemoved.addListener((tabId) => {

@@ -69,11 +69,18 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
     video lalu mengira fiturnya rusak.
   - Ada juga sakelar "matikan deteksi di situs ini", yang di 0.12.0 hanya bisa
     diubah lewat `chrome.storage.sync` secara manual.
+  - Daftar yang kosong dijelaskan sebabnya, karena "kosong" punya empat arti
+    yang berbeda: deteksi dimatikan seluruhnya, situs ini dikecualikan,
+    `webRequest` tidak tersedia di browser/ekstensi ini, atau halamannya memang
+    tidak memutar apa pun. Sniffer melaporkan `detecting` (apakah listener
+    `webRequest` benar-benar terpasang) dan listener pesan tetap dipasang walau
+    `webRequest` tidak ada — kegagalan yang bisa dijelaskan lebih berguna
+    daripada kegagalan yang sunyi.
   - Semua data halaman dirender lewat `textContent` / `createElement`, tidak
     pernah `innerHTML`: URL, judul, dan Content-Type datang dari lalu lintas
     jaringan, jadi memperlakukannya sebagai HTML berarti memberi halaman jalan
     menyuntik markup ke dokumen ekstensi.
-- **`tests/sniffer_logic_test.js`** — 249 assertion untuk `classify`,
+- **`tests/sniffer_logic_test.js`** — 256 assertion untuk `classify`,
   `parsePlaylist`, `parseAttributes`, `summarizeMpd`, `parseIsoDuration`, mesin
   state (penyaringan request, batas, badge, persistensi, pemulihan, pesan dari
   panel), dan — berpasangan — kalimat yang ditampilkan `popup.js` dari ringkasan

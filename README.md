@@ -341,6 +341,10 @@ diketahui:
   berisi ribuan segmen dan URL-nya tidak berguna bagi Anda.
 - Stream dari situs yang dikecualikan (`disabledSites`) tidak dicatat sama
   sekali, dan deteksi bisa dimatikan seluruhnya lewat `enabled: false`.
+- Daftar yang kosong dijelaskan sebabnya. "Kosong" bisa berarti deteksi
+  dimatikan, situs ini dikecualikan, `webRequest` tidak tersedia, atau
+  halamannya memang tidak memutar apa pun — dan keempatnya terlihat beda di
+  panel, supaya Anda tidak menyimpulkan fiturnya rusak.
 
 ### Cookie (situs yang butuh login)
 

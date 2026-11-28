@@ -186,6 +186,12 @@ function loadSniffer(options) {
         }
     };
 
+    if (opts.noWebRequest) {
+        // Sengaja bisa dimatikan: panel harus tetap bisa menjelaskan kenapa
+        // daftarnya kosong walau webRequest tidak tersedia sama sekali.
+        delete chrome.webRequest;
+    }
+
     const scripted = opts.fetch || {};
     const fetchImpl = async (url, init) => {
         harness.fetches.push({ url: url, init: init });
@@ -859,6 +865,7 @@ async function main() {
         check("satu stream", answer.streams.length, 1);
         check("hitung segmen", answer.segments, 1);
         check("ketersediaan storage.session dilaporkan", answer.sessionStorage, true);
+        check("deteksi dilaporkan aktif", answer.detecting, true);
         check("ringkasan manifest ikut terkirim", answer.streams[0].manifest.segmentCount, 3);
         check("pengaturan tidak dibocorkan lewat pesan", answer.settings, undefined);
 
@@ -896,6 +903,21 @@ async function main() {
             settings: { enabled: true, disabledSites: ["contoh.test"] }
         });
         check("tab yang tidak dikecualikan tidak ikut terhapus", harness.sniffer._internals.tabs.has(8), true);
+    }
+
+    {
+        // webRequest bisa hilang kalau permission-nya dibuang dari manifest.
+        // Deteksi memang mati, tapi listener pesan dan preferensi harus tetap
+        // terpasang: kegagalan yang bisa dijelaskan lebih berguna daripada
+        // kegagalan yang sunyi.
+        const harness = await loaded({ noWebRequest: true });
+        check("listener webRequest tidak dipasang", harness.listeners.response, null);
+        checkTrue("listener pesan tetap dipasang", harness.listeners.message.length === 1);
+        checkTrue("listener storage tetap dipasang", typeof harness.listeners.changed === "function");
+        const answer = await harness.message({ type: constants.QUERY_MESSAGE, tabId: 7 });
+        check("panel diberi tahu deteksi mati", answer.detecting, false);
+        check("daftar tetap kosong dengan anggun", answer.streams.length, 0);
+        check("tidak ada badge dipasang", harness.badge.length, 0);
     }
 
     // ═══════════════════════════════════════════

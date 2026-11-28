@@ -55,6 +55,7 @@ const state = {
     streams: null,
     segments: 0,
     hasSessionStorage: true,
+    detecting: true,
     settings: defaultSettings()
 };
 
@@ -129,6 +130,7 @@ function loadStreams() {
                     state.streams = Array.isArray(response.streams) ? response.streams : [];
                     state.segments = Number(response.segments) || 0;
                     state.hasSessionStorage = response.sessionStorage !== false;
+                    state.detecting = response.detecting !== false;
                 }
                 renderStreams();
                 renderSettings();
@@ -244,19 +246,24 @@ function renderStreams() {
     const note = document.getElementById("stream-note");
     const streams = Array.isArray(state.streams) ? state.streams : [];
 
-    if (!streams.length) {
-        box.appendChild(
-            make("p", "Belum ada media yang terlihat di tab ini.", "empty")
-        );
-        note.hidden = true;
-        return;
-    }
-
-    // Dua catatan yang berbeda sifatnya, dan keduanya hanya dipasang kalau
-    // memang berlaku: mengklaim "belum didukung" di atas berkas `.mp4` yang
-    // justru bisa diunduh sama menyesatkannya dengan menjanjikan unduhan yang
-    // gagal.
+    // Daftar kosong punya empat sebab yang berbeda, dan hanya satu di
+    // antaranya berarti "halaman ini memang tidak memutar apa pun". Semua
+    // dijelaskan, supaya user tidak menyimpulkan bahwa fiturnya rusak.
     const notes = [];
+    const blocked = state.host !== "" && state.settings.disabledSites.indexOf(state.host) >= 0;
+    if (!state.settings.enabled) {
+        notes.push("Deteksi video dimatikan seluruhnya (enabled: false di preferensi).");
+    } else if (blocked) {
+        notes.push(
+            "Deteksi dimatikan untuk " + state.host + " — nyalakan lagi lewat sakelar di bawah."
+        );
+    }
+    if (!state.detecting) {
+        notes.push(
+            "Deteksi stream tidak aktif: webRequest tidak tersedia di ekstensi ini, " +
+                "jadi lalu lintas jaringan tidak terlihat sama sekali."
+        );
+    }
     if (countKind(streams, "hls") + countKind(streams, "dash") > 0) {
         notes.push(
             "Stream bertanda HLS/DASH di bawah baru TERDETEKSI: pengunduhannya butuh " +
@@ -274,7 +281,7 @@ function renderStreams() {
                 "potongan hanya mengunduh beberapa detik video."
         );
     }
-    if (!state.hasSessionStorage && notes.length > 0) {
+    if (!state.hasSessionStorage && streams.length > 0) {
         notes.push(
             "Browser ini tidak menyediakan storage.session, jadi daftar ini hilang " +
                 "kalau halaman background dimuat ulang."
@@ -285,6 +292,11 @@ function renderStreams() {
     clear(note);
     for (const text of notes) {
         note.appendChild(make("p", text));
+    }
+
+    if (!streams.length) {
+        box.appendChild(make("p", "Belum ada media yang terlihat di tab ini.", "empty"));
+        return;
     }
 
     for (const stream of streams) {
