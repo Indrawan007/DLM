@@ -152,6 +152,12 @@ jobs:
       - name: Uji pengendus stream HLS/DASH + panel
         run: node tests/sniffer_logic_test.js
 
+      # Takeover (pause → kirim → cancel/resume) dan penerusan pesan dlm-video
+      # di background.js: tidak ada compiler yang menjalankannya, jadi diuji
+      # langsung di dalam vm dengan mock chrome API.
+      - name: Uji perilaku takeover, menu, dan pesan video ekstensi
+        run: node tests/extension_test.js
+
       - name: Manifest & native host JSON valid
         run: |
           for f in browser/extension/manifest.json \
@@ -167,6 +173,7 @@ jobs:
           bash -n hyprland/dlm.sh
           bash -n tests/version_check.sh
           bash -n tests/extension_files_check.sh
+          bash -n tests/preflight.sh
           bash -n install.sh
           bash -n packaging/PKGBUILD
           bash -n packaging/dlm.install
@@ -217,7 +224,7 @@ jobs:
           # (mode 100644), perintah yang didokumentasikan README —
           # ./browser/install.sh — gagal "Permission denied" di clone baru.
           for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
-                   packaging/make-aur.sh; do
+                   tests/preflight.sh packaging/make-aur.sh; do
             head -1 "$f" | grep -q '^#!' || { echo "$f: tidak punya shebang"; exit 1; }
             [ -x "$f" ] || { echo "$f: tidak executable — git harus menyimpan mode 100755"; exit 1; }
           done

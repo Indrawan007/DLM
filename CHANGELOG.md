@@ -9,6 +9,79 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.19.0] - 2026-11-29
+
+### Added
+
+- **Pengambilalihan unduhan browser satu klik (*one-click takeover*, seperti
+  IDM).** Mengklik tombol download biasa di browser kini otomatis mengambil
+  alih unduhan ke DLM — tidak perlu lagi selalu klik kanan → *Download with
+  DLM*. Ekstensi menahannya lebih dulu (`pause`), mengirim URL + `Referer` +
+  cookie sesi ke DLM, lalu baru membatalkan & menghapus entri browser sesudah
+  DLM menjawab `ok`. Kalau DLM tidak berjalan atau tidak merespons dalam
+  1,5 detik, unduhan di-`resume` ke browser tanpa ada berkas yang hilang.
+  Skema `blob:`/`data:`/`chrome-extension:`, unduhan milik ekstensi lain
+  (`byExtensionId`), berkas yang sudah selesai sebelum ditahan, serta manifest
+  streaming (`.m3u8`/`.mpd`, yang ditangani panel stream atau klik kanan)
+  dilewati.
+- **Sakelar takeover dan status DLM langsung di panel popup.** Panel ekstensi
+  kini menampilkan lencana status aplikasi DLM desktop (`DLM aktif` / `DLM
+  mati`) lewat pesan `{"ping": true}` ke `dlm-host.py` tanpa menambah task,
+  serta sakelar *Ambil alih unduhan browser* (`takeover` di
+  `chrome.storage.local`, default aktif) di atas daftar video halaman dan
+  media jaringan HLS/DASH.
+- **Deduplikasi URL untuk sumber otomatis (`UrlSource::Browser` dan
+  `UrlSource::Clipboard`).** URL yang masih dalam perjalanan (`Probing`,
+  `Queued`, `Downloading`, `Paused`, `Merging`) — baik URL asli maupun URL
+  final hasil redirect — tidak didaftarkan dua kali jika dikirim berulang oleh
+  takeover atau clipboard. Status `Completed` dan `Error` tetap diizinkan
+  diunduh ulang, dan input manual lewat `[a]` selalu diizinkan (dengan catatan
+  di log `[l]`).
+- **`docs/ARCHITECTURE.md`** — peta arsitektur lengkap DLM (Rust core, HLS +
+  AES-128 streaming, protokol socket, native host, ekstensi browser, serta
+  invarian keamanan).
+- **`tests/extension_test.js` dan `tests/preflight.sh`** — uji perilaku
+  takeover (`pause → native → cancel → erase`, fallback `resume`, timeout,
+  dedup id, filter skema/manifest, menu klik kanan, serta penerusan pesan
+  `dlm-video`) yang ikut dijalankan di CI, plus skrip preflight lokal satu
+  perintah untuk semua pemeriksaan CI (`--tanpa-rust` bila tanpa toolchain).
+
+### Changed
+
+- **Permission `"downloads"` ditambahkan** pada kedua manifest ekstensi
+  (`manifest.json` dan `manifest.firefox.json`, tetap sejajar), dan
+  `"minimum_chrome_version": "96"` ditetapkan di `manifest.json`.
+- **Pesan `{"ping": true}` di `browser/dlm-host.py`** memeriksa hidup-matinya
+  socket DLM secara cepat tanpa membuat task atau membanjiri log.
+
+### Fixed
+
+- **`config.toml` yang sintaksnya rusak tidak lagi membuat DLM gagal start.**
+  Isi yang rusak disalin ke `config.toml.invalid` (tidak ada pengaturan user
+  yang hilang), alasannya dicetak ke terminal **dan** dicatat ke log `[l]`,
+  lalu default dipakai dan ditulis ulang sehingga start berikutnya normal.
+- **Kunci config yang salah ketik tidak lagi diabaikan diam-diam.**
+  `unknown_keys()` memeriksa TOML secara rekursif terhadap `Config::default()`
+  (termasuk `[theme]` dan `[hyprland]`) dan melaporkan kunci asing ke log `[l]`.
+- **Dialog `[a]` tetap terbuka dan menampilkan alasan saat URL ditolak.**
+  Salah ketik URL (kosong, lupa `http(s)://`, atau > 8192 byte) tidak lagi
+  menghapus ketikan; baris bantuan diganti pesan error berwarna `theme.error`
+  dan hilang kembali begitu user mengetik atau menempel teks baru.
+- **Notifikasi browser & clipboard hanya muncul bila URL benar-benar diterima**
+  (dan menghormati `config.notifications`). URL duplikat atau cacat tidak lagi
+  memunculkan notifikasi palsu.
+- **Sisa `.part.N` dan direktori segmen `.segments/` setelah `[d]` pada unduhan
+  aktif kini dibersihkan tuntas.** Task yang dihapus dicatat di
+  `App::removed_paths` (maks 64 entri); saat event terminal dari worker-nya
+  (`Paused`/`Completed`/`Error`/`WorkerExited`) tiba, `remove_part_files`
+  dijalankan ulang tanpa menyentuh berkas final bila unduhan sempat selesai.
+- **Cookie sesi dibersihkan dari memori saat unduhan `Completed`** (tetap
+  disimpan saat `Error` agar `[r]` bisa mengulang situs ber-login).
+- **`centered_rect` dan overlay pendek diperbaiki.** Perhitungan lebar memakai
+  `u32` (mencegah overflow `u16` di terminal sangat lebar), tinggi di-clamp ke
+  area terminal, dan `fit_lines()` menjaga baris petunjuk `[any key] Close`
+  tetap terlihat di overlay Config dan Statistik pada terminal pendek.
+
 ## [0.18.0] - 2026-11-28
 
 ### Added

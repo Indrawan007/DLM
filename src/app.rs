@@ -173,6 +173,22 @@ impl DownloadTask {
         matches!(self.status, Status::Downloading | Status::Merging)
             || (self.status == Status::Probing && self.probing_started)
     }
+
+    /// Apakah task ini menahan URL-nya dari dikirim ulang?
+    ///
+    /// Dipakai filter duplikat (mode "ambil alih unduhan browser" mengirim URL
+    /// dari beberapa jalur sekaligus). Status yang menahan: apa pun yang masih
+    /// dalam perjalanan atau sengaja dijeda. `Completed` dan `Error` TIDAK
+    /// menahan — mengunduh ulang berkas yang sudah selesai, atau mencoba lagi
+    /// URL yang tadi gagal, adalah hal yang wajar dan bukan duplikat.
+    pub fn blocks_duplicate(&self) -> bool {
+        status_blocks_duplicate(&self.status)
+    }
+
+    /// Apakah task ini mewakili URL yang sama?
+    pub fn matches_url(&self, url: &str) -> bool {
+        url_is_same(&self.url, self.resolved_url.as_deref(), url)
+    }
     pub fn progress(&self) -> f64 {
         if self.total_size == 0 {
             return 0.0;
@@ -197,6 +213,51 @@ impl DownloadTask {
     }
 }
 
+/// Status yang membuat sebuah URL dianggap duplikat (lihat
+/// `DownloadTask::blocks_duplicate`).
+///
+/// Dipisah dari `DownloadTask` supaya bisa diuji tanpa membangun task lengkap
+/// (yang butuh `PathBuf`, `Instant`, dan `CancellationToken`).
+fn status_blocks_duplicate(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Probing | Status::Queued | Status::Downloading | Status::Paused | Status::Merging
+    )
+}
+
+/// Apakah sebuah task mewakili URL tertentu?
+///
+/// Dicocokkan dengan URL **asli** DAN URL final hasil redirect. Browser selalu
+/// mengirim URL asli, sementara task yang sudah selesai probe menyimpan URL
+/// final — tanpa mencocokkan keduanya, unduhan yang berbelok ke CDN akan lolos
+/// dari filter duplikat setelah probe-nya selesai.
+fn url_is_same(task_url: &str, resolved_url: Option<&str>, url: &str) -> bool {
+    task_url == url || resolved_url == Some(url)
+}
+
+/// Dari mana sebuah URL masuk ke antrian.
+///
+/// Menentukan apakah filter duplikat berlaku. Sumber **otomatis** (browser,
+/// clipboard) bisa mengirim URL yang sama berkali-kali tanpa user menyadarinya
+/// — takeover mengirim URL sebelum browser membatalkan unduhannya, dan
+/// `chrome.downloads.onCreated` bisa terpicu dua kali — jadi duplikatnya
+/// ditolak. Ketikan manual user di dialog `[a]` adalah keputusan sadar, jadi
+/// selalu diterima (dengan catatan di log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSource {
+    Manual,
+    Clipboard,
+    Browser,
+}
+
+/// Apakah sumber ini menolak URL yang sudah ada di antrian?
+///
+/// Dipisah dari `App` supaya kebijakannya bisa diuji tanpa membangun satu
+/// aplikasi penuh.
+fn source_rejects_duplicates(source: UrlSource) -> bool {
+    matches!(source, UrlSource::Clipboard | UrlSource::Browser)
+}
+
 // ═══════════════════════════════════════════
 //  APP
 // ═══════════════════════════════════════════
@@ -206,6 +267,12 @@ pub struct App {
     pub selected: usize,
     pub show_add_dialog: bool,
     pub url_input: String,
+    /// Alasan penolakan terakhir di dialog `[a]` (mis. skema bukan http).
+    ///
+    /// Dialog sengaja TIDAK menutup saat URL ditolak, jadi tanpa pesan ini
+    /// menekan Enter tampak tidak melakukan apa-apa. Dikosongkan begitu user
+    /// mengetik lagi.
+    pub add_error: Option<String>,
     pub show_delete_confirm: bool,
     pub show_clear_completed_confirm: bool,
     pub show_config_info: bool,
@@ -235,7 +302,26 @@ pub struct App {
     socket_rx: mpsc::Receiver<server::Request>,
     /// `Some` hanya kalau instance INI yang berhasil bind socket-nya.
     socket_path: Option<PathBuf>,
+    /// Task yang sudah dihapus user tapi worker-nya mungkin masih hidup,
+    /// beserta path tujuan unduhannya.
+    ///
+    /// `[d]` membatalkan token lalu langsung menghapus task dari daftar dan
+    /// membuang part file-nya. Worker hanya melihat token itu di chunk/segmen
+    /// berikutnya — dan chunk yang belum sempat mulai (di-stagger 100 ms)
+    /// masih membuat `.part.N` atau segmen baru SESUDAH pembersihan tadi,
+    /// sehingga berkas yatim tertinggal di disk tanpa jejak di daftar. Event
+    /// terminal dari worker itulah yang memicu pembersihan kedua (lihat
+    /// `handle_event`). Dibatasi jumlahnya: kalau event-nya tidak pernah
+    /// datang, isinya tidak boleh tumbuh sepanjang sesi.
+    removed_paths: Vec<RemovedTask>,
     should_quit: bool,
+}
+
+/// Task yang sudah dihapus dari daftar tapi worker-nya mungkin masih hidup.
+#[derive(Debug)]
+struct RemovedTask {
+    id: String,
+    path: PathBuf,
 }
 
 impl App {
@@ -280,6 +366,7 @@ impl App {
             selected: 0,
             show_add_dialog: false,
             url_input: String::new(),
+            add_error: None,
             show_delete_confirm: false,
             show_clear_completed_confirm: false,
             show_config_info: false,
@@ -298,6 +385,7 @@ impl App {
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
             socket_path,
+            removed_paths: Vec::new(),
             should_quit: false,
         };
 
@@ -433,8 +521,35 @@ impl App {
             .count()
     }
 
-    fn add_url(&mut self, url: String) {
-        self.add_url_with_context(url, None, None, None, None);
+    /// Tambah unduhan yang diketik user sendiri di dialog `[a]`.
+    ///
+    /// Mengembalikan `false` kalau URL-nya ditolak (skema salah / kepanjangan),
+    /// supaya pemanggil bisa membiarkan dialog tetap terbuka dan teks yang
+    /// sudah diketik tidak hilang.
+    fn add_url(&mut self, url: String) -> bool {
+        self.add_url_with_context(url, None, None, None, None, UrlSource::Manual)
+    }
+
+    /// URL yang sudah ada di antrian dan masih berjalan, beserta alasannya.
+    ///
+    /// Mode "ambil alih unduhan browser" (ekstensi) mengirim URL **sebelum**
+    /// browser membatalkan unduhannya, dan `chrome.downloads.onCreated` bisa
+    /// terpanggil lebih dari sekali untuk unduhan yang sama. Tanpa filter ini
+    /// satu klik menghasilkan dua task yang berebut nama berkas dan menulis ke
+    /// `.part.N` yang sama.
+    fn duplicate_reason(&self, url: &str) -> Option<&'static str> {
+        let task = self
+            .tasks
+            .iter()
+            .find(|task| task.blocks_duplicate() && task.matches_url(url))?;
+        Some(match task.status {
+            Status::Probing => "sedang di-probe",
+            Status::Queued => "sudah di antrian",
+            Status::Downloading => "sedang diunduh",
+            Status::Paused => "sedang dijeda (tekan [p] untuk lanjut)",
+            Status::Merging => "sedang digabung",
+            Status::Completed | Status::Error(_) => unreachable!(),
+        })
     }
 
     /// Tambah unduhan dari sumber mana pun (dialog, clipboard, socket browser).
@@ -445,6 +560,8 @@ impl App {
     /// browser. Cookie dipetakan ke task id di `self.cookies` dan tidak pernah
     /// menyentuh SQLite; hint disimpan di task dan juga tidak dipersisten.
     /// Batas bitrate justru dipersisten — lihat [`DownloadTask::max_bandwidth`].
+    ///
+    /// Mengembalikan `true` kalau task benar-benar dibuat.
     fn add_url_with_context(
         &mut self,
         url: String,
@@ -452,21 +569,52 @@ impl App {
         cookie: Option<Cookie>,
         filename_hint: Option<FilenameHint>,
         max_bandwidth: Option<u64>,
-    ) {
+        source: UrlSource,
+    ) -> bool {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
         // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
         // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
         // cek skema di titik ini.
         let url = url.trim().to_string();
+        if url.is_empty() {
+            if source == UrlSource::Manual {
+                self.add_error = Some("URL kosong — tempel atau ketik link http(s)://".into());
+            }
+            return false;
+        }
         if url.len() > 8192 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            let reason = if url.len() > 8192 {
+                "URL terlalu panjang (maks 8192 byte)"
+            } else {
+                "URL harus diawali http:// atau https://"
+            };
             // Jangan ditelan diam-diam: user menekan Enter / browser mengirim
             // link, dan kalau tidak ada yang muncul di daftar dia perlu tahu
             // alasannya.
+            if source == UrlSource::Manual {
+                self.add_error = Some(reason.into());
+            }
             diag::log(format!(
-                "URL ditolak (skema bukan http/https atau lebih dari 8192 byte): {}",
+                "URL ditolak ({}): {}",
+                reason,
                 ui::truncate(&url, 60)
             ));
-            return;
+            return false;
+        }
+        if let Some(reason) = self.duplicate_reason(&url) {
+            if source_rejects_duplicates(source) {
+                diag::log(format!(
+                    "URL duplikat dilewati ({}): {}",
+                    reason,
+                    ui::truncate(&url, 60)
+                ));
+                return false;
+            }
+            diag::log(format!(
+                "URL sudah ada ({}), tetap ditambahkan atas permintaan user: {}",
+                reason,
+                ui::truncate(&url, 60)
+            ));
         }
         let referer = referer
             .map(|value| value.trim().to_string())
@@ -566,6 +714,7 @@ impl App {
         self.selected = 0;
 
         self.fill_probe_queue();
+        true
     }
 
     fn spawn_probe(
@@ -902,26 +1051,41 @@ impl App {
             // Clipboard
             while let Ok(url) = self.clipboard_rx.try_recv() {
                 if self.config.clipboard_monitor {
-                    notify::notify_clipboard_url(&url);
                     // Auto-add itu opt-in: menyalin link tidak boleh diam-diam
                     // memicu download. Tanpa flag ini, user cukup tekan [a]
                     // lalu paste.
                     if self.config.clipboard_auto_add {
-                        self.add_url(url);
+                        if self.add_url_with_context(
+                            url.clone(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            UrlSource::Clipboard,
+                        ) && self.config.notifications
+                        {
+                            notify::notify_clipboard_url(&url);
+                        }
+                    } else if self.config.notifications {
+                        notify::notify_clipboard_url(&url);
                     }
                 }
             }
 
             // ★ Socket (browser extension)
             while let Ok(request) = self.socket_rx.try_recv() {
-                notify::notify_browser_url(&request.url);
-                self.add_url_with_context(
+                let url = request.url.clone();
+                if self.add_url_with_context(
                     request.url,
                     request.referer,
                     request.cookie,
                     request.filename_hint,
                     request.max_bandwidth,
-                );
+                    UrlSource::Browser,
+                ) && self.config.notifications
+                {
+                    notify::notify_browser_url(&url);
+                }
             }
 
             // Download events
@@ -1034,6 +1198,7 @@ impl App {
                 self.show_add_dialog = true;
                 self.url_input.clear();
                 self.url_cursor = 0;
+                self.add_error = None;
             }
             KeyCode::Char('p') => {
                 let mut paused_now = false;
@@ -1107,12 +1272,16 @@ impl App {
             KeyCode::Esc => self.close_add_dialog(),
             KeyCode::Enter => {
                 let url = self.url_input.trim().to_string();
-                // Validasi (dan pencatatan penolakan) dilakukan add_url, jadi
-                // dialog tidak perlu menduplikasi aturan skema/panjang.
-                self.add_url(url);
-                self.close_add_dialog();
+                // Validasi (dan pencatatan penolakan) dilakukan add_url. Hanya
+                // tutup dialog kalau URL diterima — kalau salah ketik (mis.
+                // lupa https://), biarkan terbuka supaya user tidak harus
+                // mengetik ulang dari nol.
+                if self.add_url(url) {
+                    self.close_add_dialog();
+                }
             }
             KeyCode::Backspace => {
+                self.add_error = None;
                 if self.url_cursor > 0 {
                     let index = cursor_byte_index(&self.url_input, self.url_cursor - 1);
                     self.url_input.remove(index);
@@ -1120,6 +1289,7 @@ impl App {
                 }
             }
             KeyCode::Delete => {
+                self.add_error = None;
                 if self.url_cursor < self.url_input.chars().count() {
                     let index = cursor_byte_index(&self.url_input, self.url_cursor);
                     self.url_input.remove(index);
@@ -1135,12 +1305,14 @@ impl App {
                 // Ctrl+U: kosongkan input (kebiasaan readline).
                 self.url_input.clear();
                 self.url_cursor = 0;
+                self.add_error = None;
             }
             KeyCode::Char(c)
                 if !c.is_control()
                 // Batasi panjang agar paste raksasa tidak OOM (S-03)
                 && self.url_input.len() < MAX_URL_INPUT =>
             {
+                self.add_error = None;
                 let index = cursor_byte_index(&self.url_input, self.url_cursor);
                 self.url_input.insert(index, c);
                 self.url_cursor += 1;
@@ -1153,6 +1325,7 @@ impl App {
         self.show_add_dialog = false;
         self.url_input.clear();
         self.url_cursor = 0;
+        self.add_error = None;
     }
 
     /// Sisipkan teks hasil paste pada posisi kursor.
@@ -1165,6 +1338,7 @@ impl App {
         if !self.show_add_dialog {
             return;
         }
+        self.add_error = None;
         let candidate = text
             .split_whitespace()
             .find(|part| part.starts_with("http://") || part.starts_with("https://"))
@@ -1210,6 +1384,18 @@ impl App {
         }
         let _ = self.db.delete(&task.id);
         self.cookies.remove(&task.id);
+        // Worker mungkin masih hidup sesaat; catat pathnya supaya event
+        // terminalnya bisa membersihkan part file / segmen yang dibuat ulang.
+        if task.status != Status::Completed {
+            const MAX_PENDING_CLEANUP: usize = 64;
+            self.removed_paths.push(RemovedTask {
+                id: task.id.clone(),
+                path: output_path,
+            });
+            if self.removed_paths.len() > MAX_PENDING_CLEANUP {
+                self.removed_paths.remove(0);
+            }
+        }
         self.tasks.remove(self.selected);
         if self.selected >= self.tasks.len() && self.selected > 0 {
             self.selected -= 1;
@@ -1261,7 +1447,41 @@ impl App {
 
     // ── Events (same logic as v0.5, abbreviated) ──
 
+    /// Bersihkan part file (dan direktori segmen HLS) milik task yang sudah
+    /// dihapus user, ketika event terminal dari worker-nya akhirnya datang.
+    ///
+    /// Tanpa ini, menghapus unduhan yang sedang berjalan bisa meninggalkan
+    /// `.part.N` atau `.<nama>.segments/` yatim: chunk/segmen yang belum sempat
+    /// mulai membuat berkas baru sesudah `delete_selected` menyapu yang lama.
+    fn cleanup_removed_task(&mut self, event: &DownloadEvent) {
+        let task_id = match event {
+            DownloadEvent::Paused { task_id }
+            | DownloadEvent::Completed { task_id }
+            | DownloadEvent::Error { task_id, .. }
+            | DownloadEvent::WorkerExited { task_id } => task_id,
+            _ => return,
+        };
+        if self.tasks.iter().any(|task| task.id == task_id.as_str()) {
+            return;
+        }
+        if let Some(index) = self
+            .removed_paths
+            .iter()
+            .position(|removed| removed.id == task_id.as_str())
+        {
+            let removed = self.removed_paths.remove(index);
+            remove_part_files(&removed.path);
+            // File final TIDAK disentuh: kalau task sempat selesai sebelum
+            // pembatalan terbaca, berkasnya utuh dan user tetap memilikinya.
+            diag::log(format!(
+                "🧹 Sisa part file dibersihkan untuk task yang dihapus: {}",
+                ui::truncate(&removed.path.display().to_string(), 60)
+            ));
+        }
+    }
+
     fn handle_event(&mut self, event: DownloadEvent) {
+        self.cleanup_removed_task(&event);
         match event {
             DownloadEvent::Probed { task_id, info } => {
                 let info = *info;
@@ -1487,6 +1707,11 @@ impl App {
                         .db
                         .update_progress(&task_id, task.downloaded, task.total_size);
                 }
+                // Sesi login tidak dibutuhkan lagi setelah berkasnya utuh.
+                // Membuangnya di sini membatasi berapa lama cookie hidup di
+                // memori. (Task `Error` sengaja TIDAK dibuang: [r] perlu
+                // cookie yang sama untuk mencoba ulang situs ber-login.)
+                self.cookies.remove(&task_id);
                 if self.config.notifications && !fn_.is_empty() {
                     notify::notify_download_complete(&fn_, &sz);
                 }
@@ -1745,7 +1970,8 @@ pub fn format_speed(bps: f64) -> String {
 mod tests {
     use super::{
         ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
-        remove_part_files, unique_filename, DownloadTask, Status,
+        remove_part_files, source_rejects_duplicates, status_blocks_duplicate, unique_filename,
+        url_is_same, DownloadTask, Status, UrlSource,
     };
     use std::fs;
     use std::path::Path;
@@ -2049,5 +2275,47 @@ mod tests {
         assert!(!task(Status::Paused, false).occupies_slot());
         assert!(!task(Status::Completed, false).occupies_slot());
         assert!(!task(Status::Error("sudah gagal".into()), false).occupies_slot());
+    }
+
+    #[test]
+    fn hanya_status_berjalan_yang_menahan_url_duplikat() {
+        for status in [
+            Status::Probing,
+            Status::Queued,
+            Status::Downloading,
+            Status::Paused,
+            Status::Merging,
+        ] {
+            assert!(
+                status_blocks_duplicate(&status),
+                "{status:?} seharusnya menahan URL duplikat"
+            );
+        }
+        // Completed dan Error tidak menahan: mengunduh ulang berkas selesai
+        // atau mencoba lagi URL yang gagal harus tetap diizinkan.
+        assert!(!status_blocks_duplicate(&Status::Completed));
+        assert!(!status_blocks_duplicate(&Status::Error("timeout".into())));
+    }
+
+    #[test]
+    fn hanya_sumber_otomatis_yang_menolak_duplikat() {
+        assert!(source_rejects_duplicates(UrlSource::Browser));
+        assert!(source_rejects_duplicates(UrlSource::Clipboard));
+        assert!(!source_rejects_duplicates(UrlSource::Manual));
+    }
+
+    #[test]
+    fn cocok_dengan_url_asli_maupun_url_hasil_redirect() {
+        let original = "https://example.com/get/latest";
+        let final_url = "https://cdn.example.com/files/app-1.0.tar.gz";
+        assert!(url_is_same(original, Some(final_url), original));
+        assert!(url_is_same(original, Some(final_url), final_url));
+        assert!(!url_is_same(
+            original,
+            Some(final_url),
+            "https://example.com/other"
+        ));
+        assert!(url_is_same(original, None, original));
+        assert!(!url_is_same(original, None, final_url));
     }
 }

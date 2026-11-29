@@ -1,14 +1,15 @@
-// DLM Download Manager — panel stream (popup)
+// DLM Download Manager — panel ekstensi (popup)
 //
-// Menampilkan apa yang terdeteksi di tab aktif dan menjadi satu-satunya tempat
-// mengatur deteksi. Dua golongan ditampilkan terpisah, karena statusnya beda:
+// Menampilkan status DLM, sakelar ambil-alih unduhan browser (one-click),
+// serta apa yang terdeteksi di tab aktif:
 //
-//   - Video berkas langsung → SUDAH bisa dikirim ke DLM (Fase 1).
-//   - Stream HLS/DASH       → baru TERDETEKSI (Fase 2). DLM belum punya
-//                             downloader segmen maupun muxer, jadi tidak ada
-//                             tombol unduh di sini. Menawarkan tombol yang
-//                             menghasilkan berkas teks berisi playlist jauh
-//                             lebih menyesatkan daripada berkata terus terang.
+//   - Ambil alih unduhan    → sakelar `takeover` di `chrome.storage.local` +
+//                             ping live ke aplikasi DLM desktop.
+//   - Video berkas langsung → berkas http(s) dari DOM halaman, bisa langsung
+//                             dikirim ke DLM.
+//   - Media di jaringan     → manifest HLS (bisa dikirim + pemilih kualitas,
+//                             termasuk AES-128), berkas media, serta laporan
+//                             manifest DASH / SAMPLE-AES yang ditolak DLM.
 //
 // Keamanan render: URL, judul, dan Content-Type yang ditampilkan di sini
 // berasal dari lalu lintas jaringan, yaitu masukan yang tidak tepercaya.
@@ -18,9 +19,12 @@
 
 "use strict";
 
-// Jenis pesan. String yang sama ditulis di sniffer.js dan content.js; panel
-// sengaja tidak memuat kedua berkas itu, karena memuat sniffer.js di sini akan
-// mendaftarkan listener webRequest kedua di konteks panel.
+// Jenis pesan. String yang sama ditulis di sniffer.js, content.js, dan
+// background.js; panel sengaja tidak memuat berkas-berkas itu, karena memuat
+// sniffer.js di sini akan mendaftarkan listener webRequest kedua di konteks panel.
+const NATIVE_HOST = "com.dlm.downloader";
+const PING_TIMEOUT_MS = 1200;
+const TAKEOVER_DEFAULTS = { takeover: true };
 const QUERY_STREAMS = "dlm-streams-query";
 const RELOAD_STREAMS = "dlm-streams-reload";
 const VIDEO_MESSAGE = "dlm-video";
@@ -62,6 +66,8 @@ const state = {
 document.addEventListener("DOMContentLoaded", init);
 
 function init() {
+    initTakeover();
+    checkDlmStatus();
     try {
         chrome.tabs.query({ active: true, currentWindow: true }, (found) => {
             if (chrome.runtime.lastError || !found || !found.length) {
@@ -71,8 +77,10 @@ function init() {
             state.tab = found[0];
             state.host = hostOf(state.tab.url);
             const hostNode = document.getElementById("host");
-            hostNode.textContent = state.host || "tab ini";
-            hostNode.title = state.tab.url || "";
+            if (hostNode) {
+                hostNode.textContent = state.host || "tab ini";
+                hostNode.title = state.tab.url || "";
+            }
             loadDirectVideo();
             loadStreams();
             loadSettings();
@@ -81,6 +89,91 @@ function init() {
         renderAll();
     }
     renderAll();
+}
+
+// ── takeover & status DLM desktop ──────────────────────────────────────────
+
+function initTakeover() {
+    const toggle = document.getElementById("takeover");
+    if (!toggle) {
+        return;
+    }
+    if (chrome.storage && chrome.storage.local) {
+        try {
+            chrome.storage.local.get(TAKEOVER_DEFAULTS, (value) => {
+                if (chrome.runtime && chrome.runtime.lastError) {
+                    toggle.checked = TAKEOVER_DEFAULTS.takeover;
+                    return;
+                }
+                const merged = Object.assign({}, TAKEOVER_DEFAULTS, value || {});
+                toggle.checked = !!merged.takeover;
+            });
+        } catch (error) {
+            toggle.checked = TAKEOVER_DEFAULTS.takeover;
+        }
+    }
+    toggle.addEventListener("change", () => {
+        if (!chrome.storage || !chrome.storage.local) {
+            return;
+        }
+        try {
+            chrome.storage.local.set({ takeover: toggle.checked }, () => {
+                if (chrome.runtime && chrome.runtime.lastError) {
+                    setStatus("Gagal menyimpan setelan takeover.", true);
+                }
+            });
+        } catch (error) {
+            setStatus("Gagal menyimpan setelan takeover.", true);
+        }
+    });
+}
+
+// Balasan DLM untuk ping: native host memeriksa socket DLM dan meneruskan
+// {"status":"ok"} tanpa menambah task. Timeout pendek supaya panel tidak
+// menggantung saat DLM tidak berjalan.
+function pingDlm() {
+    return new Promise((resolve) => {
+        if (!chrome.runtime || !chrome.runtime.sendNativeMessage) {
+            resolve(null);
+            return;
+        }
+        let settled = false;
+        const finish = (value) => {
+            if (!settled) {
+                settled = true;
+                resolve(value);
+            }
+        };
+        const timer = setTimeout(() => finish(null), PING_TIMEOUT_MS);
+        try {
+            chrome.runtime.sendNativeMessage(NATIVE_HOST, { ping: true }, (response) => {
+                clearTimeout(timer);
+                // `lastError` wajib dibaca di dalam callback.
+                finish(chrome.runtime.lastError ? null : response);
+            });
+        } catch (error) {
+            clearTimeout(timer);
+            finish(null);
+        }
+    });
+}
+
+function checkDlmStatus() {
+    const badge = document.getElementById("dlm-status");
+    if (!badge) {
+        return;
+    }
+    pingDlm().then((response) => {
+        if (response && response.status === "ok") {
+            badge.textContent = "DLM aktif";
+            badge.className = "dlm-status ok";
+            badge.title = "Aplikasi DLM berjalan dan siap menerima unduhan.";
+        } else {
+            badge.textContent = "DLM mati";
+            badge.className = "dlm-status bad";
+            badge.title = "DLM tidak terdeteksi — jalankan `dlm` di terminal. Unduhan tetap dilanjutkan browser.";
+        }
+    });
 }
 
 function hostOf(url) {
