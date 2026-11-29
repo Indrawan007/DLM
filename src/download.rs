@@ -511,6 +511,7 @@ impl Downloader {
         }
     }
 
+    #[cfg(test)]
     pub fn new(num_chunks: usize, limiter: Arc<RateLimiter>, user_agent: &str) -> Result<Self> {
         let client = Self::build_client(user_agent)?;
         Ok(Self::with_client(client, num_chunks, limiter))
