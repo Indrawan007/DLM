@@ -41,7 +41,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS downloads (
     filename TEXT NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
     downloaded INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'queued',
-    num_chunks INTEGER NOT NULL DEFAULT 4,
+    num_chunks INTEGER NOT NULL DEFAULT 8,
     accept_ranges INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     error_msg TEXT NOT NULL DEFAULT '',

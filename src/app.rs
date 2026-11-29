@@ -21,8 +21,8 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
-    is_transient_error, part_file_size_sync, stream_work_dir, Cookie, DownloadEvent, Downloader,
-    FileInfo, FilenameHint, RateLimiter,
+    is_transient_error, part_file_size_sync, retry_after_of, stream_work_dir, Cookie,
+    DownloadEvent, Downloader, FileInfo, FilenameHint, RateLimiter,
 };
 use crate::notify;
 use crate::server;
@@ -31,9 +31,9 @@ use crate::stream;
 use crate::theme::Theme;
 use crate::ui;
 
-/// Percobaan ulang otomatis untuk kegagalan sementara (jaringan putus, server
-/// sibuk). Backoff-nya 2, 4, 8 detik.
-const MAX_DOWNLOAD_RETRIES: u32 = 3;
+/// Percobaan ulang otomatis tingkat-task untuk kegagalan sementara (sesudah
+/// retry mandiri per-chunk/segmen habis). Backoff-nya 2, 4, 8, 16 detik.
+const MAX_DOWNLOAD_RETRIES: u32 = 5;
 
 /// Batas panjang input URL di dialog, dalam byte.
 const MAX_URL_INPUT: usize = 2048;
@@ -223,9 +223,19 @@ impl DownloadTask {
     pub fn recalculate_speed(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_time).as_secs_f64();
-        if elapsed >= 0.3 {
+        if elapsed >= 0.4 {
             let delta = self.downloaded.saturating_sub(self.last_total);
-            self.speed_bps = delta as f64 / elapsed;
+            let instant = delta as f64 / elapsed;
+            // EMA (alpha = 0.35) meredam lonjakan/jatuh sesaat dari paket
+            // bursty sehingga angka speed & ETA terbaca stabil. Bila koneksi
+            // macet (delta == 0), speed tetap meluruh cepat hingga 0.
+            if self.speed_bps <= 1.0 {
+                self.speed_bps = instant;
+            } else if delta == 0 && self.speed_bps < 1024.0 {
+                self.speed_bps = 0.0;
+            } else {
+                self.speed_bps = self.speed_bps * 0.65 + instant * 0.35;
+            }
             self.last_total = self.downloaded;
             self.last_time = now;
         }
@@ -314,6 +324,10 @@ pub struct App {
     /// Satu limiter dibagi SEMUA unduhan: `bandwidth_limit_mbps` berlaku untuk
     /// total bandwidth aplikasi, bukan per-task.
     limiter: Arc<RateLimiter>,
+    /// Satu HTTP client dibagi ke seluruh probe dan unduhan agar connection
+    /// pool dan sesi TLS hasil `probe()` langsung terpakai ulang tanpa
+    /// handshake ulang maupun memuat ulang sertifikat root per task.
+    http_client: reqwest::Client,
     db: Database,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
@@ -365,9 +379,11 @@ impl App {
         let output_dir = config.resolved_download_dir();
         std::fs::create_dir_all(&output_dir)?;
 
-        let (event_tx, event_rx) = mpsc::channel(512);
+        let (event_tx, event_rx) = mpsc::channel(2048);
         let (clip_tx, clip_rx) = mpsc::channel(32);
         let (sock_tx, sock_rx) = mpsc::channel(32);
+
+        let http_client = Downloader::build_client(&config.user_agent)?;
 
         // Satu limiter untuk seluruh aplikasi (lihat catatan di RateLimiter).
         let limiter = Arc::new(RateLimiter::new(config.bandwidth_limit_bps()));
@@ -409,6 +425,7 @@ impl App {
             url_cursor: 0,
             cookies: HashMap::new(),
             limiter,
+            http_client,
             config,
             theme,
             output_dir,
@@ -772,23 +789,12 @@ impl App {
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
         let limiter = Arc::clone(&self.limiter);
-        let ua = self.config.user_agent.clone();
+        let client = self.http_client.clone();
         let exit_tx = tx.clone();
         let exit_id = task_id.clone();
 
         let worker = tokio::spawn(async move {
-            let dl = match Downloader::new(nc, limiter, &ua) {
-                Ok(d) => d,
-                Err(e) => {
-                    tx.send(DownloadEvent::ProbeFailed {
-                        task_id,
-                        error: format!("{:#}", e),
-                    })
-                    .await
-                    .ok();
-                    return;
-                }
-            };
+            let dl = Downloader::with_client(client, nc, limiter);
             // Diikat lebih dulu: enam argumen dalam satu panggilan sudah
             // melewati batas lebar rustfmt, dan memecah panggilan ini menjadi
             // sembilan baris tidak membuatnya lebih mudah dibaca.
@@ -965,29 +971,17 @@ impl App {
         let tid = task_id.to_string();
         let nc = task.num_chunks;
         let limiter = Arc::clone(&self.limiter);
-        let ua = self.config.user_agent.clone();
+        let client = self.http_client.clone();
         let exit_tx = tx.clone();
         let exit_id = tid.clone();
 
         let worker = tokio::spawn(async move {
-            let dl = match Downloader::new(nc, limiter, &ua) {
-                Ok(d) => d,
-                Err(e) => {
-                    tx.send(DownloadEvent::Error {
-                        task_id: tid,
-                        msg: format!("{:#}", e),
-                    })
-                    .await
-                    .ok();
-                    return;
-                }
-            };
+            let dl = Downloader::with_client(client, nc, limiter);
 
-            // ★ Retry otomatis untuk kegagalan sementara (jaringan putus di
-            // tengah stream, server 429/5xx). Sebelumnya satu blip jaringan
-            // langsung menggagalkan seluruh unduhan dan user harus menekan [r]
-            // manual. Downloader selalu melanjutkan dari part file di disk,
-            // jadi byte yang sudah diterima tidak diunduh ulang.
+            // ★ Retry otomatis tingkat-task untuk kegagalan sementara (sesudah
+            // retry mandiri per-chunk/segmen habis). Downloader selalu
+            // melanjutkan dari part file di disk, jadi byte yang sudah diterima
+            // tidak diunduh ulang.
             let mut attempt = 0u32;
             loop {
                 match dl
@@ -1011,18 +1005,20 @@ impl App {
                             .ok();
                             break;
                         }
-                        let backoff = 2u64.pow(attempt);
+                        let wait = retry_after_of(&e)
+                            .unwrap_or_else(|| Duration::from_secs(2u64.pow(attempt).min(16)));
                         let detail = format!("{:#}", e);
                         diag::log(format!(
-                            "{}: {detail} — retry {}/{} dalam {backoff}s",
+                            "{}: {detail} — retry {}/{} dalam {}s",
                             ui::truncate(&info.filename, 24),
                             attempt,
-                            MAX_DOWNLOAD_RETRIES - 1
+                            MAX_DOWNLOAD_RETRIES - 1,
+                            wait.as_secs()
                         ));
                         // Tidur yang bisa dibatalkan: user tetap bisa pause
                         // saat sedang menunggu backoff.
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                            _ = tokio::time::sleep(wait) => {}
                             _ = cancel.cancelled() => break,
                         }
                     }

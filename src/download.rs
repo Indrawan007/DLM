@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::aes;
@@ -345,7 +346,39 @@ pub enum DownloadEvent {
 /// Kecil dan cepat: segmen berukuran megabyte, jadi mengulang satu segmen jauh
 /// lebih murah daripada mengulang seluruh unduhan — tetapi retry tanpa batas
 /// akan menyembunyikan playlist yang memang sudah kedaluwarsa.
-const MAX_SEGMENT_ATTEMPTS: u32 = 4;
+const MAX_SEGMENT_ATTEMPTS: u32 = 6;
+
+/// Buffer tulis disk per koneksi (256 KiB).
+///
+/// Tanpa buffer, `tokio::fs::File::write_all` memicu satu syscall blocking
+/// (plus round-trip threadpool) untuk setiap paket TCP (~4–16 KiB). Buffer
+/// 256 KiB memangkas syscall tulis 16×–64× pada kecepatan tinggi, dan selalu
+/// di-`flush` sebelum jeda, retry, atau rename.
+const WRITE_BUF_SIZE: usize = 256 * 1024;
+
+/// Interval minimum pembaruan event `ChunkProgress` ke TUI per koneksi.
+///
+/// Mengirim event pada setiap paket TCP membanjiri channel `mpsc` dan membuat
+/// kecepatan unduh tertahan oleh frame rate TUI. Throttling 75 ms menjaga
+/// progress bar halus (~13 FPS per chunk) tanpa backpressure ke jaringan.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(75);
+
+/// Batas percobaan ulang berturut-turut TANPA kemajuan untuk satu chunk
+/// (atau single-stream) sebelum kegagalan diteruskan ke atas.
+const MAX_CHUNK_CONSECUTIVE_RETRIES: u32 = 6;
+
+/// Batas total percobaan ulang untuk satu chunk walau terus maju, sebagai
+/// pagar agar server yang memutus koneksi tiap beberapa kilobyte tidak
+/// berputar selamanya.
+const MAX_CHUNK_TOTAL_RETRIES: u32 = 32;
+
+/// Kemajuan minimum (64 KiB) dalam satu percobaan agar penghitung kegagalan
+/// berturut-turut di-reset — koneksi yang jatuh setelah mengunduh puluhan atau
+/// ratusan megabyte dapat terus melanjutkan berkas multi-GB tanpa gagal dini.
+const PROGRESS_RESET_BYTES: u64 = 64 * 1024;
+
+/// Batas atas jeda header `Retry-After` yang dihormati otomatis (detik).
+const MAX_RETRY_AFTER_SECS: u64 = 30;
 
 /// Batas ukuran jawaban server kunci, dalam byte.
 ///
@@ -442,24 +475,46 @@ pub struct Downloader {
 }
 
 impl Downloader {
-    pub fn new(num_chunks: usize, limiter: Arc<RateLimiter>, user_agent: &str) -> Result<Self> {
-        let client = Client::builder()
+    /// Bangun `reqwest::Client` teroptimasi untuk dibagi ke seluruh probe dan
+    /// unduhan dalam satu sesi aplikasi.
+    ///
+    /// Membagi satu `Client` memungkinkan koneksi TCP/TLS hasil `probe()`
+    /// langsung dipakai ulang oleh chunk pertama dan antrian berikutnya tanpa
+    /// mengulang handshake TLS maupun memuat ulang root store per task.
+    pub fn build_client(user_agent: &str) -> Result<Client> {
+        Client::builder()
             .user_agent(user_agent)
-            .connect_timeout(std::time::Duration::from_secs(15))
-            // BUKAN `.timeout()` (batas TOTAL satu request): sebelumnya
-            // unduhan sah yang berjalan >600 detik (file besar / koneksi
-            // lambat) selalu gagal tepat di menit ke-10. `read_timeout`
-            // hanya menembak kalau tidak ada byte yang terbaca selama 120
-            // detik — itu baru benar-benar koneksi macet.
-            .read_timeout(std::time::Duration::from_secs(120))
-            .pool_max_idle_per_host(20)
+            .connect_timeout(Duration::from_secs(15))
+            // BUKAN `.timeout()` (batas TOTAL satu request): unduhan berkas
+            // besar sah berjalan berjam-jam. `read_timeout` 30 detik hanya
+            // menembak kalau tidak ada satu byte pun yang masuk selama 30 detik
+            // — 4× lebih cepat mendeteksi soket macet dibanding 120 detik lalu
+            // langsung menyambung ulang secara mandiri dari byte terakhir.
+            .read_timeout(Duration::from_secs(30))
+            // Matikan algoritma Nagle agar request Range/segmen kecil dan ACK
+            // terkirim segera tanpa penundaan 40 ms.
+            .tcp_nodelay(true)
+            // Keepalive TCP mencegah router NAT/firewall ISP memutus soket
+            // diam-diam saat server sempat jeda mengirim data.
+            .tcp_keepalive(Duration::from_secs(20))
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .context("Gagal membuat HTTP client")?;
-        Ok(Self {
+            .context("Gagal membuat HTTP client")
+    }
+
+    pub fn with_client(client: Client, num_chunks: usize, limiter: Arc<RateLimiter>) -> Self {
+        Self {
             client,
             num_chunks,
             limiter,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new(num_chunks: usize, limiter: Arc<RateLimiter>, user_agent: &str) -> Result<Self> {
+        let client = Self::build_client(user_agent)?;
+        Ok(Self::with_client(client, num_chunks, limiter))
     }
 
     /// Probe metadata file. `referer` dan `cookie` dipasang sebagai header
@@ -883,10 +938,88 @@ impl Downloader {
         cancel: CancellationToken,
     ) -> Result<()> {
         let part_path = part_file_path(output_path, 0);
-        let mut existing = file_size(&part_path).await;
+        let mut consecutive_failures = 0u32;
+        let mut total_retries = 0u32;
+
+        loop {
+            if cancel.is_cancelled() {
+                tx.send(DownloadEvent::Paused {
+                    task_id: task_id.to_string(),
+                })
+                .await
+                .ok();
+                return Ok(());
+            }
+            let before = file_size(&part_path).await;
+            match self
+                .download_single_attempt(info, output_path, task_id, &tx, &cancel)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        tx.send(DownloadEvent::Paused {
+                            task_id: task_id.to_string(),
+                        })
+                        .await
+                        .ok();
+                        return Ok(());
+                    }
+                    if !is_transient_error(&error) {
+                        return Err(error);
+                    }
+                    let after = file_size(&part_path).await;
+                    if info.accept_ranges && after.saturating_sub(before) >= PROGRESS_RESET_BYTES {
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures += 1;
+                    }
+                    total_retries += 1;
+                    if consecutive_failures >= MAX_CHUNK_CONSECUTIVE_RETRIES
+                        || total_retries > MAX_CHUNK_TOTAL_RETRIES
+                    {
+                        return Err(error);
+                    }
+                    let wait = retry_backoff(consecutive_failures.max(1), 0, &error);
+                    crate::diag::log(format!(
+                        "↻ {} lanjut otomatis (#{}, {:.1}s): {:#}",
+                        crate::ui::truncate(&info.filename, 24),
+                        total_retries,
+                        wait.as_secs_f64(),
+                        error
+                    ));
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            tx.send(DownloadEvent::Paused {
+                                task_id: task_id.to_string(),
+                            })
+                            .await
+                            .ok();
+                            return Ok(());
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn download_single_attempt(
+        &self,
+        info: &FileInfo,
+        output_path: &Path,
+        task_id: &str,
+        tx: &mpsc::Sender<DownloadEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let part_path = part_file_path(output_path, 0);
+        let part_path = part_path.as_path();
+        let mut existing = file_size(part_path).await;
 
         if info.total_size > 0 && existing == info.total_size {
-            tokio::fs::rename(&part_path, output_path).await?;
+            tokio::fs::rename(part_path, output_path).await?;
+            sync_dir(output_path).await;
             tx.send(DownloadEvent::Completed {
                 task_id: task_id.to_string(),
             })
@@ -895,7 +1028,7 @@ impl Downloader {
             return Ok(());
         }
         if info.total_size > 0 && existing > info.total_size {
-            tokio::fs::remove_file(&part_path).await?;
+            tokio::fs::remove_file(part_path).await?;
             existing = 0;
         }
 
@@ -907,13 +1040,24 @@ impl Downloader {
                 info.referer.as_deref(),
                 info.cookie.as_ref(),
             );
-            let resp = if requested_range {
+            let send_fut = if requested_range {
                 request
                     .header("Range", format!("bytes={}-", existing))
                     .send()
-                    .await?
             } else {
-                request.send().await?
+                request.send()
+            };
+            let resp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tx.send(DownloadEvent::Paused {
+                        task_id: task_id.to_string(),
+                    })
+                    .await
+                    .ok();
+                    return Ok(());
+                }
+                result = send_fut => result?,
             };
 
             // 416 Range Not Satisfiable: server menolak Range kita, dan header
@@ -929,7 +1073,8 @@ impl Downloader {
                 if let Some(remote_total) = unsatisfied_content_range_total(&resp) {
                     drop(resp);
                     if remote_total == existing {
-                        tokio::fs::rename(&part_path, output_path).await?;
+                        tokio::fs::rename(part_path, output_path).await?;
+                        sync_dir(output_path).await;
                         tx.send(DownloadEvent::Completed {
                             task_id: task_id.to_string(),
                         })
@@ -943,7 +1088,7 @@ impl Downloader {
                         "{}: {detail} — diulang dari awal",
                         crate::ui::truncate(&info.filename, 24)
                     ));
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let _ = tokio::fs::remove_file(part_path).await;
                     existing = 0;
                     requested_range = false;
                     continue;
@@ -955,7 +1100,10 @@ impl Downloader {
         if !resp.status().is_success() {
             let status = resp.status();
             if is_retryable_status(status) {
-                return Err(transient(format!("HTTP {status}")));
+                return Err(transient_after(
+                    format!("HTTP {status}"),
+                    retry_after_header(&resp),
+                ));
             }
             anyhow::bail!("HTTP {status}");
         }
@@ -978,32 +1126,52 @@ impl Downloader {
             } else {
                 0
             };
-        let mut file = if resume_from > 0 {
+        let file = if resume_from > 0 {
             tokio::fs::OpenOptions::new()
                 .append(true)
-                .open(&part_path)
+                .open(part_path)
                 .await?
         } else {
-            File::create(&part_path).await?
+            File::create(part_path).await?
         };
+        let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, file);
 
         let mut stream = resp.bytes_stream();
         let mut downloaded = resume_from;
+        let mut last_report = Instant::now();
 
-        while let Some(chunk) = stream.next().await {
-            if cancel.is_cancelled() {
-                file.flush().await?;
-                tx.send(DownloadEvent::Paused {
-                    task_id: task_id.to_string(),
-                })
-                .await
-                .ok();
-                return Ok(());
-            }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    writer.flush().await?;
+                    let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                        task_id: task_id.to_string(),
+                        chunk_index: 0,
+                        downloaded,
+                    });
+                    tx.send(DownloadEvent::Paused {
+                        task_id: task_id.to_string(),
+                    })
+                    .await
+                    .ok();
+                    return Ok(());
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
 
-            let data = chunk?;
+            let data = match chunk {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = writer.flush().await;
+                    return Err(anyhow::Error::new(err).context("Stream unduhan terputus"));
+                }
+            };
             let len = data.len() as u64;
-            file.write_all(&data).await?;
+            writer.write_all(&data).await?;
             downloaded += len;
             if info.total_size > 0 && downloaded > info.total_size {
                 anyhow::bail!(
@@ -1014,36 +1182,65 @@ impl Downloader {
             }
 
             // ★ Bandwidth limiter global (dibagi dengan semua unduhan aktif)
-            self.limiter.acquire(len).await;
+            if !self.limiter.is_unlimited() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        writer.flush().await?;
+                        tx.send(DownloadEvent::Paused {
+                            task_id: task_id.to_string(),
+                        })
+                        .await
+                        .ok();
+                        return Ok(());
+                    }
+                    _ = self.limiter.acquire(len) => {}
+                }
+            }
 
-            tx.send(DownloadEvent::ChunkProgress {
-                task_id: task_id.to_string(),
-                chunk_index: 0,
-                downloaded,
-            })
-            .await
-            .ok();
+            if last_report.elapsed() >= PROGRESS_INTERVAL {
+                let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                    task_id: task_id.to_string(),
+                    chunk_index: 0,
+                    downloaded,
+                });
+                last_report = Instant::now();
+            }
         }
 
-        file.flush().await?;
+        writer.flush().await?;
 
         // Stream berakhir BUKAN jaminan file utuh: server yang menutup
         // koneksi di tengah jalan juga mengakhiri stream. Tanpa cek ini
         // file terpotong di-rename dan ditandai Completed. Part file
         // dibiarkan di disk agar retry bisa resume dari titik ini.
         if info.total_size > 0 && downloaded != info.total_size {
+            let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                task_id: task_id.to_string(),
+                chunk_index: 0,
+                downloaded,
+            });
             return Err(transient(format!(
                 "Unduhan terputus: baru {} dari {} byte",
                 downloaded, info.total_size
             )));
         }
 
+        tx.send(DownloadEvent::ChunkProgress {
+            task_id: task_id.to_string(),
+            chunk_index: 0,
+            downloaded,
+        })
+        .await
+        .ok();
+
         // fsync SEBELUM rename: tanpa ini rename bisa tercatat di jurnal
         // lebih dulu daripada isi file, dan mati listrik sesaat sesudahnya
         // meninggalkan file final berukuran 0 byte.
+        let mut file = writer.into_inner();
         sync_file(&mut file).await?;
         drop(file);
-        tokio::fs::rename(&part_path, output_path).await?;
+        tokio::fs::rename(part_path, output_path).await?;
         sync_dir(output_path).await;
         tx.send(DownloadEvent::Completed {
             task_id: task_id.to_string(),
@@ -1412,7 +1609,7 @@ impl Downloader {
                         crate::ui::truncate(&segment.url, 48),
                         MAX_SEGMENT_ATTEMPTS
                     ));
-                    let backoff = Duration::from_secs(1u64 << attempt.min(4));
+                    let backoff = retry_backoff(attempt, segment.position, &error);
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         _ = cancel.cancelled() => return Ok(SegmentOutcome::Cancelled),
@@ -1447,14 +1644,19 @@ impl Downloader {
         if let Some(range) = byte_range {
             request = request.header("Range", range.header_value());
         }
-        let resp = request
-            .send()
-            .await
-            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(SegmentOutcome::Cancelled),
+            result = request.send() => result
+                .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?,
+        };
         let status = resp.status();
         if !status.is_success() {
             if is_retryable_status(status) {
-                return Err(transient(format!("HTTP {status}")));
+                return Err(transient_after(
+                    format!("HTTP {status}"),
+                    retry_after_header(&resp),
+                ));
             }
             anyhow::bail!("HTTP {status}");
         }
@@ -1485,7 +1687,8 @@ impl Downloader {
 
         // Part file dibuat ulang setiap percobaan: segmen yang terpotong tidak
         // boleh di-append, karena concat menuntut tiap segmen utuh.
-        let mut file = File::create(part_path).await?;
+        let file = File::create(part_path).await?;
+        let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, file);
         let mut chunks = resp.bytes_stream();
         // Dua penghitung yang berbeda dan tidak boleh ditukar: `written` adalah
         // byte CIPHERTEXT yang datang dari jaringan (dipakai memeriksa panjang
@@ -1496,20 +1699,27 @@ impl Downloader {
         let mut decryptor = segment.cipher.map(SegmentDecryptor::new);
         // Dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
         let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = chunks.next().await {
-            if cancel.is_cancelled() {
-                drop(file);
-                return Ok(SegmentOutcome::Cancelled);
-            }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(writer);
+                    return Ok(SegmentOutcome::Cancelled);
+                }
+                item = chunks.next() => item,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
             let data = chunk.context("koneksi segmen terputus")?;
             match decryptor.as_mut() {
                 Some(decryptor) => {
                     decryptor.push(&data, &mut buffer);
-                    file.write_all(&buffer).await?;
+                    writer.write_all(&buffer).await?;
                     disimpan += buffer.len() as u64;
                 }
                 None => {
-                    file.write_all(&data).await?;
+                    writer.write_all(&data).await?;
                     disimpan += data.len() as u64;
                 }
             }
@@ -1517,7 +1727,16 @@ impl Downloader {
             // Limiter yang sama dengan unduhan berkas: batas di config berlaku
             // untuk TOTAL bandwidth aplikasi, bukan per-unduhan. Yang dihitung
             // adalah byte jaringan, jadi enkripsi tidak membuatnya lebih murah.
-            self.limiter.acquire(data.len() as u64).await;
+            if !self.limiter.is_unlimited() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(writer);
+                        return Ok(SegmentOutcome::Cancelled);
+                    }
+                    _ = self.limiter.acquire(data.len() as u64) => {}
+                }
+            }
         }
         if let Some(range) = byte_range {
             // Panjang segmen diketahui persis dari playlist, jadi jawaban yang
@@ -1539,12 +1758,14 @@ impl Downloader {
         // sesudah seluruh ciphertext masuk.
         if let Some(decryptor) = decryptor.as_mut() {
             decryptor.finish(&mut buffer)?;
-            file.write_all(&buffer).await?;
+            writer.write_all(&buffer).await?;
             disimpan += buffer.len() as u64;
         }
-        // fsync SEBELUM rename. Tanpa ini, crash sesaat setelah rename bisa
-        // meninggalkan segmen 0 byte yang dianggap lengkap oleh resume dan
+        // Flush + fsync SEBELUM rename. Tanpa ini, crash sesaat setelah rename
+        // bisa meninggalkan segmen 0 byte yang dianggap lengkap oleh resume dan
         // ikut tergabung sebagai lubang di tengah video.
+        writer.flush().await?;
+        let mut file = writer.into_inner();
         sync_file(&mut file).await?;
         drop(file);
         Ok(SegmentOutcome::Complete(disimpan))
@@ -1581,7 +1802,7 @@ impl Downloader {
                         crate::ui::truncate(url, 48),
                         MAX_SEGMENT_ATTEMPTS
                     ));
-                    let backoff = Duration::from_secs(1u64 << attempt.min(4));
+                    let backoff = retry_backoff(attempt, 0, &error);
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         _ = cancel.cancelled() => return Err(error),
@@ -1613,7 +1834,10 @@ impl Downloader {
         let status = resp.status();
         if !status.is_success() {
             if is_retryable_status(status) {
-                return Err(transient(format!("HTTP {status} saat mengambil kunci")));
+                return Err(transient_after(
+                    format!("HTTP {status} saat mengambil kunci"),
+                    retry_after_header(&resp),
+                ));
             }
             anyhow::bail!("HTTP {status} saat mengambil kunci AES-128");
         }
@@ -1683,19 +1907,22 @@ impl Downloader {
     ) -> Result<()> {
         let total_size = info.total_size;
         let chunks = chunk_plan(total_size, num_chunks);
+        // Token anak: pembatalan user pada `cancel` otomatis membatalkan semua
+        // chunk, dan bila SATU chunk gagal permanen kita membatalkan
+        // `chunk_cancel` agar chunk lain langsung meng-flush buffer lalu keluar
+        // bersih (tanpa `abort()` mendadak yang membuang buffer tulis).
+        let chunk_cancel = cancel.child_token();
+        let mut join_set: JoinSet<(usize, Result<()>)> = JoinSet::new();
 
-        let progress: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0u64; num_chunks]));
-        let mut handles = Vec::new();
-
-        for chunk in chunks.iter() {
+        for chunk in &chunks {
             let client = self.client.clone();
             let url = info.url.clone();
             let chunk = chunk.clone();
-            let part_path = part_file_path(output_path, chunk.index);
+            let index = chunk.index;
+            let part_path = part_file_path(output_path, index);
             let shared = ChunkShared {
-                progress: Arc::clone(&progress),
                 tx: tx.clone(),
-                cancel: cancel.clone(),
+                cancel: chunk_cancel.clone(),
                 task_id: task_id.to_string(),
                 // Satu limiter yang sama untuk SEMUA chunk dan SEMUA task:
                 // limit di config berlaku untuk total bandwidth aplikasi,
@@ -1705,50 +1932,56 @@ impl Downloader {
                 cookie: info.cookie.clone(),
             };
 
-            handles.push(tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(chunk.index as u64 * 100))
-                    .await;
-                download_one_chunk(&client, &url, &chunk, &part_path, shared).await
-            }));
+            join_set.spawn(async move {
+                // Stagger singkat (25 ms/chunk, maks 250 ms) menghindari
+                // ledakan SYN serentak ke CDN tanpa menunda ramp-up penuh.
+                let delay = Duration::from_millis((index as u64 * 25).min(250));
+                if !delay.is_zero() {
+                    tokio::select! {
+                        biased;
+                        _ = shared.cancel.cancelled() => return (index, Ok(())),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                let res = download_one_chunk(&client, &url, &chunk, &part_path, shared).await;
+                (index, res)
+            });
         }
 
-        let mut was_cancelled = false;
-        let mut handles = handles.into_iter().enumerate();
-        while let Some((i, handle)) = handles.next() {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(_e)) if cancel.is_cancelled() => was_cancelled = true,
-                Ok(Err(e)) => {
-                    let remaining: Vec<_> = handles.map(|(_, pending)| pending).collect();
-                    for pending in &remaining {
-                        pending.abort();
+        let mut first_error: Option<anyhow::Error> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(()))) => {}
+                Ok((i, Err(e))) => {
+                    if !cancel.is_cancelled() && first_error.is_none() {
+                        // Pertahankan rantai error (`context`, BUKAN format
+                        // string `{:#}`): tanpa ini `TransientError` dan
+                        // `reqwest::Error` terhapus sehingga retry di `app.rs`
+                        // tidak pernah berjalan untuk unduhan multi-chunk.
+                        first_error = Some(e.context(format!("Chunk {i} gagal")));
+                        chunk_cancel.cancel();
                     }
-                    for pending in remaining {
-                        let _ = pending.await;
-                    }
-                    return Err(anyhow::anyhow!("Chunk {} gagal: {:#}", i, e));
                 }
-                Err(_e) if cancel.is_cancelled() => was_cancelled = true,
                 Err(e) => {
-                    let remaining: Vec<_> = handles.map(|(_, pending)| pending).collect();
-                    for pending in &remaining {
-                        pending.abort();
+                    if !cancel.is_cancelled() && first_error.is_none() {
+                        first_error = Some(anyhow::anyhow!("Chunk worker gagal: {e}"));
+                        chunk_cancel.cancel();
                     }
-                    for pending in remaining {
-                        let _ = pending.await;
-                    }
-                    return Err(anyhow::anyhow!("Chunk {} worker gagal: {}", i, e));
                 }
             }
         }
 
-        if was_cancelled || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             tx.send(DownloadEvent::Paused {
                 task_id: task_id.to_string(),
             })
             .await
             .ok();
             return Ok(());
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         tx.send(DownloadEvent::Merging {
@@ -1946,10 +2179,9 @@ fn with_context_headers(
 
 /// Konteks yang dipakai bersama oleh semua worker chunk.
 ///
-/// Dibundel supaya `download_one_chunk` tidak punya sepuluh argumen; tiap
+/// Dibundel supaya `download_one_chunk` tidak punya banyak argumen; tiap
 /// worker tetap memegang clone-nya sendiri.
 struct ChunkShared {
-    progress: Arc<Mutex<Vec<u64>>>,
     tx: mpsc::Sender<DownloadEvent>,
     cancel: CancellationToken,
     task_id: String,
@@ -1958,6 +2190,13 @@ struct ChunkShared {
     cookie: Option<Cookie>,
 }
 
+/// Unduh satu chunk sampai utuh, dengan retry mandiri untuk kegagalan
+/// sementara.
+///
+/// Satu blip jaringan pada satu chunk tidak lagi membunuh chunk-chunk lain
+/// yang sehat: chunk ini langsung meng-flush buffer ke `.part.<index>`,
+/// menunggu backoff ber-jitter (atau `Retry-After` dari server), lalu
+/// melanjutkan dari byte terakhir sementara koneksi lain tetap jalan penuh.
 async fn download_one_chunk(
     client: &Client,
     url: &str,
@@ -1965,15 +2204,69 @@ async fn download_one_chunk(
     part_path: &Path,
     shared: ChunkShared,
 ) -> Result<()> {
+    let mut consecutive_failures = 0u32;
+    let mut total_retries = 0u32;
+
+    loop {
+        if shared.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let before = file_size(part_path).await;
+        match download_one_chunk_attempt(client, url, chunk, part_path, &shared).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if shared.cancel.is_cancelled() {
+                    return Ok(());
+                }
+                if !is_transient_error(&error) {
+                    return Err(error);
+                }
+                let after = file_size(part_path).await;
+                if after.saturating_sub(before) >= PROGRESS_RESET_BYTES {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                }
+                total_retries += 1;
+                if consecutive_failures >= MAX_CHUNK_CONSECUTIVE_RETRIES
+                    || total_retries > MAX_CHUNK_TOTAL_RETRIES
+                {
+                    return Err(error);
+                }
+                let wait = retry_backoff(consecutive_failures.max(1), chunk.index, &error);
+                crate::diag::log(format!(
+                    "↻ Chunk {} lanjut otomatis (#{}, {:.1}s): {:#}",
+                    chunk.index,
+                    total_retries,
+                    wait.as_secs_f64(),
+                    error
+                ));
+                tokio::select! {
+                    biased;
+                    _ = shared.cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn download_one_chunk_attempt(
+    client: &Client,
+    url: &str,
+    chunk: &ChunkInfo,
+    part_path: &Path,
+    shared: &ChunkShared,
+) -> Result<()> {
     let ChunkShared {
-        progress,
         tx,
         cancel,
         task_id,
         limiter,
         referer,
         cookie,
-    } = &shared;
+    } = shared;
+
     let mut existing = file_size(part_path).await;
     if existing > chunk.size {
         // Discard incompatible/corrupt partial data before retrying this range.
@@ -1983,10 +2276,8 @@ async fn download_one_chunk(
     let actual_start = chunk.start + existing;
 
     if actual_start > chunk.end {
-        let mut p = progress.lock().await;
-        p[chunk.index] = chunk.size;
         tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(),
+            task_id: task_id.clone(),
             chunk_index: chunk.index,
             downloaded: chunk.size,
         })
@@ -1995,7 +2286,7 @@ async fn download_one_chunk(
         return Ok(());
     }
 
-    let resp = with_context_headers(
+    let send_fut = with_context_headers(
         client
             .get(url)
             .header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
@@ -2003,16 +2294,23 @@ async fn download_one_chunk(
         referer.as_deref(),
         cookie.as_ref(),
     )
-    .send()
-    .await
-    .with_context(|| format!("Chunk {} connect", chunk.index))?;
+    .send();
+
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = send_fut => result.with_context(|| format!("Chunk {} connect", chunk.index))?,
+    };
 
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         let status = resp.status();
         // Server sibuk / koneksi diputus server: layak dicoba lagi. 4xx lain
         // (403, 404) permanen — retry hanya membuang waktu user.
         if is_retryable_status(status) {
-            return Err(transient(format!("Chunk {} HTTP {status}", chunk.index)));
+            return Err(transient_after(
+                format!("Chunk {} HTTP {status}", chunk.index),
+                retry_after_header(&resp),
+            ));
         }
         anyhow::bail!("Chunk {} expected HTTP 206, got {status}", chunk.index);
     }
@@ -2030,7 +2328,7 @@ async fn download_one_chunk(
         }
     }
 
-    let mut file = if existing > 0 {
+    let file = if existing > 0 {
         tokio::fs::OpenOptions::new()
             .append(true)
             .open(part_path)
@@ -2038,21 +2336,42 @@ async fn download_one_chunk(
     } else {
         File::create(part_path).await?
     };
+    let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, file);
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
+    let mut last_report = Instant::now();
 
-    while let Some(data_result) = stream.next().await {
-        if cancel.is_cancelled() {
-            file.flush().await?;
-            let mut p = progress.lock().await;
-            p[chunk.index] = downloaded;
-            return Ok(());
-        }
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                writer.flush().await?;
+                let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                    task_id: task_id.clone(),
+                    chunk_index: chunk.index,
+                    downloaded,
+                });
+                return Ok(());
+            }
+            item = stream.next() => item,
+        };
+        let Some(data_result) = next else {
+            break;
+        };
 
-        let data = data_result?;
+        let data = match data_result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // Flush byte yang sudah diterima sebelum mengembalikan error
+                // supaya retry berikutnya langsung menyambung tanpa mengulang.
+                let _ = writer.flush().await;
+                return Err(anyhow::Error::new(err)
+                    .context(format!("Chunk {} stream terputus", chunk.index)));
+            }
+        };
         let len = data.len() as u64;
-        file.write_all(&data).await?;
+        writer.write_all(&data).await?;
         downloaded += len;
         if downloaded > chunk.size {
             anyhow::bail!(
@@ -2064,40 +2383,46 @@ async fn download_one_chunk(
         }
 
         // ★ Bandwidth limiter global (satu bucket untuk semua chunk & task)
-        limiter.acquire(len).await;
-
-        {
-            let mut p = progress.lock().await;
-            p[chunk.index] = downloaded;
+        if !limiter.is_unlimited() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                _ = limiter.acquire(len) => {}
+            }
         }
 
-        tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.to_string(),
-            chunk_index: chunk.index,
-            downloaded,
-        })
-        .await
-        .ok();
+        if last_report.elapsed() >= PROGRESS_INTERVAL {
+            let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                task_id: task_id.clone(),
+                chunk_index: chunk.index,
+                downloaded,
+            });
+            last_report = Instant::now();
+        }
     }
 
-    file.flush().await?;
+    writer.flush().await?;
 
     // Versi lama di sini memaksa progress = chunk.size dan melaporkan
     // chunk selesai, berapa pun byte yang benar-benar diterima. Koneksi
     // yang putus diam-diam menghasilkan chunk pendek yang lolos ke merge
     // dan mengkorupsi file akhir.
     if downloaded != chunk.size {
+        let _ = tx.try_send(DownloadEvent::ChunkProgress {
+            task_id: task_id.clone(),
+            chunk_index: chunk.index,
+            downloaded,
+        });
         return Err(transient(format!(
             "Chunk {} tidak lengkap: {} dari {} byte",
             chunk.index, downloaded, chunk.size
         )));
     }
-    {
-        let mut p = progress.lock().await;
-        p[chunk.index] = downloaded;
-    }
     tx.send(DownloadEvent::ChunkProgress {
-        task_id: task_id.to_string(),
+        task_id: task_id.clone(),
         chunk_index: chunk.index,
         downloaded,
     })
@@ -2125,46 +2450,60 @@ async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
         }
     }
 
-    // Gabung ke file SEMENTARA, rename di akhir. Versi lama menulis
-    // langsung ke nama final dan menghapus tiap part begitu selesai
-    // disalin: kegagalan di tengah merge (disk penuh, I/O error)
-    // meninggalkan file final yang terpotong DAN part-part awal yang
-    // sudah terhapus, jadi retry harus mengunduh ulang dari nol.
-    // Sekarang part file hanya dihapus setelah file utuh ter-rename.
-    let tmp_path = {
-        let mut s = output_path.as_os_str().to_os_string();
-        s.push(".merge-tmp");
-        PathBuf::from(s)
-    };
-    let mut output = File::create(&tmp_path).await?;
-    for chunk in chunks {
-        let part_path = part_file_path(output_path, chunk.index);
-        let mut part_file = File::open(&part_path).await?;
-        let copied = tokio::io::copy(&mut part_file, &mut output).await?;
-        if copied != chunk.size {
-            drop(part_file);
-            drop(output);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            anyhow::bail!(
-                "Part {} tersalin {} dari {} byte — merge dibatalkan",
-                chunk.index,
-                copied,
-                chunk.size
-            );
-        }
-    }
-    // fsync file + direktori sebelum part dihapus. Tanpa ini, mati listrik
-    // sesaat setelah rename bisa meninggalkan file final 0 byte DAN part file
-    // yang sudah terhapus — unduhan harus diulang dari nol.
-    sync_file(&mut output).await?;
-    drop(output);
-    tokio::fs::rename(&tmp_path, output_path).await?;
-    sync_dir(output_path).await;
+    // Gabung ke file SEMENTARA di thread blocking memakai `std::io::copy`
+    // antar `std::fs::File`: di Linux, stdlib otomatis memakai syscall
+    // `copy_file_range(2)` (in-kernel zero-copy / reflink) alih-alih menyalin
+    // per 8 KiB lewat threadpool Tokio — puluhan kali lebih cepat untuk berkas
+    // multi-GB, sambil mempertahankan jaminan atomis `.merge-tmp` + fsync +
+    // rename yang sama.
+    let output_owned = output_path.to_path_buf();
+    let chunks_owned: Vec<ChunkInfo> = chunks.to_vec();
+    tokio::task::spawn_blocking(move || merge_chunks_blocking(&output_owned, &chunks_owned))
+        .await
+        .context("Task penggabungan chunk gagal")??;
+
     for chunk in chunks {
         let part_path = part_file_path(output_path, chunk.index);
         tokio::fs::remove_file(&part_path).await.ok();
     }
     Ok(())
+}
+
+fn merge_chunks_blocking(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
+    let tmp_path = {
+        let mut s = output_path.as_os_str().to_os_string();
+        s.push(".merge-tmp");
+        PathBuf::from(s)
+    };
+    let result = (|| -> Result<()> {
+        let mut output = std::fs::File::create(&tmp_path)?;
+        for chunk in chunks {
+            let part_path = part_file_path(output_path, chunk.index);
+            let mut part_file = std::fs::File::open(&part_path)?;
+            let copied = std::io::copy(&mut part_file, &mut output)?;
+            if copied != chunk.size {
+                anyhow::bail!(
+                    "Part {} tersalin {} dari {} byte — merge dibatalkan",
+                    chunk.index,
+                    copied,
+                    chunk.size
+                );
+            }
+        }
+        // fsync file + direktori sebelum part dihapus. Tanpa ini, mati listrik
+        // sesaat setelah rename bisa meninggalkan file final 0 byte DAN part
+        // file yang sudah terhapus — unduhan harus diulang dari nol.
+        std::io::Write::flush(&mut output)?;
+        output.sync_all()?;
+        drop(output);
+        std::fs::rename(&tmp_path, output_path)?;
+        sync_dir_blocking(output_path);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
@@ -2390,34 +2729,14 @@ async fn merge_segments(output_path: &Path, work_dir: &Path, names: &[String]) -
         }
     }
 
-    let tmp_path = {
-        let mut s = output_path.as_os_str().to_os_string();
-        s.push(".merge-tmp");
-        PathBuf::from(s)
-    };
-    let mut output = File::create(&tmp_path).await?;
-    let mut total = 0u64;
-    for name in names {
-        let path = work_dir.join(name);
-        let expected = file_size(&path).await;
-        let mut segment = File::open(&path).await?;
-        let copied = tokio::io::copy(&mut segment, &mut output).await?;
-        if copied != expected {
-            drop(segment);
-            drop(output);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            anyhow::bail!(
-                "segmen {name} tersalin {copied} dari {expected} byte — \
-                 penggabungan dibatalkan"
-            );
-        }
-        total += copied;
-    }
-
-    sync_file(&mut output).await?;
-    drop(output);
-    tokio::fs::rename(&tmp_path, output_path).await?;
-    sync_dir(output_path).await;
+    let output_owned = output_path.to_path_buf();
+    let work_owned = work_dir.to_path_buf();
+    let names_owned = names.to_vec();
+    let total = tokio::task::spawn_blocking(move || {
+        merge_segments_blocking(&output_owned, &work_owned, &names_owned)
+    })
+    .await
+    .context("Task penggabungan segmen gagal")??;
 
     // Segmen baru dihapus setelah berkas final utuh dan ter-rename.
     if let Err(error) = tokio::fs::remove_dir_all(work_dir).await {
@@ -2427,6 +2746,41 @@ async fn merge_segments(output_path: &Path, work_dir: &Path, names: &[String]) -
         ));
     }
     Ok(total)
+}
+
+fn merge_segments_blocking(output_path: &Path, work_dir: &Path, names: &[String]) -> Result<u64> {
+    let tmp_path = {
+        let mut s = output_path.as_os_str().to_os_string();
+        s.push(".merge-tmp");
+        PathBuf::from(s)
+    };
+    let result = (|| -> Result<u64> {
+        let mut output = std::fs::File::create(&tmp_path)?;
+        let mut total = 0u64;
+        for name in names {
+            let path = work_dir.join(name);
+            let expected = std::fs::metadata(&path)?.len();
+            let mut segment = std::fs::File::open(&path)?;
+            let copied = std::io::copy(&mut segment, &mut output)?;
+            if copied != expected {
+                anyhow::bail!(
+                    "segmen {name} tersalin {copied} dari {expected} byte — \
+                     penggabungan dibatalkan"
+                );
+            }
+            total += copied;
+        }
+        std::io::Write::flush(&mut output)?;
+        output.sync_all()?;
+        drop(output);
+        std::fs::rename(&tmp_path, output_path)?;
+        sync_dir_blocking(output_path);
+        Ok(total)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 /// Paksa isi file keluar dari page cache ke media penyimpanan.
@@ -2445,6 +2799,13 @@ async fn sync_dir(path: &Path) {
     }
 }
 
+fn sync_dir_blocking(path: &Path) {
+    let Some(dir) = path.parent() else { return };
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
 // ═══════════════════════════════════════════
 //  KLASIFIKASI ERROR UNTUK RETRY
 // ═══════════════════════════════════════════
@@ -2455,48 +2816,100 @@ async fn sync_dir(path: &Path) {
 /// Dibungkus jadi tipe sendiri — bukan dicocokkan dari teks pesan — supaya
 /// keputusan retry tidak diam-diam rusak saat wording error diubah.
 #[derive(Debug)]
-struct TransientError(String);
+struct TransientError {
+    message: String,
+    retry_after: Option<Duration>,
+}
 
 impl std::fmt::Display for TransientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for TransientError {}
 
 fn transient(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(TransientError(message.into()))
+    anyhow::Error::new(TransientError {
+        message: message.into(),
+        retry_after: None,
+    })
+}
+
+fn transient_after(message: impl Into<String>, retry_after: Option<Duration>) -> anyhow::Error {
+    anyhow::Error::new(TransientError {
+        message: message.into(),
+        retry_after,
+    })
+}
+
+/// Baca header `Retry-After` (format detik bulat) dari respons server,
+/// dibatasi `1..=MAX_RETRY_AFTER_SECS` agar nilai ekstrem tidak membekukan
+/// unduhan terlalu lama.
+fn retry_after_header(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp.headers().get("retry-after")?.to_str().ok()?;
+    parse_retry_after(raw)
+}
+
+fn parse_retry_after(header: &str) -> Option<Duration> {
+    let secs: u64 = header.trim().parse().ok()?;
+    Some(Duration::from_secs(secs.clamp(1, MAX_RETRY_AFTER_SECS)))
+}
+
+/// Ambil saran jeda `Retry-After` dari rantai error, kalau ada.
+pub fn retry_after_of(err: &anyhow::Error) -> Option<Duration> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<TransientError>()?.retry_after)
+}
+
+/// Hitung jeda retry: utamakan `Retry-After` dari server bila ada, jika tidak
+/// pakai backoff eksponensial `1, 2, 4, 8, 16` detik ditambah jitter
+/// deterministik per koneksi agar banyak chunk tidak menghantam server pada
+/// milidetik yang sama.
+fn retry_backoff(attempt: u32, jitter_seed: usize, err: &anyhow::Error) -> Duration {
+    if let Some(server_wait) = retry_after_of(err) {
+        return server_wait;
+    }
+    let exp_secs = 1u64 << attempt.saturating_sub(1).min(4);
+    let jitter_ms = ((jitter_seed as u64).wrapping_mul(233) + u64::from(attempt) * 97) % 750;
+    Duration::from_secs(exp_secs) + Duration::from_millis(jitter_ms)
 }
 
 /// Apakah kegagalan ini sementara, sehingga layak di-retry otomatis?
 ///
-/// Dipakai `app.rs` untuk memutuskan retry unduhan. Retry selalu melanjutkan
-/// dari part file yang ada di disk, jadi tidak ada byte yang diunduh ulang.
+/// Memeriksa seluruh rantai penyebab (`err.chain()`), bukan hanya lapisan
+/// teratas dan akar: error yang dibungkus beberapa lapisan `.context(...)`
+/// tetap terklasifikasi benar.
 pub fn is_transient_error(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<TransientError>().is_some() {
-        return true;
-    }
-    // Kegagalan satu segmen stream dibungkus konteks ("segmen ke-12 gagal"),
-    // jadi `TransientError`-nya bukan lagi error teratas. Tanpa pemeriksaan
-    // akar penyebab ini, segmen yang habis retry-nya tidak memicu retry
-    // unduhan di app.rs padahal melanjutkan dari segmen itu murah.
-    if err.root_cause().downcast_ref::<TransientError>().is_some() {
-        return true;
-    }
-    // Kegagalan jaringan dari reqwest sering terbungkus `.context(...)`,
-    // jadi periksa error-nya sendiri dan akar penyebabnya.
-    if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
-        return is_transient_reqwest(reqwest_err);
-    }
-    match err.root_cause().downcast_ref::<reqwest::Error>() {
-        Some(reqwest_err) => is_transient_reqwest(reqwest_err),
-        None => false,
-    }
+    err.chain().any(|cause| {
+        if cause.downcast_ref::<TransientError>().is_some() {
+            return true;
+        }
+        if let Some(reqwest_err) = cause.downcast_ref::<reqwest::Error>() {
+            return is_transient_reqwest(reqwest_err);
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return is_transient_io(io_err);
+        }
+        false
+    })
 }
 
 fn is_transient_reqwest(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_timeout() || err.is_body()
+    err.is_connect() || err.is_timeout() || err.is_body() || err.is_request()
+}
+
+fn is_transient_io(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+    )
 }
 
 /// Status HTTP yang layak dicoba lagi. 4xx selain ini (401/403/404/410)
@@ -2898,9 +3311,10 @@ mod tests {
     use super::{
         apply_filename_hint, chunk_plan, content_disposition_filename, extract_filename,
         is_retryable_status, is_transient_error, parse_content_range_start,
-        parse_content_range_total, parse_unsatisfied_content_range, refill_and_spend,
-        sanitize_filename, segment_key, segment_window, supports_ranges, transient, Cookie,
-        FileInfo, FilenameHint, RateLimiter, SegmentCipher, SegmentDecryptor, BURST_SECS,
+        parse_content_range_total, parse_retry_after, parse_unsatisfied_content_range,
+        refill_and_spend, retry_after_of, retry_backoff, sanitize_filename, segment_key,
+        segment_window, supports_ranges, transient, transient_after, Cookie, FileInfo,
+        FilenameHint, RateLimiter, SegmentCipher, SegmentDecryptor, BURST_SECS,
     };
 
     #[test]
@@ -5209,6 +5623,267 @@ s0.ts
         // Tidak ada yang digabung dan tidak ada part file yang di-rename:
         // resume nanti mulai dari nol untuk playlist ini, dan itu benar.
         assert!(!dir.join(&info.filename).exists(), "tidak ada berkas hasil");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Ketahanan retry & kecepatan jalur multi-chunk ──
+
+    #[test]
+    fn parse_retry_after_clamps_to_safe_bounds() {
+        use std::time::Duration;
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("  12 "), Some(Duration::from_secs(12)));
+        // 0 detik dibulatkan ke minimum 1 detik; angka raksasa dibatasi 30 detik.
+        assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after("999"), Some(Duration::from_secs(30)));
+        // Format HTTP-date atau sampah diabaikan dan jatuh ke backoff biasa.
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("-5"), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+
+        let wrapped =
+            transient_after("Chunk 3 HTTP 429", Some(Duration::from_secs(7))).context("Chunk 3");
+        assert_eq!(retry_after_of(&wrapped), Some(Duration::from_secs(7)));
+        assert_eq!(retry_backoff(1, 2, &wrapped), Duration::from_secs(7));
+        // Tanpa Retry-After, jitter deterministik membedakan jeda antar chunk.
+        let plain = transient("koneksi putus");
+        assert_ne!(retry_backoff(1, 0, &plain), retry_backoff(1, 1, &plain));
+    }
+
+    #[test]
+    fn transient_io_errors_are_detected_through_context() {
+        use std::io::{Error, ErrorKind};
+
+        let reset = anyhow::Error::new(Error::new(ErrorKind::ConnectionReset, "reset"))
+            .context("Chunk 2 stream terputus")
+            .context("Chunk 2 gagal");
+        assert!(is_transient_error(&reset));
+
+        let eof = anyhow::Error::new(Error::new(ErrorKind::UnexpectedEof, "eof"))
+            .context("Stream unduhan terputus");
+        assert!(is_transient_error(&eof));
+
+        let denied = anyhow::Error::new(Error::new(ErrorKind::PermissionDenied, "denied"))
+            .context("gagal menulis part");
+        assert!(!is_transient_error(&denied));
+    }
+
+    #[tokio::test]
+    async fn chunked_download_survives_transient_503_and_midstream_drop() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: usize = 1_200_000; // > 1 MiB agar masuk jalur multi-chunk
+        const CHUNK: usize = TOTAL / 4; // 300_000 byte per chunk
+        let payload: Arc<Vec<u8>> = Arc::new((0..TOTAL).map(|i| ((i * 31) % 251) as u8).collect());
+        let counts: Arc<Mutex<[usize; 4]>> = Arc::new(Mutex::new([0; 4]));
+        let c2_resume_start: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/big.bin", listener.local_addr().unwrap());
+
+        let srv_payload = Arc::clone(&payload);
+        let srv_counts = Arc::clone(&counts);
+        let srv_c2_start = Arc::clone(&c2_resume_start);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let data = Arc::clone(&srv_payload);
+                let counts = Arc::clone(&srv_counts);
+                let c2_start = Arc::clone(&srv_c2_start);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("Range") {
+                            Some(v.trim())
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((start, end)) = range_hdr.and_then(|h| byte_range_of(h, data.len()))
+                    else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let idx = (start / CHUNK).min(3);
+                    let hit = {
+                        let mut guard = counts.lock().unwrap();
+                        guard[idx] += 1;
+                        guard[idx]
+                    };
+                    // Chunk 1: gagal 503 + Retry-After: 1 pada permintaan pertama.
+                    if idx == 1 && hit == 1 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\n\
+                                  Retry-After: 1\r\n\
+                                  Content-Length: 0\r\n\
+                                  Connection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    // Chunk 2: kirim 100_000 byte lalu putus koneksi tiba-tiba
+                    // pada permintaan pertama; permintaan kedua harus resume dari
+                    // offset 600_000 + 100_000 = 700_000.
+                    if idx == 2 && hit == 1 {
+                        let slice = &data[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes {start}-{end}/{}\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&slice[..100_000]).await;
+                        let _ = socket.flush().await;
+                        return;
+                    }
+                    if idx == 2 && hit == 2 {
+                        *c2_start.lock().unwrap() = Some(start);
+                    }
+                    let slice = &data[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {start}-{end}/{}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let info = FileInfo {
+            url,
+            filename: "big.bin".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: TOTAL as u64,
+            accept_ranges: true,
+            referer: None,
+            cookie: None,
+            manifest: None,
+        };
+        let dir = work_dir_for_test("chunked-retry");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, events) = run_download_window(&info, &dir, cancel, 4).await;
+        result.expect("unduhan multi-chunk harus pulih mandiri dari 503 dan drop");
+
+        let output = dir.join("big.bin");
+        assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        // Semua part file sudah dibersihkan setelah merge atomis.
+        for i in 0..4 {
+            assert!(!super::part_file_path(&output, i).exists());
+        }
+        // Chunk sehat (0 dan 3) TIDAK pernah dibatalkan atau diunduh ulang!
+        let final_counts = *counts.lock().unwrap();
+        assert_eq!(final_counts[0], 1, "chunk 0 sehat tidak boleh diulang");
+        assert_eq!(final_counts[1], 2, "chunk 1 retry sekali setelah 503");
+        assert_eq!(final_counts[2], 2, "chunk 2 resume sekali setelah drop");
+        assert_eq!(final_counts[3], 1, "chunk 3 sehat tidak boleh diulang");
+        assert_eq!(
+            *c2_resume_start.lock().unwrap(),
+            Some(CHUNK * 2 + 100_000),
+            "chunk 2 harus menyambung persis dari byte yang sudah di-flush"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(super::DownloadEvent::Completed { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chunked_download_aborts_cleanly_on_permanent_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: usize = 1_200_000;
+        const CHUNK: usize = TOTAL / 4;
+        let payload = vec![0xABu8; TOTAL];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/forbidden.bin", listener.local_addr().unwrap());
+
+        let srv_payload = std::sync::Arc::new(payload);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let data = std::sync::Arc::clone(&srv_payload);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("Range") {
+                            Some(v.trim())
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((start, end)) = range_hdr.and_then(|h| byte_range_of(h, data.len()))
+                    else {
+                        return;
+                    };
+                    if start >= CHUNK * 3 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let slice = &data[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {start}-{end}/{}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                });
+            }
+        });
+
+        let info = FileInfo {
+            url,
+            filename: "forbidden.bin".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: TOTAL as u64,
+            accept_ranges: true,
+            referer: None,
+            cookie: None,
+            manifest: None,
+        };
+        let dir = work_dir_for_test("chunked-403");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        let err = result.expect_err("403 pada chunk 3 harus menggagalkan unduhan");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Chunk 3"), "{msg}");
+        assert!(msg.contains("403"), "{msg}");
+        assert!(!is_transient_error(&err), "403 bersifat permanen");
+        assert!(!dir.join("forbidden.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -86,7 +86,7 @@ fn default_max_concurrent() -> usize {
     2
 }
 fn default_num_chunks() -> usize {
-    4
+    8
 }
 fn default_true() -> bool {
     true
@@ -427,7 +427,7 @@ mod tests {
         let parsed: Config = toml::from_str("max_concurrent = 3\n").unwrap();
         assert_eq!(parsed.max_concurrent, 3);
         assert!(!parsed.clipboard_auto_add);
-        assert_eq!(parsed.num_chunks, 4);
+        assert_eq!(parsed.num_chunks, 8);
     }
 
     #[test]

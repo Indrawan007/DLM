@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "DLM Download Manager",
-  "version": "0.19.1",
+  "version": "0.20.0",
   "description": "Ambil alih unduhan browser dan kirim link, video, serta stream HLS ke DLM (aplikasi desktop).",
   "permissions": [
     "nativeMessaging",

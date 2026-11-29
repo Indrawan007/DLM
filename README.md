@@ -183,7 +183,7 @@ tidak harus mengetik ulang dari nol.
 ```toml
 download_dir = "~/Downloads/dlm"
 max_concurrent = 2       # minimal 1; nilai 0 otomatis diperbaiki
-num_chunks = 4           # dibatasi 1..=32; juga lebar jendela segmen HLS
+num_chunks = 8           # dibatasi 1..=32; juga lebar jendela segmen HLS
 bandwidth_limit_mbps = 0 # 0 = tanpa batas; berlaku untuk TOTAL semua unduhan
 notifications = true
 clipboard_monitor = true # pantau clipboard
