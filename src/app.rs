@@ -137,6 +137,12 @@ pub struct DownloadTask {
     pub segments_total: usize,
     /// Probe sudah di-spawn agar fill_probe_queue tidak spawn duplikat
     probing_started: bool,
+    /// Nomor generasi worker (probe atau download) yang sedang memegang task
+    /// ini. Dipakai mencocokkan `DownloadEvent::WorkerExited` supaya event
+    /// keluar yang terlambat dari worker LAMA (mis. probe yang baru selesai
+    /// normal sesudah `Probed` sudah memindahkan task ke `Downloading`) tidak
+    /// menimpa status worker BARU yang sedang berjalan.
+    active_worker: Option<u64>,
     /// Kapan progress terakhir ditulis ke DB (throttle penulisan disk)
     last_db_persist: Instant,
     cancel_token: Option<CancellationToken>,
@@ -172,6 +178,19 @@ impl DownloadTask {
     pub fn occupies_slot(&self) -> bool {
         matches!(self.status, Status::Downloading | Status::Merging)
             || (self.status == Status::Probing && self.probing_started)
+    }
+
+    /// Apakah `WorkerExited` dari `worker_id` menandakan worker aktif berhenti
+    /// tanpa mengirim hasil?
+    ///
+    /// Wajib mencocokkan `active_worker`, bukan sekadar `occupies_slot()`:
+    /// setelah probe mengirim `Probed`, `App` langsung memindahkan task ke
+    /// `Downloading` dan men-spawn worker unduhan baru — baru sesudah itu
+    /// `spawn_exit_guard` milik probe mengirim `WorkerExited`. Tanpa mencocokkan
+    /// identitas worker, `WorkerExited` lama milik probe menimpa unduhan aktif
+    /// menjadi `Error` sementara chunk-chunknya tetap mengunduh di belakang.
+    pub fn expects_worker_exit(&self, worker_id: u64) -> bool {
+        self.active_worker == Some(worker_id) && self.occupies_slot()
     }
 
     /// Apakah task ini menahan URL-nya dari dikirim ulang?
@@ -314,6 +333,9 @@ pub struct App {
     /// `handle_event`). Dibatasi jumlahnya: kalau event-nya tidak pernah
     /// datang, isinya tidak boleh tumbuh sepanjang sesi.
     removed_paths: Vec<RemovedTask>,
+    /// Penghitung monotonik untuk identitas setiap worker yang di-spawn
+    /// (probe maupun download), dipakai mencocokkan `WorkerExited`.
+    next_worker_id: u64,
     should_quit: bool,
 }
 
@@ -322,6 +344,17 @@ pub struct App {
 struct RemovedTask {
     id: String,
     path: PathBuf,
+}
+
+/// Parameter untuk men-spawn satu worker probe.
+struct ProbeJob {
+    task_id: String,
+    worker_id: u64,
+    url: String,
+    referer: Option<String>,
+    cookie: Option<Cookie>,
+    filename_hint: Option<FilenameHint>,
+    max_bandwidth: Option<u64>,
 }
 
 impl App {
@@ -386,6 +419,7 @@ impl App {
             socket_rx: sock_rx,
             socket_path,
             removed_paths: Vec::new(),
+            next_worker_id: 1,
             should_quit: false,
         };
 
@@ -499,12 +533,19 @@ impl App {
                 segments_total: 0,
                 cancel_token: None,
                 probing_started: false,
+                active_worker: None,
                 last_db_persist: Instant::now(),
                 last_total: dt.downloaded,
                 last_time: Instant::now(),
             });
         }
         Ok(())
+    }
+
+    fn alloc_worker_id(&mut self) -> u64 {
+        let id = self.next_worker_id;
+        self.next_worker_id = self.next_worker_id.wrapping_add(1).max(1);
+        id
     }
     fn slot_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.occupies_slot()).count()
@@ -695,6 +736,7 @@ impl App {
                 segments_total: 0,
                 cancel_token: None,
                 probing_started: false,
+                active_worker: None,
                 last_db_persist: Instant::now(),
                 last_total: 0,
                 last_time: Instant::now(),
@@ -717,15 +759,16 @@ impl App {
         true
     }
 
-    fn spawn_probe(
-        &self,
-        task_id: String,
-        url: String,
-        referer: Option<String>,
-        cookie: Option<Cookie>,
-        filename_hint: Option<FilenameHint>,
-        max_bandwidth: Option<u64>,
-    ) {
+    fn spawn_probe(&self, job: ProbeJob) {
+        let ProbeJob {
+            task_id,
+            worker_id,
+            url,
+            referer,
+            cookie,
+            filename_hint,
+            max_bandwidth,
+        } = job;
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
         let limiter = Arc::clone(&self.limiter);
@@ -771,36 +814,35 @@ impl App {
                 }
             }
         });
-        spawn_exit_guard(worker, exit_tx, exit_id);
+        spawn_exit_guard(worker, exit_tx, exit_id, worker_id);
     }
 
     /// Spawn probe untuk task Probing yang belum jalan, dengan batas slot max_concurrent.
     /// Mencegah 100 HEAD paralel tanpa batas (K-02).
     fn fill_probe_queue(&mut self) {
         while self.slot_count() < self.config.max_concurrent {
-            let next = {
-                let task = self
-                    .tasks
-                    .iter_mut()
-                    .find(|t| t.status == Status::Probing && !t.probing_started);
-                task.map(|t| {
-                    t.probing_started = true;
-                    (
-                        t.id.clone(),
-                        t.url.clone(),
-                        t.referer.clone(),
-                        t.filename_hint.clone(),
-                        t.max_bandwidth,
-                    )
-                })
+            let Some(idx) = self
+                .tasks
+                .iter()
+                .position(|t| t.status == Status::Probing && !t.probing_started)
+            else {
+                break;
             };
-            match next {
-                Some((id, url, referer, filename_hint, max_bandwidth)) => {
-                    let cookie = self.cookies.get(&id).cloned();
-                    self.spawn_probe(id, url, referer, cookie, filename_hint, max_bandwidth)
-                }
-                None => break,
-            }
+            let worker_id = self.alloc_worker_id();
+            let task = &mut self.tasks[idx];
+            task.probing_started = true;
+            task.active_worker = Some(worker_id);
+            let task_id = task.id.clone();
+            let job = ProbeJob {
+                worker_id,
+                url: task.url.clone(),
+                referer: task.referer.clone(),
+                cookie: self.cookies.get(&task_id).cloned(),
+                filename_hint: task.filename_hint.clone(),
+                max_bandwidth: task.max_bandwidth,
+                task_id,
+            };
+            self.spawn_probe(job);
         }
     }
 
@@ -821,6 +863,7 @@ impl App {
         task.chunk_progress.clear();
         task.chunk_sizes.clear();
         task.probing_started = false;
+        task.active_worker = None;
         // Buang URL hasil redirect lama: probe ulang akan menemukan redirect
         // baru (URL lama bisa bertoken dan sudah kedaluwarsa).
         task.resolved_url = None;
@@ -841,17 +884,17 @@ impl App {
                 if matches!(task.status, Status::Probing | Status::Paused) {
                     task.status = Status::Queued;
                     task.probing_started = false;
+                    task.active_worker = None;
                     let _ = self.db.update_status(task_id, "queued");
                 }
             }
             return;
         }
-        let task = match self.tasks.iter_mut().find(|t| t.id == task_id) {
-            Some(t) => t,
-            None => return,
+        let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
         };
         if !matches!(
-            task.status,
+            self.tasks[idx].status,
             Status::Probing | Status::Queued | Status::Paused
         ) {
             return;
@@ -862,7 +905,7 @@ impl App {
         // dari worker: worker akan mengulang kegagalan yang sama beberapa kali
         // lewat retry otomatis, dan pesannya perlu menyebut apa yang terdeteksi
         // beserta durasinya.
-        let blocked = task.manifest.as_ref().and_then(|summary| {
+        let blocked = self.tasks[idx].manifest.as_ref().and_then(|summary| {
             let reason = summary.blocker()?;
             Some(format!(
                 "{} ({} segmen, durasi {}): {}",
@@ -873,9 +916,11 @@ impl App {
             ))
         });
         if let Some(message) = blocked {
+            let task = &mut self.tasks[idx];
             task.status = Status::Error(message.clone());
             task.cancel_token = None;
             task.probing_started = false;
+            task.active_worker = None;
             // Pesannya dipersisten: setelah restart user masih bisa melihat
             // KENAPA stream ini tidak diunduh, bukan hanya status "error".
             let _ = self.db.update_error(task_id, &message);
@@ -887,6 +932,9 @@ impl App {
             return;
         }
 
+        let worker_id = self.alloc_worker_id();
+        let cookie = self.cookies.get(task_id).cloned();
+        let task = &mut self.tasks[idx];
         let info = FileInfo {
             // Pakai URL final hasil redirect kalau sudah diketahui: semua
             // chunk meminta URL yang sama tanpa mengikuti redirect ulang.
@@ -897,7 +945,7 @@ impl App {
             filename_from_content_disposition: false,
             filename_from_url_query: false,
             referer: task.referer.clone(),
-            cookie: self.cookies.get(task_id).cloned(),
+            cookie,
             // Untuk stream: worker memakai ini sebagai penanda bahwa URL-nya
             // playlist, dan membaca ulang daftar segmennya sendiri.
             manifest: task.manifest.clone(),
@@ -906,6 +954,7 @@ impl App {
         task.cancel_token = Some(cancel.clone());
         task.status = Status::Downloading;
         task.probing_started = false;
+        task.active_worker = Some(worker_id);
         task.last_time = Instant::now();
         task.last_total = task.downloaded;
         task.last_db_persist = Instant::now();
@@ -980,7 +1029,7 @@ impl App {
                 }
             }
         });
-        spawn_exit_guard(worker, exit_tx, exit_id);
+        spawn_exit_guard(worker, exit_tx, exit_id, worker_id);
     }
 
     fn fill_queue(&mut self) {
@@ -1211,6 +1260,8 @@ impl App {
                             }
                             task.status = Status::Paused;
                             task.speed_bps = 0.0;
+                            task.cancel_token = None;
+                            task.active_worker = None;
                             let _ = self.db.update_status(&task.id, "paused");
                             let _ =
                                 self.db
@@ -1458,7 +1509,7 @@ impl App {
             DownloadEvent::Paused { task_id }
             | DownloadEvent::Completed { task_id }
             | DownloadEvent::Error { task_id, .. }
-            | DownloadEvent::WorkerExited { task_id } => task_id,
+            | DownloadEvent::WorkerExited { task_id, .. } => task_id,
             _ => return,
         };
         if self.tasks.iter().any(|task| task.id == task_id.as_str()) {
@@ -1531,6 +1582,7 @@ impl App {
                     task.total_size = info.total_size;
                     task.accept_ranges = info.accept_ranges;
                     task.probing_started = false;
+                    task.active_worker = None;
                     // Simpan URL final hasil redirect (kalau berbeda) supaya
                     // tiap chunk tidak mengikuti redirect ulang sendiri-sendiri.
                     task.resolved_url = if request_url != task.url {
@@ -1583,6 +1635,7 @@ impl App {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error.clone());
                     task.probing_started = false;
+                    task.active_worker = None;
                     // Pesannya ikut dipersisten: setelah restart user masih
                     // bisa melihat KENAPA unduhan ini gagal.
                     let _ = self.db.update_error(&task_id, &error);
@@ -1692,6 +1745,8 @@ impl App {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Completed;
                     task.speed_bps = 0.0;
+                    task.cancel_token = None;
+                    task.active_worker = None;
                     if task.total_size > 0 {
                         task.downloaded = task.total_size;
                     } else {
@@ -1719,17 +1774,16 @@ impl App {
             }
             DownloadEvent::Paused { task_id } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if task.status != Status::Paused {
-                        task.status = Status::Paused;
-                        task.speed_bps = 0.0;
-                        let _ = self.db.update_status(&task_id, "paused");
+                    // Pembatalan worker hanya datang dari [p] (yang sudah
+                    // mengubah status ke Paused secara sinkron). Jika user
+                    // langsung menekan [p] lagi untuk resume sebelum worker
+                    // lama selesai keluar, event Paused terlambat dari worker
+                    // lama TIDAK boleh mengembalikan worker baru ke Paused.
+                    if task.status == Status::Paused {
+                        let _ = self
+                            .db
+                            .update_progress(&task_id, task.downloaded, task.total_size);
                     }
-                    // Selalu simpan progress terakhir: ChunkProgress yang
-                    // terantre sebelum event Paused bisa sudah menambah
-                    // `downloaded` setelah handler tombol [p] menyimpan.
-                    let _ = self
-                        .db
-                        .update_progress(&task_id, task.downloaded, task.total_size);
                 }
                 self.fill_queue();
             }
@@ -1740,6 +1794,8 @@ impl App {
                         fn_ = task.filename.clone();
                         task.status = Status::Error(msg.clone());
                         task.speed_bps = 0.0;
+                        task.cancel_token = None;
+                        task.active_worker = None;
                         // Pesan error ikut dipersisten (dulu hanya status
                         // 'error', jadi setelah restart semua kegagalan tampil
                         // sebagai "Previous error" tanpa penjelasan).
@@ -1754,22 +1810,23 @@ impl App {
                 }
                 self.fill_queue();
             }
-            DownloadEvent::WorkerExited { task_id } => {
-                // Worker sudah selesai. Kalau task-nya MASIH memegang slot,
-                // berarti worker berhenti tanpa mengirim hasil. `occupies_slot`
-                // sengaja dipakai sebagai syaratnya: ia mencakup Probing yang
-                // probe-nya sudah di-spawn, kasus yang membuat antrian macet
-                // permanen karena fill_probe_queue hanya memilih task dengan
-                // probing_started == false.
+            DownloadEvent::WorkerExited { task_id, worker_id } => {
+                // Worker sudah selesai. Hanya tandai error jika yang keluar
+                // adalah worker yang MASIH aktif memegang task ini
+                // (`expects_worker_exit`). Event keluar terlambat milik probe
+                // yang baru selesai normal — atau worker lama yang tadi
+                // dijeda — membawa `worker_id` lama sehingga dilewati tanpa
+                // mengganggu unduhan yang sedang berjalan.
                 let stale = self
                     .tasks
                     .iter_mut()
-                    .find(|t| t.id == task_id && t.occupies_slot())
+                    .find(|t| t.id == task_id && t.expects_worker_exit(worker_id))
                     .map(|task| {
                         task.status = Status::Error(WORKER_EXITED_MSG.to_string());
                         task.speed_bps = 0.0;
                         task.cancel_token = None;
                         task.probing_started = false;
+                        task.active_worker = None;
                         task.filename.clone()
                     });
                 if let Some(filename) = stale {
@@ -1807,12 +1864,15 @@ fn spawn_exit_guard(
     worker: tokio::task::JoinHandle<()>,
     tx: mpsc::Sender<DownloadEvent>,
     task_id: String,
+    worker_id: u64,
 ) {
     tokio::spawn(async move {
         if let Err(join_error) = worker.await {
             diag::log(format!("Worker berhenti tak normal: {join_error}"));
         }
-        tx.send(DownloadEvent::WorkerExited { task_id }).await.ok();
+        tx.send(DownloadEvent::WorkerExited { task_id, worker_id })
+            .await
+            .ok();
     });
 }
 
@@ -2074,6 +2134,7 @@ mod tests {
             segments_total: 0,
             cancel_token: None,
             probing_started: false,
+            active_worker: None,
             last_db_persist: std::time::Instant::now(),
             last_total: 0,
             last_time: std::time::Instant::now(),
@@ -2233,7 +2294,7 @@ mod tests {
         // punya hasil tidak boleh ditandai gagal, sementara task yang masih
         // dipegang worker — termasuk Probing yang probe-nya sudah di-spawn —
         // harus tertangkap, karena tanpa itu antrian macet permanen.
-        fn task(status: Status, probing_started: bool) -> DownloadTask {
+        fn task(status: Status, probing_started: bool, active_worker: Option<u64>) -> DownloadTask {
             DownloadTask {
                 id: "t".into(),
                 url: "https://cdn.test/f".into(),
@@ -2258,23 +2319,36 @@ mod tests {
                 segments_total: 0,
                 cancel_token: None,
                 probing_started,
+                active_worker,
                 last_db_persist: std::time::Instant::now(),
                 last_total: 0,
                 last_time: std::time::Instant::now(),
             }
         }
 
-        // Harus tertangkap: ada worker yang memegang task ini.
-        assert!(task(Status::Probing, true).occupies_slot());
-        assert!(task(Status::Downloading, false).occupies_slot());
-        assert!(task(Status::Merging, false).occupies_slot());
+        // Harus tertangkap: ada worker aktif yang cocok id-nya.
+        assert!(task(Status::Probing, true, Some(1)).expects_worker_exit(1));
+        assert!(task(Status::Downloading, false, Some(2)).expects_worker_exit(2));
+        assert!(task(Status::Merging, false, Some(3)).expects_worker_exit(3));
 
-        // Tidak boleh disentuh: tidak ada worker, atau hasilnya sudah ada.
-        assert!(!task(Status::Probing, false).occupies_slot());
-        assert!(!task(Status::Queued, false).occupies_slot());
-        assert!(!task(Status::Paused, false).occupies_slot());
-        assert!(!task(Status::Completed, false).occupies_slot());
-        assert!(!task(Status::Error("sudah gagal".into()), false).occupies_slot());
+        // Kasus bug nyata: probe (worker 1) selesai normal, `Probed` sudah
+        // memindahkan task ke Downloading dengan worker baru (worker 2), lalu
+        // `WorkerExited(1)` milik probe tiba belakangan. Tidak boleh menimpa
+        // unduhan yang sedang berjalan!
+        assert!(!task(Status::Downloading, false, Some(2)).expects_worker_exit(1));
+        assert!(!task(Status::Merging, false, Some(2)).expects_worker_exit(1));
+
+        // Kasus pause lalu cepat-cepat resume: worker lama (2) keluar setelah
+        // worker baru (3) berjalan — harus diabaikan.
+        assert!(!task(Status::Downloading, false, Some(3)).expects_worker_exit(2));
+
+        // Tidak boleh disentuh: tidak ada worker aktif, atau hasilnya sudah ada.
+        assert!(!task(Status::Probing, false, None).expects_worker_exit(1));
+        assert!(!task(Status::Probing, false, Some(1)).expects_worker_exit(1));
+        assert!(!task(Status::Queued, false, None).expects_worker_exit(1));
+        assert!(!task(Status::Paused, false, None).expects_worker_exit(2));
+        assert!(!task(Status::Completed, false, None).expects_worker_exit(2));
+        assert!(!task(Status::Error("sudah gagal".into()), false, None).expects_worker_exit(2));
     }
 
     #[test]

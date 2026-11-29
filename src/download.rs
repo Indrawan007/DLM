@@ -325,12 +325,14 @@ pub enum DownloadEvent {
     /// Worker sudah selesai — normal maupun panic.
     ///
     /// Selalu dikirim oleh supervisor di `app.rs`, bahkan kalau worker mati
-    /// tanpa sempat mengirim hasil apa pun. App memakainya untuk mendeteksi
-    /// task yang menggantung: tanpa event ini, worker yang panic meninggalkan
-    /// task berstatus aktif selamanya (0 B/s, tanpa pesan error) dan slot
-    /// konkurensinya tidak pernah bebas.
+    /// tanpa sempat mengirim hasil apa pun. `worker_id` adalah nomor generasi
+    /// milik worker yang keluar: tanpanya, `WorkerExited` dari probe yang baru
+    /// selesai normal (tiba satu tick sesudah `Probed` sudah memindahkan task
+    /// ke `Downloading` dengan worker baru) akan salah menandai unduhan aktif
+    /// sebagai error sementara chunk-chunknya tetap berjalan di belakang.
     WorkerExited {
         task_id: String,
+        worker_id: u64,
     },
 }
 

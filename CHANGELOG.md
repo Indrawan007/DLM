@@ -9,6 +9,27 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.19.1] - 2026-11-29
+
+### Fixed
+
+- **Status unduhan berubah menjadi `ERROR: Worker berhenti tanpa hasil` padahal
+  download masih berjalan normal di latar belakang.** Saat probe selesai normal,
+  event `Probed` langsung memindahkan task ke `Downloading` dan men-spawn worker
+  unduhan baru sebelum `spawn_exit_guard` milik probe sempat mengirim
+  `WorkerExited`. Karena `WorkerExited` belum membawa identitas worker,
+  `handle_event` mengira worker unduhan yang baru mulai itu telah mati, lalu
+  menimpa statusnya menjadi `Error` dan melepas `cancel_token` tanpa
+  membatalkan chunk-chunk yang sedang berjalan. Setiap worker (probe maupun
+  download) kini diberi nomor generasi monotonik `worker_id` yang dicocokkan
+  terhadap `DownloadTask::active_worker` lewat `expects_worker_exit()`, sehingga
+  `WorkerExited` terlambat milik probe atau worker lama yang dijeda diabaikan
+  tanpa mengganggu unduhan aktif.
+- **Event `Paused` terlambat dari worker lama tidak lagi menimpa worker baru
+  setelah pause lalu cepat-cepat resume.** Handler `DownloadEvent::Paused` kini
+  hanya menyentuh task yang memang masih berstatus `Paused`, dan `[p]` langsung
+  melepas `cancel_token` + `active_worker` saat menjeda.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added
