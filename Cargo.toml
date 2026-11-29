@@ -1,6 +1,6 @@
 [package]
 name = "dlm"
-version = "0.19.1"
+version = "0.20.0"
 edition = "2021"
 license = "MIT"
 description = "Download manager TUI berbasis Rust dengan antrian, multi-chunk, resume, dan integrasi browser"
@@ -28,4 +28,5 @@ notify-rust  = "4"
 [profile.release]
 opt-level = 3
 lto = true
+codegen-units = 1
 strip = true

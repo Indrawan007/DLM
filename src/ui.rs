@@ -247,28 +247,39 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
 
     if task.num_chunks > 1 && !task.chunk_progress.is_empty() {
         let mut line = String::new();
+        let overhead = if task.num_chunks > 10 { 11 } else { 10 };
+        let per_chunk = (rows[3].width as usize)
+            .checked_div(task.num_chunks)
+            .unwrap_or(0);
+        let bar_width = per_chunk.saturating_sub(overhead).min(10);
         for i in 0..task.num_chunks {
             let d = task.chunk_progress.get(i).copied().unwrap_or(0);
             let s = task.chunk_sizes.get(i).copied().unwrap_or(1);
             // Clamp wajib: downloaded yang sesaat melampaui ukuran chunk
             // (event progress dari worker yang hampir error) membuat
-            // `10 - filled` underflow dan meledakkan TUI.
+            // `bar_width - filled` underflow dan meledakkan TUI.
             let pct = if s > 0 {
                 (d as f64 / s as f64).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let filled = (pct * 10.0) as usize;
-            line.push_str(&format!(
-                " C{}[{}{}] {:>3.0}%",
-                i,
-                "█".repeat(filled),
-                "░".repeat(10 - filled),
-                pct * 100.0
-            ));
+            if bar_width > 0 {
+                let filled = ((pct * bar_width as f64) as usize).min(bar_width);
+                line.push_str(&format!(
+                    " C{}[{}{}] {:>3.0}%",
+                    i,
+                    "█".repeat(filled),
+                    "░".repeat(bar_width - filled),
+                    pct * 100.0
+                ));
+            } else {
+                line.push_str(&format!(" C{}:{:>3.0}%", i, pct * 100.0));
+            }
         }
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().fg(t.info)),
+            Paragraph::new(line)
+                .style(Style::default().fg(t.info))
+                .wrap(Wrap { trim: false }),
             rows[3],
         );
     } else if task.is_stream() {

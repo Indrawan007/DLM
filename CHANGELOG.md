@@ -9,6 +9,73 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.20.0] - 2026-11-29
+
+### Added
+
+- **Retry mandiri per-chunk dengan resume tepat dari byte terakhir.** Gangguan
+  sementara pada satu chunk (TCP reset, `read_timeout`, koneksi terputus di
+  tengah stream, HTTP 408/425/429/5xx) kini hanya menyambung ulang chunk yang
+  bermasalah sambil membiarkan chunk lain terus mengunduh penuh tanpa terputus.
+  Penghitung kegagalan berturut-turut otomatis di-reset setiap kali sebuah
+  percobaan berhasil maju minimal 64 KiB (hingga batas aman 32 kali sambung
+  ulang per chunk), sehingga unduhan multi-GB pada jaringan tidak stabil tetap
+  tuntas otomatis.
+- **Dukungan header `Retry-After` & jitter deterministik per koneksi.** Status
+  HTTP `429`/`503` dengan header `Retry-After` dihormati otomatis (dibatasi
+  1–30 detik) dan retry eksponensial memakai jitter berbeda antar chunk agar
+  tidak menghantam CDN secara serentak.
+- **HTTP client bersama di seluruh sesi (`Downloader::build_client` &
+  `with_client`).** Satu `reqwest::Client` dibagi ke seluruh probe dan unduhan
+  sehingga koneksi TCP/TLS hangat hasil `probe()` langsung terpakai ulang tanpa
+  handshake TLS dan inisialisasi pool ulang per task.
+
+### Changed
+
+- **I/O tulis disk ber-buffer 256 KiB (`BufWriter`).** Jalur multi-chunk,
+  single-stream, dan segmen HLS kini menulis lewat buffer 256 KiB alih-alih
+  memicu satu syscall blocking per paket TCP (4–16 KiB), memangkas overhead
+  syscall 16×–64× sekaligus tetap meng-`flush` penuh sebelum jeda, retry, atau
+  rename.
+- **Penggabungan berkas zero-copy (`copy_file_range`).** `merge_chunks` dan
+  `merge_segments` kini menggabungkan part/segmen di thread blocking lewat
+  `std::io::copy` antar `std::fs::File` (memakai `copy_file_range(2)` di Linux)
+  alih-alih menyalin 8 KiB per iterasi lewat threadpool Tokio — puluhan kali
+  lebih cepat untuk berkas multi-GB dengan jaminan atomis `.merge-tmp` +
+  `fsync` + `rename` yang sama.
+- **Eliminasi backpressure channel TUI & lock mati di hot path jaringan.**
+  Mutex `progress` yang tidak pernah dibaca di `download_chunked` dihapus,
+  event `ChunkProgress` di-throttle per 75 ms memakai `try_send` non-blocking
+  (dengan kirim terjamin saat jeda/selesai), dan kapasitas channel event `App`
+  dinaikkan dari 512 ke 2048.
+- **Tuning jaringan & paralelisme default.** `Client` kini menyalakan
+  `tcp_nodelay(true)`, `tcp_keepalive(20s)`, `read_timeout(30s)` (4× lebih
+  cepat mendeteksi soket macet dibanding 120s), `pool_max_idle_per_host(32)`,
+  dan `pool_idle_timeout(60s)`; stagger chunk dipangkas dari `100 ms × indeks`
+  menjadi `25 ms × indeks` (maks 250 ms); default `num_chunks` naik dari 4 ke 8
+  dengan bar progress chunk adaptif di TUI; `MAX_SEGMENT_ATTEMPTS` naik 4 → 6
+  dan `MAX_DOWNLOAD_RETRIES` naik 3 → 5; profil release menambahkan
+  `codegen-units = 1`.
+- **Perhitungan kecepatan & ETA lebih halus (EMA).** `recalculate_speed` memakai
+  exponential moving average (`alpha = 0.35`) agar angka tidak berloncatan liar
+  pada jaringan bursty namun tetap meluruh cepat ke 0 saat koneksi macet.
+- **Pembatalan instan pada soket macet.** `.send()`, `stream.next()`, dan
+  `limiter.acquire()` di seluruh jalur unduhan kini dibungkus `tokio::select!`
+  dengan `CancellationToken` sehingga `[p]` (jeda) dan `[d]` (hapus) merespons
+  dalam hitungan milidetik walau koneksi sedang menggantung.
+
+### Fixed
+
+- **Rantai error multi-chunk sebelumnya terhapus sehingga auto-retry tidak
+  pernah jalan.** `download_chunked` dulunya membungkus kegagalan dengan
+  `anyhow!("Chunk {} gagal: {:#}", i, e)` yang membuang tipe `TransientError`
+  dan `reqwest::Error`, membuat `is_transient_error()` selalu mengembalikan
+  `false`. Kini rantai error dipertahankan via `.context(...)`, `download_chunked`
+  memakai `JoinSet` + child token untuk deteksi fail-fast serta flush bersih
+  pada chunk lain, dan `is_transient_error()` memeriksa seluruh `err.chain()`
+  termasuk `reqwest::Error::is_request()` serta `io::ErrorKind` jaringan
+  sementara (`ConnectionReset`, `UnexpectedEof`, `BrokenPipe`, dll.).
+
 ## [0.19.1] - 2026-11-29
 
 ### Fixed
