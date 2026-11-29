@@ -285,6 +285,36 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandw
     return {"status": "error", "msg": str(last_error) if last_error else "socket tidak ditemukan"}
 
 
+def ping_dlm():
+    """Periksa apakah server socket DLM hidup tanpa menambah task.
+
+    Popup ekstensi memanggil ini untuk menampilkan status "DLM aktif / tidak
+    berjalan". Server DLM selalu membalas JSON satu baris (meski payload-nya
+    tanpa `url` → `{"status":"error","msg":"no url"}` tanpa mencatat log atau
+    membuat task), dan ADANYA balasan itulah yang membuktikan proses DLM
+    sedang berjalan dan mendengarkan socket — cukup tanpa mengubah protokol
+    server.
+    """
+    for path in candidate_socket_paths():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(min(TIMEOUT, 1.5))
+        try:
+            sock.connect(path)
+            sock.sendall(b"{}\n")
+            reader = sock.makefile("rb")
+            line = reader.readline(64 * 1024)
+            if line:
+                return {"status": "ok"}
+        except Exception:
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return {"status": "error", "msg": "aplikasi DLM tidak berjalan"}
+
+
 def describe_os_error(e):
     if isinstance(e, FileNotFoundError):
         return "aplikasi DLM tidak berjalan (socket tidak ditemukan)"
@@ -308,6 +338,13 @@ def main():
 
         if message is None:
             break  # browser menutup koneksi
+
+        if isinstance(message, dict) and message.get("ping") is True:
+            try:
+                send_message(ping_dlm())
+            except Exception as e:
+                send_message({"status": "error", "msg": describe_os_error(e)})
+            continue
 
         url = message.get("url", "") if isinstance(message, dict) else ""
         referer = clean_referer(message.get("referer")) if isinstance(message, dict) else None

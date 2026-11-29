@@ -8,7 +8,7 @@ Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
 - Persisten di SQLite — riwayat unduhan (termasuk alasan kegagalan) tetap ada setelah aplikasi ditutup.
-- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging, lengkap dengan `Referer` halaman asal link.
+- Integrasi browser (Chrome/Chromium/Brave/Edge/Firefox) lewat native messaging: **pengambilalihan unduhan satu klik** (seperti IDM, dengan fallback aman ke browser kalau DLM mati), menu klik kanan, deteksi video & stream HLS (termasuk `AES-128` + pemilih kualitas), lengkap dengan `Referer` dan cookie sesi in-memory.
 - Monitor clipboard (Wayland, `wl-paste --watch`).
 - Notifikasi desktop, statistik, tema yang bisa dikonfigurasi, dan log diagnostik in-app (`l`).
 
@@ -133,19 +133,23 @@ cargo test -- --test-threads=1   # beberapa test memakai socket/env sementara
 
 ### Upgrade dari versi lama
 
-Dua hal yang perlu diperhatikan:
+Tiga hal yang perlu diperhatikan:
 
 1. **Jalankan ulang `browser/install.sh` setiap upgrade.** Native host
    (`~/.config/dlm/dlm-host.py`) adalah *salinan* berkas dari repo, dan lokasi
    socket pernah berpindah dari `/tmp/dlm.sock` ke `$XDG_RUNTIME_DIR/dlm.sock`
    (+ file penemuan `~/.config/dlm/socket.path`). Host lama yang tertinggal
-   tidak akan bisa menghubungi DLM yang baru: gejalanya ekstensi tampak "tidak
-   merespons" padahal aplikasinya jalan. Reload juga ekstensinya di browser
-   (`chrome://extensions` → ↻) karena manifest-nya ikut berubah.
-2. **Config dan riwayat tidak perlu dihapus.** `~/.config/dlm/config.toml`
-   diisi default untuk kunci yang belum ada lalu disimpan balik, dan skema
-   `dlm.db` yang lama di-upgrade otomatis lewat `ALTER TABLE`, jadi riwayat
-   unduhan tetap ada sesudah upgrade.
+   tidak akan bisa menghubungi DLM yang baru atau menjawab `ping` status di
+   popup: gejalanya ekstensi tampak "tidak merespons" padahal aplikasinya jalan.
+2. **Reload ekstensi di browser dan terima izin baru.** Di `chrome://extensions`
+   klik ↻ (atau muat ulang Temporary Add-on di Firefox) karena manifest-nya
+   ikut berubah — sejak 0.19.0 ekstensi meminta permission `downloads` untuk
+   pengambilalihan unduhan satu klik.
+3. **Config dan riwayat tidak perlu dihapus.** `~/.config/dlm/config.toml`
+   diisi default untuk kunci yang belum ada lalu disimpan balik (kalau ada
+   sintaks rusak disalin ke `config.toml.invalid`, dan kunci salah ketik
+   dilaporkan di log `[l]`), dan skema `dlm.db` yang lama di-upgrade otomatis
+   lewat `ALTER TABLE`, jadi riwayat unduhan tetap ada sesudah upgrade.
 
 Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`) supaya tidak
 ada dua instance yang memperebutkan clipboard.
@@ -168,7 +172,9 @@ ada dua instance yang memperebutkan clipboard.
 Di dalam dialog **Add URL**: `←` `→` `Home` `End` memindahkan kursor, `Delete`
 menghapus char di kanan kursor, `Ctrl+U` mengosongkan input, dan paste dari
 clipboard didukung (bracketed paste — URL panjang masuk sebagai satu event,
-bukan rentetan ketikan).
+bukan rentetan ketikan). Kalau URL ditolak (kosong, lupa `http(s)://`, atau
+terlalu panjang), dialog tetap terbuka dan menampilkan alasannya supaya Anda
+tidak harus mengetik ulang dari nol.
 
 ## Konfigurasi
 
@@ -201,6 +207,10 @@ window_size = "900 550"
 Nilai yang tidak masuk akal (mis. `max_concurrent = 0`, atau `workspace`
 kosong) dikoreksi otomatis saat load lalu koreksinya disimpan kembali, supaya
 antrian tidak pernah macet dan file config tidak terus salah tiap restart.
+Kunci yang salah ketik (mis. `max_concurent` atau `theme.hedaer`) dilaporkan di
+log `[l]` alih-alih diabaikan diam-diam; kalau sintaks TOML rusak, isi aslinya
+disalin ke `config.toml.invalid`, peringatan dicetak ke stderr + log `[l]`, dan
+default dipakai sehingga DLM tetap bisa dibuka.
 
 Riwayat unduhan disimpan di `~/.config/dlm/dlm.db`. Skema lama di-upgrade
 otomatis saat start (kolom baru ditambahkan lewat `ALTER TABLE`), jadi riwayat
@@ -219,7 +229,20 @@ Setelah itu load ekstensinya:
 - **Chrome/Chromium/Brave/Edge**: `chrome://extensions` → Developer mode → *Load unpacked* → pilih `browser/extension`.
 - **Firefox**: `about:debugging` → *Load Temporary Add-on* → pilih `browser/extension/manifest.firefox.json`.
 
-Cara pakai: jalankan DLM, lalu klik kanan link di browser → **Download with DLM**.
+Cara pakai:
+
+- **Satu klik (ambil alih otomatis, default aktif):** jalankan DLM lalu klik
+  tombol download biasa di browser — ekstensi menahannya sebentar (`pause`),
+  mengirim URL + `Referer` + cookie sesi ke DLM, lalu membatalkan entri browser
+  sesudah DLM menjawab `ok`. Kalau DLM tidak berjalan atau tidak merespons
+  dalam 1,5 detik, unduhan di-`resume` ke browser tanpa ada berkas yang hilang.
+  Sakelarnya (*Ambil alih unduhan browser*) dan status DLM aktif/mati bisa
+  dilihat kapan saja lewat ikon DLM di toolbar. Skema `blob:`/`data:`, unduhan
+  milik ekstensi lain, serta manifest streaming (`.m3u8`/`.mpd`, yang punya
+  jalur panel sendiri) dilewati.
+- **Klik kanan:** klik kanan link mana pun di browser → **Download with DLM**.
+- **Video & stream HLS:** klik tombol overlay di atas player `<video>` atau
+  buka panel toolbar untuk mengirim stream HLS lengkap dengan pilihan kualitas.
 
 Alurnya: ekstensi → native messaging (stdio) → `dlm-host.py` → Unix socket →
 TUI DLM. Lokasi socket-nya `$XDG_RUNTIME_DIR/dlm.sock` (mis.
@@ -497,18 +520,15 @@ unduhan melanjutkan dari part file yang sudah ada.
 
 **Permission yang dibutuhkan**: `cookies` + host permission `<all_urls>`
 (Chrome MV3 memakai key `host_permissions`, Firefox MV2 menaruhnya di
-`permissions`). Permission `downloads` **tidak** diminta: fitur "intercept
-semua download browser" di `background.js` masih berupa komentar, dan meminta
-hak yang tidak dipakai hanya memperbesar permukaan serangan. Sejak 0.12.0
-ekstensi juga meminta `storage` untuk menyimpan preferensi deteksi video
-(`dlmVideoSettings`); permission ini tidak memicu peringatan browser, dan
-`<all_urls>` memang sudah diminta untuk cookie. Sejak 0.13.0 ada satu lagi,
-`webRequest`, untuk [deteksi stream](#stream-hlsdash-panel) — dan inilah yang
-memunculkan persetujuan baru di browser saat ekstensi diperbarui. Hak itu
-dipakai untuk menonton saja: tidak ada request yang diblokir, diubah, atau
-ditahan. Kalau Anda tidak membutuhkan cookie, hapus `"cookies"` dan
-`"<all_urls>"` dari manifest: pengambilan cookie gagal dengan anggun dan
-unduhan tetap jalan seperti sebelumnya.
+`permissions`), `downloads` (sejak 0.19.0, untuk pengambilalihan unduhan
+browser satu klik — hanya `pause` dulu dan `resume` otomatis bila DLM tidak
+merespons), `storage` (`chrome.storage.local` untuk sakelar takeover,
+`chrome.storage.sync` untuk `dlmVideoSettings`, dan `chrome.storage.session`
+untuk daftar stream sementara tanpa menulis ke disk), serta `webRequest` (untuk
+[deteksi stream](#stream-hlsdash-panel) secara pasif — tidak ada request yang
+diblokir, diubah, atau ditahan). Kalau Anda tidak membutuhkan cookie, hapus
+`"cookies"` dan `"<all_urls>"` dari manifest: pengambilan cookie gagal dengan
+anggun dan unduhan tetap jalan seperti sebelumnya.
 
 Cookie yang cacat dibuang satu per satu, bukan membuat seluruh request ditolak:
 bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
@@ -592,11 +612,18 @@ dicatat di log `[l]` dan DLM tetap jalan.
 
 ## Pengembangan
 
+Lihat [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) untuk peta modul, alur
+runtime, dan invarian keamanan.
+
 ```sh
+bash tests/preflight.sh              # jalankan semua pemeriksaan CI sekaligus
+bash tests/preflight.sh --tanpa-rust # sama, tanpa toolchain Rust
+
 cargo test -- --test-threads=1       # unit test Rust
-python3 tests/dlm_host_test.py       # uji end-to-end native messaging host
+python3 tests/dlm_host_test.py       # uji end-to-end native messaging host + ping
 node tests/extension_logic_test.js   # logika murni ekstensi (batas byte, kontrol)
 node tests/sniffer_logic_test.js     # deteksi stream HLS/DASH + ringkasan panel
+node tests/extension_test.js         # perilaku takeover, menu klik kanan, & dlm-video
 bash tests/extension_files_check.sh  # berkas & konsistensi manifest ekstensi
 bash tests/version_check.sh          # versi seragam di semua tempat
 ```

@@ -39,13 +39,20 @@
     background: #fff;
   }
   header {
-    display: flex; align-items: baseline; gap: 8px;
+    display: flex; align-items: center; gap: 8px;
     padding: 10px 12px; border-bottom: 1px solid #e3e6e8;
     position: sticky; top: 0; background: inherit; z-index: 1;
   }
   header h1 { margin: 0; font-size: 14px; letter-spacing: .02em; }
   header .host { color: #5c6670; font-size: 12px; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
+    text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .dlm-status {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: #eef0f1; color: #5c6670; white-space: nowrap; flex-shrink: 0;
+  }
+  .dlm-status.ok { background: #ebfbee; color: #2b8a3e; }
+  .dlm-status.bad { background: #fff5f5; color: #c92a2a; }
+  .hint { margin: 4px 0 0 22px; color: #5c6670; font-size: 11.5px; }
   section { padding: 10px 12px; border-bottom: 1px solid #eef0f1; }
   h2 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase;
     letter-spacing: .06em; color: #5c6670; }
@@ -93,7 +100,10 @@
     body { color: #e6e8ea; background: #1a1c1e; }
     header { border-color: #2c3033; }
     section { border-color: #262a2d; }
-    h2, .muted, .empty, header .host, th { color: #9aa4ad; }
+    h2, .muted, .empty, header .host, th, .hint { color: #9aa4ad; }
+    .dlm-status { background: #262a2d; color: #9aa4ad; }
+    .dlm-status.ok { background: #14351c; color: #8ce99a; }
+    .dlm-status.bad { background: #3a1a1a; color: #ff8787; }
     button { background: #262a2d; border-color: #3a4045; color: inherit; }
     select { background: #1b1e20; border-color: #3a4045; }
     button:hover { background: #2f3438; }
@@ -112,7 +122,19 @@
   <header>
     <h1>DLM</h1>
     <span class="host" id="host"></span>
+    <span class="dlm-status" id="dlm-status" title="Status aplikasi DLM di desktop">Memeriksa…</span>
   </header>
+
+  <section>
+    <label>
+      <input type="checkbox" id="takeover" checked>
+      <span>Ambil alih unduhan browser</span>
+    </label>
+    <p class="hint">
+      Unduhan dikirim ke DLM otomatis. Kalau DLM tidak berjalan, browser yang
+      melanjutkannya — tidak ada berkas yang hilang.
+    </p>
+  </section>
 
   <section>
     <h2>Video di halaman</h2>

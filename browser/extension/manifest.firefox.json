@@ -1,13 +1,14 @@
 {
   "manifest_version": 2,
   "name": "DLM Download Manager",
-  "version": "0.18.0",
-  "description": "Kirim link download dan video dari browser ke DLM (aplikasi desktop) — termasuk deteksi stream HLS/DASH.",
+  "version": "0.19.0",
+  "description": "Ambil alih unduhan browser dan kirim link, video, serta stream HLS ke DLM (aplikasi desktop).",
   "permissions": [
     "nativeMessaging",
     "contextMenus",
     "notifications",
     "cookies",
+    "downloads",
     "storage",
     "webRequest",
     "<all_urls>"

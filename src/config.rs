@@ -1,7 +1,8 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::diag;
 use crate::theme::ThemeConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,22 +120,79 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
+        Self::load_from(&config_path)
+    }
+
+    /// Muat konfigurasi dari path tertentu.
+    ///
+    /// Dipisah dari [`Self::load`] supaya pemulihan dari TOML rusak bisa diuji
+    /// di direktori sementara tanpa menyentuh `~/.config/dlm/config.toml` user.
+    pub(crate) fn load_from(config_path: &Path) -> Result<Self> {
         if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)?;
-            let mut config: Config = toml::from_str(&content)?;
+            let content = std::fs::read_to_string(config_path)?;
+            let mut config: Config = match toml::from_str(&content) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(Self::recover_from_broken(config_path, &content, &error)),
+            };
+            // Kunci yang salah ketik (mis. `max_concurent`) diabaikan serde
+            // secara diam-diam. Laporkan ke log `[l]` supaya user tahu
+            // pengaturannya tidak berlaku, bukan bertanya-tanya kenapa nilainya
+            // tidak berubah.
+            let unknown = unknown_keys(&content);
+            if !unknown.is_empty() {
+                diag::log(format!(
+                    "⚠️ Kunci tidak dikenal di config.toml (diabaikan): {}",
+                    unknown.join(", ")
+                ));
+            }
             let before = toml::to_string(&config).unwrap_or_default();
             config.sanitize();
             let after = toml::to_string(&config).unwrap_or_default();
             // Persist koreksi agar file tidak terus salah tiap restart (S-01)
             if before != after {
-                let _ = config.save();
+                let _ = config.save_to(config_path);
             }
             Ok(config)
         } else {
             let config = Config::default();
-            config.save()?;
+            config.save_to(config_path)?;
             Ok(config)
         }
+    }
+
+    /// Tangani `config.toml` yang sintaksnya rusak tanpa menggagalkan start.
+    ///
+    /// Sebelumnya DLM langsung keluar dengan error TOML — dan dari launcher
+    /// desktop / scratchpad terminal langsung menutup sebelum pesan sempat
+    /// terbaca. Sekarang berkas rusaknya disalin ke `config.toml.invalid`
+    /// supaya tidak ada setelan user yang hilang, lalu default dipakai dan
+    /// ditulis ulang sehingga start berikutnya normal.
+    fn recover_from_broken(
+        config_path: &Path,
+        broken_content: &str,
+        error: &toml::de::Error,
+    ) -> Self {
+        let mut backup = config_path.as_os_str().to_os_string();
+        backup.push(".invalid");
+        let backup = PathBuf::from(backup);
+        let backed_up = std::fs::write(&backup, broken_content).is_ok();
+        let reason = error.to_string();
+        let first_line = reason.lines().next().unwrap_or("syntax error");
+        let message = if backed_up {
+            format!(
+                "⚠️ config.toml rusak ({first_line}); disalin ke {} dan direset ke default",
+                backup.display()
+            )
+        } else {
+            format!("⚠️ config.toml rusak ({first_line}); memakai default")
+        };
+        // Dicetak ke stderr (aman: TUI belum masuk raw mode) DAN dicatat ke
+        // log `[l]` supaya tetap terbaca saat diluncurkan lewat desktop/Hyprland.
+        eprintln!("{message}");
+        diag::log(message);
+        let config = Config::default();
+        let _ = config.save_to(config_path);
+        config
     }
 
     /// Kunci nilai config ke rentang yang aman.
@@ -167,8 +225,7 @@ impl Config {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        let config_path = Self::config_path()?;
+    fn save_to(&self, config_path: &Path) -> Result<()> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -177,7 +234,7 @@ impl Config {
             crate::VERSION,
             toml::to_string_pretty(self)?
         );
-        std::fs::write(&config_path, content)?;
+        std::fs::write(config_path, content)?;
         Ok(())
     }
 
@@ -212,12 +269,89 @@ impl Config {
     }
 }
 
+/// Kunci di TOML user yang tidak ada di skema `Config` (termasuk di dalam
+/// tabel bersarang seperti `[theme]` dan `[hyprland]`).
+fn unknown_keys(content: &str) -> Vec<String> {
+    // Perbandingan lewat teks TOML, bukan `Value::try_from`: `to_string` +
+    // `from_str` sudah dipakai di seluruh berkas ini, jadi tidak ada API baru
+    // yang perlu diasumsikan ada.
+    let Ok(defaults_text) = toml::to_string(&Config::default()) else {
+        return Vec::new();
+    };
+    let (Ok(actual), Ok(known)) = (
+        toml::from_str::<toml::Value>(content),
+        toml::from_str::<toml::Value>(&defaults_text),
+    ) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    collect_unknown_keys("", &actual, &known, &mut unknown);
+    unknown.sort();
+    unknown
+}
+
+fn collect_unknown_keys(
+    prefix: &str,
+    actual: &toml::Value,
+    known: &toml::Value,
+    out: &mut Vec<String>,
+) {
+    let (Some(actual_table), Some(known_table)) = (actual.as_table(), known.as_table()) else {
+        return;
+    };
+    for (key, value) in actual_table {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match known_table.get(key) {
+            None => out.push(path),
+            Some(known_value) => collect_unknown_keys(&path, value, known_value, out),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{unknown_keys, Config};
 
     fn cfg() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_and_replaced_with_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("dlm-test-broken-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let broken = "max_concurrent = [unclosed\n";
+        std::fs::write(&path, broken).unwrap();
+
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.max_concurrent, 2);
+
+        // Isi asli yang rusak harus diselamatkan ke .invalid, sementara file
+        // utama sudah diganti default yang valid.
+        let backup = dir.join("config.toml.invalid");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let reparsed: Config = toml::from_str(&rewritten).unwrap();
+        assert_eq!(reparsed.max_concurrent, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_including_nested_sections() {
+        assert!(unknown_keys("max_concurrent = 2\n").is_empty());
+        // Salah ketik di akar dan di dalam [theme] sama-sama terdeteksi.
+        let found = unknown_keys("max_concurent = 2\n\n[theme]\nhedaer = \"Red\"\n");
+        assert_eq!(found, vec!["max_concurent", "theme.hedaer"]);
+        // Nilai yang sah tidak dilaporkan sebagai asing.
+        assert!(unknown_keys("download_dir = \"/tmp\"\n[hyprland]\nenabled = true\n").is_empty());
     }
 
     #[test]

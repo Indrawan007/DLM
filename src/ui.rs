@@ -403,11 +403,23 @@ fn draw_add_dialog(frame: &mut Frame, app: &App) {
         Paragraph::new(render_url_input(app, inner.width as usize)),
         rows[1],
     );
-    frame.render_widget(
-        Paragraph::new(" [Enter] Confirm  [Esc] Cancel  [←→] Kursor")
-            .style(Style::default().fg(t.muted)),
-        rows[2],
-    );
+    // Kalau URL terakhir ditolak, dialog tetap terbuka dan baris bantuan
+    // diganti alasannya — tanpa itu menekan Enter tampak tidak berefek.
+    match &app.add_error {
+        Some(error) => frame.render_widget(
+            Paragraph::new(format!(
+                " {}",
+                fit_width(error, (inner.width as usize).saturating_sub(1))
+            ))
+            .style(Style::default().fg(t.error).add_modifier(Modifier::BOLD)),
+            rows[2],
+        ),
+        None => frame.render_widget(
+            Paragraph::new(" [Enter] Confirm  [Esc] Cancel  [←→] Kursor")
+                .style(Style::default().fg(t.muted)),
+            rows[2],
+        ),
+    }
 }
 
 /// Render baris input URL beserta kursor `█`.
@@ -514,6 +526,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
         String::new(),
         "  [any key] Close".into(),
     ];
+    let lines = fit_lines(lines, inner.height as usize);
     frame.render_widget(Paragraph::new(lines.join("\n")), inner);
 }
 
@@ -549,6 +562,7 @@ fn draw_stats(frame: &mut Frame, app: &App) {
         String::new(),
         "  [any key] Close".into(),
     ];
+    let lines = fit_lines(lines, inner.height as usize);
     frame.render_widget(
         Paragraph::new(lines.join("\n")).style(Style::default().fg(Color::White)),
         inner,
@@ -556,13 +570,40 @@ fn draw_stats(frame: &mut Frame, app: &App) {
 }
 
 fn centered_rect(pct: u16, h: u16, r: Rect) -> Rect {
-    let w = r.width * pct / 100;
+    // Perkalian dilakukan dalam u32: `r.width * pct` pada u16 bisa melewati
+    // 65535 di terminal yang sangat lebar (>910 kolom) — panic di build debug,
+    // nilai salah di build release.
+    let w = (u32::from(r.width) * u32::from(pct.min(100)) / 100).min(u32::from(r.width)) as u16;
+    // Tinggi juga di-clamp: dialog yang lebih tinggi daripada terminal
+    // menggambar keluar area (isi dan petunjuk "[any key] Close" terpotong).
+    let h = h.min(r.height);
     Rect::new(
         r.x + (r.width.saturating_sub(w)) / 2,
         r.y + (r.height.saturating_sub(h)) / 2,
         w,
         h,
     )
+}
+
+/// Batasi daftar baris agar muat di `height`, dengan baris TERAKHIR
+/// (petunjuk "[any key] Close") selalu dipertahankan.
+///
+/// Overlay statistik dan config punya tinggi isi yang tetap; di terminal
+/// pendek isinya dulu terpotong dari bawah, jadi satu-satunya petunjuk cara
+/// menutup overlay justru yang hilang.
+fn fit_lines(mut lines: Vec<String>, height: usize) -> Vec<String> {
+    if height == 0 {
+        return Vec::new();
+    }
+    if lines.len() <= height {
+        return lines;
+    }
+    let hint = lines.pop();
+    lines.truncate(height - 1);
+    if let Some(hint) = hint {
+        lines.push(hint);
+    }
+    lines
 }
 
 /// Potong string ke maksimal `max` byte tanpa memutus karakter UTF-8.
@@ -651,7 +692,42 @@ pub fn fit_width(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_width, display_width, fit_width, stream_detail, truncate};
+    use super::{
+        centered_rect, char_width, display_width, fit_lines, fit_width, stream_detail, truncate,
+    };
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn centered_rect_tidak_melebihi_area() {
+        // Terminal sangat lebar: `width * pct` pada u16 akan overflow.
+        let lebar = Rect::new(0, 0, 1000, 40);
+        let r = centered_rect(60, 10, lebar);
+        assert_eq!(r.width, 600);
+        assert!(r.height <= lebar.height);
+
+        // Dialog lebih tinggi daripada terminal: dulu digambar keluar area.
+        let pendek = Rect::new(0, 0, 80, 8);
+        let r = centered_rect(60, 20, pendek);
+        assert_eq!(r.height, 8, "tinggi harus di-clamp ke area");
+
+        // pct di atas 100 tidak boleh melebihi lebar area.
+        let r = centered_rect(250, 5, pendek);
+        assert_eq!(r.width, 80);
+    }
+
+    #[test]
+    fn fit_lines_selalu_mempertahankan_petunjuk_terakhir() {
+        let lines: Vec<String> = (0..10).map(|i| format!("baris {i}")).collect();
+        // Muat semua: tidak ada yang dibuang.
+        assert_eq!(fit_lines(lines.clone(), 20).len(), 10);
+        // Terlalu tinggi: dipotong, tapi baris terakhir tetap ada.
+        let pas = fit_lines(lines.clone(), 4);
+        assert_eq!(pas.len(), 4);
+        assert_eq!(pas.last().unwrap(), "baris 9");
+        // Tinggi 1: hanya petunjuk yang tersisa.
+        assert_eq!(fit_lines(lines, 1), vec!["baris 9".to_string()]);
+        assert!(fit_lines(vec!["a".into()], 0).is_empty());
+    }
 
     #[test]
     fn the_stream_detail_names_the_quality_that_was_chosen() {
