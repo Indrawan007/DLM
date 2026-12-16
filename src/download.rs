@@ -1087,8 +1087,18 @@ impl Downloader {
         let mut existing = file_size(part_path).await;
 
         if info.total_size > 0 && existing == info.total_size {
+            if let Ok(mut file) = File::open(part_path).await {
+                let _ = sync_file(&mut file).await;
+            }
             tokio::fs::rename(part_path, output_path).await?;
             sync_dir(output_path).await;
+            tx.send(DownloadEvent::ChunkProgress {
+                task_id: task_id.to_string(),
+                chunk_index: 0,
+                downloaded: existing,
+            })
+            .await
+            .ok();
             tx.send(DownloadEvent::Completed {
                 task_id: task_id.to_string(),
             })
@@ -2188,6 +2198,9 @@ impl Downloader {
         {
             anyhow::bail!("Unduhan belum lengkap sebelum finalisasi — rename dibatalkan");
         }
+        // Lepas seluruh referensi `offset_file` di `shared` sebelum finalisasi
+        // supaya fd benar-benar tertutup sesudah `sync_all()` dan sebelum `rename`.
+        drop(shared);
         tx.send(DownloadEvent::Merging {
             task_id: task_id.to_string(),
         })
@@ -2547,22 +2560,12 @@ impl WorkCoordinator {
             return Vec::new();
         }
         self.last_report = Instant::now();
-        let mut totals = vec![0u64; self.buckets.len()];
-        for seg in &self.segments {
-            if seg.claimed == 0 {
-                continue;
-            }
-            let d_start = seg.start;
-            let d_end_excl = seg.start.saturating_add(seg.claimed);
-            for (i, bucket) in self.buckets.iter().enumerate() {
-                let b_end_excl = bucket.start.saturating_add(bucket.size);
-                let lo = d_start.max(bucket.start);
-                let hi = d_end_excl.min(b_end_excl);
-                if hi > lo {
-                    totals[i] = totals[i].saturating_add(hi - lo);
-                }
-            }
-        }
+        let intervals = self
+            .segments
+            .iter()
+            .filter(|seg| seg.claimed > 0)
+            .map(|seg| (seg.start, seg.claimed));
+        let totals = project_intervals_to_buckets(&self.buckets, intervals);
         let mut updates = Vec::new();
         for (i, total) in totals.into_iter().enumerate() {
             if force || self.last_sent[i] != total {
@@ -2583,6 +2586,76 @@ impl WorkCoordinator {
         list.sort_by_key(|c| c.start);
         list
     }
+}
+
+fn project_intervals_to_buckets(
+    buckets: &[ChunkInfo],
+    intervals: impl IntoIterator<Item = (u64, u64)>,
+) -> Vec<u64> {
+    let mut totals = vec![0u64; buckets.len()];
+    for (start, len) in intervals {
+        if len == 0 {
+            continue;
+        }
+        let end_excl = start.saturating_add(len);
+        for (i, bucket) in buckets.iter().enumerate() {
+            let b_end_excl = bucket.start.saturating_add(bucket.size);
+            let lo = start.max(bucket.start);
+            let hi = end_excl.min(b_end_excl);
+            if hi > lo {
+                totals[i] = totals[i].saturating_add(hi - lo);
+            }
+        }
+    }
+    totals
+}
+
+/// Baca progres awal per bucket dari sidecar `dlm-pwrite-v1` (jika berkas
+/// `.dlm-part` utuh), atau jatuh kembali ke ukuran berkas `.part.N` lama.
+///
+/// Dipakai handler `DownloadEvent::Started` di `app.rs` agar resume/retry
+/// unduhan `pwrite` tidak pernah sempat mereset tampilan progress bar ke 0%.
+pub fn seed_chunk_progress_sync(
+    output_path: &Path,
+    total_size: u64,
+    num_chunks: usize,
+) -> Vec<u64> {
+    let count = num_chunks.max(1);
+    if total_size > 0 {
+        let part_len = std::fs::metadata(unified_part_path(output_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if part_len == total_size {
+            if let Ok(text) = std::fs::read_to_string(chunk_layout_path(output_path)) {
+                if let Some(saved) = parse_pwrite_layout(&text, total_size) {
+                    let buckets = chunk_plan(total_size, count);
+                    let intervals = saved
+                        .into_iter()
+                        .filter(|s| s.flushed > 0)
+                        .map(|s| (s.start, s.flushed));
+                    return project_intervals_to_buckets(&buckets, intervals);
+                }
+            }
+        }
+    }
+    let sizes: Vec<u64> = if total_size > 0 {
+        chunk_plan(total_size, count)
+            .into_iter()
+            .map(|c| c.size)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (0..count)
+        .map(|i| {
+            let on_disk = part_file_size_sync(output_path, i);
+            if total_size == 0 {
+                on_disk
+            } else {
+                on_disk.min(*sizes.get(i).unwrap_or(&0))
+            }
+        })
+        .collect()
 }
 
 /// Path berkas unduhan sementara tunggal untuk penulisan offset langsung (`pwrite`).
@@ -2886,7 +2959,7 @@ async fn finalize_pwrite_file(
 /// lebih awal) ke satu berkas `.dlm-part` + sidecar `dlm-pwrite-v1` sekali saja.
 async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, num_chunks: usize) {
     let part_path = unified_part_path(output_path);
-    if part_path.exists() || total_size == 0 || !part_file_path(output_path, 0).exists() {
+    if part_path.exists() || total_size == 0 {
         return;
     }
     let layout_text = tokio::fs::read_to_string(chunk_layout_path(output_path))
@@ -2896,6 +2969,14 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
         .as_deref()
         .and_then(|text| parse_legacy_chunk_layout(text, total_size))
         .unwrap_or_else(|| chunk_plan(total_size, num_chunks));
+    // Cek SEMUA indeks legacy, bukan hanya `.part.0`: chunk 0 bisa gagal
+    // sebelum berkasnya dibuat sementara chunk 1..N sudah menyimpan ratusan MB.
+    let has_any_legacy = legacy_chunks
+        .iter()
+        .any(|c| part_file_path(output_path, c.index).exists());
+    if !has_any_legacy {
+        return;
+    }
 
     let out_owned = output_path.to_path_buf();
     let chunks_owned = legacy_chunks.clone();
@@ -2950,11 +3031,8 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
     .await;
 
     match migrated {
-        Ok(Ok(saved)) => {
-            if save_pwrite_layout(output_path, total_size, &saved)
-                .await
-                .is_ok()
-            {
+        Ok(Ok(saved)) => match save_pwrite_layout(output_path, total_size, &saved).await {
+            Ok(()) => {
                 for chunk in &legacy_chunks {
                     let _ = tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
                 }
@@ -2963,7 +3041,13 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
                     legacy_chunks.len()
                 ));
             }
-        }
+            Err(err) => {
+                // Hapus `.dlm-part` hasil migrasi agar percobaan berikutnya bisa
+                // mengulang migrasi dari `.part.N` yang masih utuh.
+                let _ = tokio::fs::remove_file(&part_path).await;
+                crate::diag::log(format!("⚠ Gagal menulis state migrasi .part.N: {err}"));
+            }
+        },
         Ok(Err(err)) => {
             crate::diag::log(format!("⚠ Migrasi .part.N lama gagal: {err}"));
         }
@@ -3218,7 +3302,9 @@ fn with_context_headers(
     headers: RequestHeaders<'_>,
 ) -> reqwest::RequestBuilder {
     let request = match headers.referer {
-        Some(value) if !value.trim().is_empty() => request.header("Referer", value),
+        Some(value) if !value.trim().is_empty() && !value.chars().any(char::is_control) => {
+            request.header("Referer", value)
+        }
         _ => request,
     };
     let request = match headers.user_agent {
@@ -3901,7 +3987,7 @@ fn segment_part_path(destination: &Path) -> PathBuf {
 /// Keduanya diputar VLC/mpv tanpa `ffmpeg` — itulah alasan jalur native ini
 /// dipilih (Opsi B di `docs/rencana-fitur-download-video.md`).
 ///
-/// Pola keamanannya mengikuti `merge_chunks`: verifikasi dulu, gabung ke
+/// Pola keamanannya mengikuti `finalize_pwrite_file`: verifikasi dulu, gabung ke
 /// berkas sementara, rename di akhir, dan baru hapus direktori kerja setelah
 /// berkas final utuh. Kalau gagal di tengah, segmen-segmen masih ada di disk
 /// dan retry melanjutkan tanpa mengunduh ulang.
@@ -7629,6 +7715,71 @@ s0.ts
         assert_eq!(std::fs::read(&output).unwrap(), *payload);
         assert!(!super::unified_part_path(&output).exists());
         assert!(!super::chunk_layout_path(&output).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_parts_even_when_part_zero_is_missing() {
+        let dir = work_dir_for_test("legacy-migrate-no-p0");
+        let output = dir.join("movie.bin");
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 241) as u8).collect();
+        // Hanya `.part.1` yang ada (mis. chunk 0 gagal sebelum membuat berkas).
+        std::fs::write(super::part_file_path(&output, 1), &payload[500..775]).unwrap();
+
+        super::migrate_legacy_parts_if_present(&output, 1_000, 2).await;
+
+        assert!(super::unified_part_path(&output).exists());
+        assert!(!super::part_file_path(&output, 1).exists());
+        let saved = super::load_pwrite_layout(&output, 1_000)
+            .await
+            .expect("state migrasi sah");
+        assert_eq!(saved[0].flushed, 0);
+        assert_eq!(saved[1].flushed, 275);
+        let raw = std::fs::read(super::unified_part_path(&output)).unwrap();
+        assert_eq!(&raw[500..775], &payload[500..775]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_chunk_progress_sync_reads_pwrite_sidecar_and_falls_back_to_legacy() {
+        let dir = work_dir_for_test("seed-progress");
+        let output = dir.join("data.bin");
+        let part = super::unified_part_path(&output);
+        let f = std::fs::File::create(&part).unwrap();
+        f.set_len(1_000).unwrap();
+        let saved = [
+            super::SavedSegment {
+                part_id: 0,
+                start: 0,
+                end: 299,
+                flushed: 250,
+            },
+            super::SavedSegment {
+                part_id: 2,
+                start: 300,
+                end: 499,
+                flushed: 100,
+            },
+            super::SavedSegment {
+                part_id: 1,
+                start: 500,
+                end: 999,
+                flushed: 400,
+            },
+        ];
+        std::fs::write(
+            super::chunk_layout_path(&output),
+            super::serialize_pwrite_layout(1_000, &saved),
+        )
+        .unwrap();
+        // Bucket 0 = 0..=499 (250 + 100 = 350), bucket 1 = 500..=999 (400).
+        assert_eq!(super::seed_chunk_progress_sync(&output, 1_000, 2), vec![350, 400]);
+
+        // Tanpa `.dlm-part`, kembali membaca berkas `.part.N` lama.
+        std::fs::remove_file(&part).unwrap();
+        std::fs::write(super::part_file_path(&output, 0), vec![0u8; 120]).unwrap();
+        std::fs::write(super::part_file_path(&output, 1), vec![0u8; 80]).unwrap();
+        assert_eq!(super::seed_chunk_progress_sync(&output, 1_000, 2), vec![120, 80]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

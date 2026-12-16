@@ -26,7 +26,7 @@ def clean_cookie(value):
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
         return None
     value = value.strip()
-    if not value or len(value) > MAX_COOKIE:
+    if not value or len(value.encode("utf-8")) > MAX_COOKIE:
         return None
     return value
 
@@ -107,9 +107,13 @@ def parse_request(s):
         url = data.get("url")
         url = url if isinstance(url, str) else None
         referer = data.get("referer")
-        if isinstance(referer, str) and referer.strip().startswith(("http://", "https://")):
+        if (
+            isinstance(referer, str)
+            and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in referer)
+            and referer.strip().startswith(("http://", "https://"))
+        ):
             referer = referer.strip()
-            if len(referer) > MAX_REFERER:
+            if len(referer.encode("utf-8")) > MAX_REFERER:
                 referer = None
         else:
             referer = None
@@ -137,7 +141,7 @@ def handle(c):
         else:
             url, referer, cookie, hint, ceiling, user_agent = parse_request(line.decode())
             if url and url.startswith(("http://", "https://")):
-                if len(url) > MAX_URL:
+                if len(url.encode("utf-8")) > MAX_URL:
                     reply = {"status": "error", "msg": "url too long"}
                 else:
                     reply = {"status": "ok"}

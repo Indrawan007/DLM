@@ -9,6 +9,44 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.1] - 2026-12-16
+
+### Fixed
+
+- **Seeding progres resume `pwrite` tidak lagi reset ke 0%.** `DownloadEvent::Started`
+  di `app.rs` kini memakai `seed_chunk_progress_sync` yang membaca sidecar
+  `dlm-pwrite-v1` (dan jatuh kembali ke `.part.N` lama), sehingga resume/retry
+  unduhan `pwrite` mempertahankan tampilan progres asli.
+- **Migrasi `.part.N` lama tetap berjalan meski `.part.0` tidak ada + rollback aman.**
+  `migrate_legacy_parts_if_present` kini memeriksa seluruh indeks segmen legacy
+  (bukan hanya `.part.0`) dan menghapus `.dlm-part` hasil migrasi bila
+  penulisan sidecar gagal agar percobaan berikutnya dapat mengulang dari
+  `.part.N` yang masih utuh.
+- **Cegah race kondisi jeda → lanjut cepat & mutasi `ChunkProgress` terlambat.**
+  Menambahkan kunci async per task (`task_locks`) di `spawn_download` supaya
+  worker baru selalu menunggu worker lama selesai meng-flush/menutup `.dlm-part`,
+  serta menjaga handler `ChunkProgress` agar mengabaikan event ketika task tidak
+  lagi aktif. `download_chunked_with_config` juga melepas `shared` sebelum
+  `finalize_pwrite_file` agar fd benar-benar tertutup sebelum `rename`.
+- **Pencegahan tabrakan nama berkas & pembersihan state `Probing`/`Completed`.**
+  `unique_filename` kini ikut memeriksa `<nama>.dlm-part` dan `<nama>.part.0`;
+  `delete_selected` tidak menghapus file/part saat task masih `Probing`;
+  `Completed` ikut membersihkan `user_agent` di memori dan entri `task_locks`.
+- **Hardening karakter kontrol, batas byte UTF-8, dan pembaca clipboard terbatas.**
+  Menolak karakter kontrol pada `url` dan `referer` di `server.rs`, `dlm-host.py`,
+  `mock_dlm_server.py`, serta `with_context_headers`; menyamakan cek panjang
+  `MAX_URL`/`MAX_REFERER`/`MAX_COOKIE` ke byte UTF-8; mengganti pembacaan baris
+  clipboard tak terbatas dengan `read_bounded_line` (maks 8256 byte); dan
+  memastikan resume single-stream berkas utuh melakukan `sync_file` + laporan
+  progres akhir sebelum `rename`.
+
+### Changed
+
+- **Batas input URL manual & format ETA panjang.** `MAX_URL_INPUT` pada dialog
+  tambah URL diselaraskan ke `8192` byte (setara jalur browser/socket), dan
+  tampilan `ETA` di panel detail memakai `format_duration` sehingga unduhan
+  `>= 100 menit` tampil sebagai `ETA h:mm:ss`.
+
 ## [0.23.0] - 2026-12-16
 
 ### Changed
