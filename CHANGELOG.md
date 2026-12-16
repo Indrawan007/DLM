@@ -9,6 +9,29 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.0] - 2026-12-16
+
+### Changed
+
+- **Hot-path `WorkCoordinator` `O(1)` & akuisisi mutex tunggal per paket.**
+  Karena `WorkCoordinator::segments` bersifat append-only, indeks `Vec` segmen
+  dicari sekali di awal attempt (`segment_lookup`) sehingga operasi klaim,
+  flush, rollback, dan penandaan selesai berjalan `O(1)`. Klaim byte dan
+  pengecekan snapshot progres TUI digabung dalam satu akuisisi mutex
+  (`claim_bytes_and_progress_at`), memangkas kunci mutex per paket TCP dari 2
+  menjadi 1 tanpa alokasi `Vec` saat interval 75 ms belum lewat.
+- **Fast-path lock-free untuk throttle sidecar `dlm-chunks`.** `persist_layout`
+  kini memeriksa cap waktu atomik (`last_persist_ms` + `persist_epoch`) sebelum
+  menyentuh `layout_lock` dan `coordinator` pada penyimpanan periodik, sehingga
+  flush cepat tidak lagi memicu kontensi mutex ganda setiap buffer.
+- **Pipa double-buffer `pwrite` & ukuran buffer tulis adaptif (256 KiB → 2 MiB).**
+  `PwritePipe` menumpang-tindihkan pembacaan paket TCP dengan maksimal satu
+  penulisan `spawn_blocking` di latar belakang per worker (seluruh jalur batal,
+  error, dan akhir attempt selalu menunggu penulisan aktif selesai sebelum
+  kembali). Target buffer menyesuaikan kecepatan pengisian (`<= 100 ms` digandakan
+  hingga 2 MiB, `>= 500 ms` diturunkan kembali ke 256 KiB). Jalur single-stream
+  untuk berkas `>= 4 MiB` kini memakai buffer `1 MiB`.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added
