@@ -2160,9 +2160,11 @@ async fn wait_for_workers_flush(locks: Vec<Arc<tokio::sync::Mutex<()>>>, limit: 
 #[cfg(test)]
 mod tests {
     use super::{
-        ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
-        remove_part_files, source_rejects_duplicates, status_blocks_duplicate, unique_filename,
-        url_is_same, wait_for_workers_flush, DownloadTask, Status, UrlSource,
+        ceiling_or_none, clean_referer_url, cursor_byte_index, format_bytes, format_duration,
+        format_speed, non_empty, remove_part_files, source_rejects_duplicates,
+        status_accepts_error, status_blocks_duplicate, unique_filename, url_is_same,
+        validate_incoming_url, wait_for_workers_flush, DownloadTask, Status, UrlSource,
+        MAX_URL_INPUT,
     };
     use std::fs;
     use std::path::Path;
