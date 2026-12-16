@@ -409,7 +409,7 @@ const MULTI_CHUNK_MIN_SIZE: u64 = 256 * 1024;
 const MIN_STEAL_HALF_BYTES: u64 = 512 * 1024;
 
 /// Batas maksimum total segmen dinamis (awal + hasil work stealing) agar
-/// jumlah file `.part.N` tetap terkendali.
+/// overhead HTTP dan ukuran sidecar `.dlm-chunks` tetap terkendali.
 const MAX_DYNAMIC_SEGMENTS: usize = 128;
 
 /// Ukuran batch ciphertext AES-128 sebelum didekripsi di blocking threadpool.

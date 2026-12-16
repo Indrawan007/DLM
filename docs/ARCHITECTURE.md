@@ -104,14 +104,20 @@ Keuntungan model ini:
    tentukan nama berkas (`Content-Disposition` > `FilenameHint` > URL), ukuran,
    dukungan Range, serta URL final hasil redirect.
 2. **Multi-chunk / Single-stream**: jika server mendukung Range dan ukuran
-   mencukupi, berkas dibagi `num_chunks` (1..=32) ke `.part.0`..`.part.N-1`.
-   Setiap chunk mendukung resume dari ukuran `.part.N` yang sudah ada (HTTP 416
-   ditangani dengan pemeriksaan ulang part), diverifikasi panjangnya, dan
-   digabung secara atomik ke `.merge-tmp` → `fsync` → `rename`, baru `.part.N`
-   dihapus.
+   mencukupi (`>= 256 KiB`), berkas dibagi `num_chunks` (1..=32) dan seluruh
+   worker menulis langsung ke offset masing-masing pada satu berkas sementara
+   `<nama>.dlm-part` (`pwrite` / `FileExt::write_all_at` di Unix dengan buffer
+   256 KiB per worker). Worker yang selesai lebih dulu mencuri separuh sisa
+   terbesar dari segmen aktif (work stealing, minimal sisa 1 MiB, maks 128
+   segmen). Peta dan offset `flushed` disimpan atomik di sidecar
+   `<nama>.dlm-chunks` (`dlm-pwrite-v1`), di-throttle 1 dtk dan dipaksa pada
+   init/split/retry/jeda/batal. Sisa `.part.N` lama (v0.21.0 ke bawah)
+   dimigrasikan satu kali ke `.dlm-part`. Setelah semua segmen `Done` dan
+   kontigu, berkas di-`fsync` lalu di-`rename` atomik ke nama akhir (tanpa
+   fase salin/merge 2×).
 3. **Retry otomatis**: kegagalan sementara (jaringan putus, `429`, `5xx`)
-   diulang hingga 3 kali dengan backoff (2 dtk, 4 dtk) sambil melanjutkan dari
-   part file yang sudah ada.
+   ditangani per chunk dengan rollback `claimed` ke `flushed` lalu backoff
+   ber-jitter (`Retry-After` dihormati) sambil menyambung dari byte terakhir.
 
 ### Stream HLS (native, tanpa ffmpeg)
 1. Saat probe mendeteksi manifest HLS (`.m3u8` / `Content-Type` MPEGURL),
@@ -232,7 +238,7 @@ host menjadi `{"status": "ok"}`.
 | Kebocoran cookie ke host lain | `Cookie::applies_to` mengikat origin (`skema + host + port`) pada redirect maupun segmen HLS |
 | Jejak tontonan stream di disk | `sniffer.js` hanya memakai `chrome.storage.session`, tidak pernah `storage.local` |
 | Satu klik menghasilkan dua task | Deduplikasi `id` di `background.js` + filter duplikat `UrlSource::{Browser,Clipboard}` di `app.rs` |
-| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.part.N` dan `.segments/` saat event terminal worker tiba |
+| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
 | Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah DLM menjawab `ok`; `resume` otomatis bila gagal/timeout |
 | Nama file berbahaya dari server/halaman | `FilenameHint::parse` + `sanitize_filename()` + `truncate_filename()` + `unique_filename()` |
 
@@ -245,10 +251,10 @@ host menjadi `{"status": "ok"}`.
 2  add_url_with_context → validasi → INSERT 'probing' → fill_probe_queue
 3  spawn Downloader::probe → HEAD / Range 0-0 → FileInfo (file biasa atau manifest HLS)
 4  event Probed → nama unik → db.update_info → try_start_download
-5  spawn worker (+ exit guard) ── maks. 3 percobaan untuk error sementara
-     ├── berkas biasa: N chunk → .part.N → verifikasi → .merge-tmp → fsync → rename
-     └── stream HLS  : jendela N segmen (+ dekripsi AES-128) → .segments/ → .merge-tmp → rename
-6  event Completed → status 'completed' → hapus cookie memori → notifikasi → fill_queue
+5  spawn worker (+ exit guard) ── retry mandiri per chunk / jendela HLS
+     ├── berkas biasa: N worker (+ work stealing) → pwrite .dlm-part + .dlm-chunks → fsync → rename
+     └── stream HLS  : jendela N segmen (+ batch AES-128) → .segments/ → .merge-tmp → rename
+6  event Completed → status 'completed' → hapus cookie/UA memori → notifikasi → fill_queue
 ```
 
 ---
