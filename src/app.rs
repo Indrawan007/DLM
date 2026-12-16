@@ -21,9 +21,8 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
-    is_transient_error, part_file_path, retry_after_of, seed_chunk_progress_sync,
-    stream_work_dir, unified_part_path, Cookie, DownloadEvent, Downloader, FileInfo, FilenameHint,
-    RateLimiter,
+    is_transient_error, part_file_path, retry_after_of, seed_chunk_progress_sync, stream_work_dir,
+    unified_part_path, Cookie, DownloadEvent, Downloader, FileInfo, FilenameHint, RateLimiter,
 };
 use crate::notify;
 use crate::server;

@@ -7773,13 +7773,19 @@ s0.ts
         )
         .unwrap();
         // Bucket 0 = 0..=499 (250 + 100 = 350), bucket 1 = 500..=999 (400).
-        assert_eq!(super::seed_chunk_progress_sync(&output, 1_000, 2), vec![350, 400]);
+        assert_eq!(
+            super::seed_chunk_progress_sync(&output, 1_000, 2),
+            vec![350, 400]
+        );
 
         // Tanpa `.dlm-part`, kembali membaca berkas `.part.N` lama.
         std::fs::remove_file(&part).unwrap();
         std::fs::write(super::part_file_path(&output, 0), vec![0u8; 120]).unwrap();
         std::fs::write(super::part_file_path(&output, 1), vec![0u8; 80]).unwrap();
-        assert_eq!(super::seed_chunk_progress_sync(&output, 1_000, 2), vec![120, 80]);
+        assert_eq!(
+            super::seed_chunk_progress_sync(&output, 1_000, 2),
+            vec![120, 80]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

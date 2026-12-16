@@ -161,7 +161,10 @@ mod tests {
     async fn read_bounded_line_skips_oversized_and_keeps_following_url() {
         let data = format!("{}\nhttps://ok.test/file\n", "x".repeat(200));
         let mut reader = BufReader::new(Cursor::new(data.into_bytes()));
-        assert_eq!(read_bounded_line(&mut reader, 64).await, Some(String::new()));
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await,
+            Some(String::new())
+        );
         assert_eq!(
             read_bounded_line(&mut reader, 64).await.as_deref(),
             Some("https://ok.test/file\n")
