@@ -7855,8 +7855,8 @@ s0.ts
             methods
         });
 
-        let dl = super::Downloader::new(2, std::sync::Arc::new(RateLimiter::new(0)), "dlm-uji")
-            .unwrap();
+        let dl =
+            super::Downloader::new(2, std::sync::Arc::new(RateLimiter::new(0)), "dlm-uji").unwrap();
         let url = format!("http://{addr}/ok.bin");
         let info = dl
             .probe(&url, None, None, None, None, None)
