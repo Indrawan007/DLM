@@ -9,6 +9,108 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.3] - 2026-12-16
+
+### Fixed
+
+- **Perbaikan parser HLS (`src/stream.rs`).** `#EXT-X-MAP:BYTERANGE` tanpa
+  `@offset` kini memakai offset `0` sesuai RFC 8216 §4.3.2.5; overflow `u64`
+  pada `ByteRange` ditolak saat resolusi dan dilindungi `saturating_add` pada
+  `header_value()`/`end()`; `resolve()` menolak skema non-HTTP(S); serta
+  `parse_iv()` dan `parse_media_sequence()` menolak tanda `+` di depan angka.
+- **Hardening ekstensi browser (`background.js`, `content.js`, `sniffer.js`,
+  `popup.js`).** `sendToDLM()` kini memvalidasi `isHttpUrl(url)` sebelum
+  membaca cookie atau mengirim ke native host; `cookiesFor()` menolak karakter
+  kontrol; `notify()` membaca `chrome.runtime.lastError`; `content.js`
+  menolak karakter kontrol di `isHttpUrl()`; `inspectManifest()` di
+  `sniffer.js` membersihkan timeout di `finally` agar aktif selama body
+  dibaca, menyaring `moz-extension://` di samping `chrome-extension://`, dan
+  mengikat batas spasi pada regex atribut `summarizeMpd()`; serta `popup.js`
+  mencocokkan subdomain pada `disabledSites` selaras `content.js`/`sniffer.js`.
+
+## [0.23.2] - 2026-12-16
+
+### Fixed
+
+- **Retry status sementara pada probe `HEAD` sebelum fallback ke `GET`.**
+  `probe_headers` kini mengulang status sementara yang dikenali
+  `is_retryable_status` (`408`/`425`/`429`/`500`/`502`/`503`/`504`) hingga 3
+  percobaan — menghormati `Retry-After` yang dibatasi maksimal 5 detik —
+  sebelum jatuh ke `probe_via_get`.
+- **Tunggu singkat flush worker saat keluar aplikasi.** Setelah menyimpan
+  progres ke DB, membatalkan token, dan memulihkan terminal dari raw mode,
+  `App::run` kini memanggil `wait_for_workers_flush` (paralel, batas 2 detik)
+  supaya worker aktif sempat menuntaskan flush `PwritePipe` dan penulisan
+  sidecar `.dlm-chunks` sebelum runtime berakhir.
+- **Pencatatan diagnostik untuk `.part.N` legacy yang melebihi batas chunk.**
+  `migrate_legacy_parts_if_present` kini mencatat peringatan ke ring buffer
+  diagnostik alih-alih melewatkannya secara diam-diam saat `src_len > chunk.size`.
+- **Konsistensi byte UTF-8 & anti-karakter kontrol di ekstensi browser.**
+  `cookiesFor` di `browser/extension/background.js` kini mengukur `MAX_COOKIE`
+  dalam byte UTF-8 (`TextEncoder`), dan `isHttpUrl` menolak karakter kontrol
+  agar selaras dengan `dlm-host.py` dan `server.rs`.
+
+## [0.23.1] - 2026-12-16
+
+### Fixed
+
+- **Seeding progres resume `pwrite` tidak lagi reset ke 0%.** `DownloadEvent::Started`
+  di `app.rs` kini memakai `seed_chunk_progress_sync` yang membaca sidecar
+  `dlm-pwrite-v1` (dan jatuh kembali ke `.part.N` lama), sehingga resume/retry
+  unduhan `pwrite` mempertahankan tampilan progres asli.
+- **Migrasi `.part.N` lama tetap berjalan meski `.part.0` tidak ada + rollback aman.**
+  `migrate_legacy_parts_if_present` kini memeriksa seluruh indeks segmen legacy
+  (bukan hanya `.part.0`) dan menghapus `.dlm-part` hasil migrasi bila
+  penulisan sidecar gagal agar percobaan berikutnya dapat mengulang dari
+  `.part.N` yang masih utuh.
+- **Cegah race kondisi jeda → lanjut cepat & mutasi `ChunkProgress` terlambat.**
+  Menambahkan kunci async per task (`task_locks`) di `spawn_download` supaya
+  worker baru selalu menunggu worker lama selesai meng-flush/menutup `.dlm-part`,
+  serta menjaga handler `ChunkProgress` agar mengabaikan event ketika task tidak
+  lagi aktif. `download_chunked_with_config` juga melepas `shared` sebelum
+  `finalize_pwrite_file` agar fd benar-benar tertutup sebelum `rename`.
+- **Pencegahan tabrakan nama berkas & pembersihan state `Probing`/`Completed`.**
+  `unique_filename` kini ikut memeriksa `<nama>.dlm-part` dan `<nama>.part.0`;
+  `delete_selected` tidak menghapus file/part saat task masih `Probing`;
+  `Completed` ikut membersihkan `user_agent` di memori dan entri `task_locks`.
+- **Hardening karakter kontrol, batas byte UTF-8, dan pembaca clipboard terbatas.**
+  Menolak karakter kontrol pada `url` dan `referer` di `server.rs`, `dlm-host.py`,
+  `mock_dlm_server.py`, serta `with_context_headers`; menyamakan cek panjang
+  `MAX_URL`/`MAX_REFERER`/`MAX_COOKIE` ke byte UTF-8; mengganti pembacaan baris
+  clipboard tak terbatas dengan `read_bounded_line` (maks 8256 byte); dan
+  memastikan resume single-stream berkas utuh melakukan `sync_file` + laporan
+  progres akhir sebelum `rename`.
+
+### Changed
+
+- **Batas input URL manual & format ETA panjang.** `MAX_URL_INPUT` pada dialog
+  tambah URL diselaraskan ke `8192` byte (setara jalur browser/socket), dan
+  tampilan `ETA` di panel detail memakai `format_duration` sehingga unduhan
+  `>= 100 menit` tampil sebagai `ETA h:mm:ss`.
+
+## [0.23.0] - 2026-12-16
+
+### Changed
+
+- **Hot-path `WorkCoordinator` `O(1)` & akuisisi mutex tunggal per paket.**
+  Karena `WorkCoordinator::segments` bersifat append-only, indeks `Vec` segmen
+  dicari sekali di awal attempt (`segment_lookup`) sehingga operasi klaim,
+  flush, rollback, dan penandaan selesai berjalan `O(1)`. Klaim byte dan
+  pengecekan snapshot progres TUI digabung dalam satu akuisisi mutex
+  (`claim_bytes_and_progress_at`), memangkas kunci mutex per paket TCP dari 2
+  menjadi 1 tanpa alokasi `Vec` saat interval 75 ms belum lewat.
+- **Fast-path lock-free untuk throttle sidecar `dlm-chunks`.** `persist_layout`
+  kini memeriksa cap waktu atomik (`last_persist_ms` + `persist_epoch`) sebelum
+  menyentuh `layout_lock` dan `coordinator` pada penyimpanan periodik, sehingga
+  flush cepat tidak lagi memicu kontensi mutex ganda setiap buffer.
+- **Pipa double-buffer `pwrite` & ukuran buffer tulis adaptif (256 KiB → 2 MiB).**
+  `PwritePipe` menumpang-tindihkan pembacaan paket TCP dengan maksimal satu
+  penulisan `spawn_blocking` di latar belakang per worker (seluruh jalur batal,
+  error, dan akhir attempt selalu menunggu penulisan aktif selesai sebelum
+  kembali). Target buffer menyesuaikan kecepatan pengisian (`<= 100 ms` digandakan
+  hingga 2 MiB, `>= 500 ms` diturunkan kembali ke 256 KiB). Jalur single-stream
+  untuk berkas `>= 4 MiB` kini memakai buffer `1 MiB`.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added

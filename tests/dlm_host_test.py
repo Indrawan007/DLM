@@ -63,6 +63,9 @@ check("referer bukan string dibuang", (rc, res), (0, [{"status": "ok"}]))
 rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://x.test/" + "a" * 9000}), live)
 check("referer raksasa dibuang", (rc, res), (0, [{"status": "ok"}]))
 
+rc, res = run(frame({"url": "https://a.test/f.iso", "referer": "https://x.test/a\r\nb"}), live)
+check("referer dengan CR/LF dibuang", (rc, res), (0, [{"status": "ok"}]))
+
 COOKIE = "sess=abc123; tema=gelap; uid=42"
 rc, res = run(frame({"url": "https://a.test/f.iso", "cookie": COOKIE}), live)
 check("cookie dari browser diteruskan utuh", (rc, res),

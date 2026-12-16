@@ -262,18 +262,18 @@ fn parse_request(line: &str) -> ParsedLine {
         let Some(url) = value.get("url").and_then(|field| field.as_str()) else {
             return ParsedLine::NoUrl;
         };
-        if !is_http_url(url) {
+        if !is_http_url(url) || url.chars().any(char::is_control) {
             return ParsedLine::InvalidScheme;
         }
         if url.len() > MAX_URL {
             return ParsedLine::TooLarge;
         }
-        // Referer yang bukan http(s) dibuang, bukan membuat seluruh request
-        // ditolak: unduhannya sendiri tetap sah.
+        // Referer yang bukan http(s) atau mengandung karakter kontrol dibuang,
+        // bukan membuat seluruh request ditolak: unduhannya sendiri tetap sah.
         let referer = value
             .get("referer")
             .and_then(|field| field.as_str())
-            .filter(|value| is_http_url(value))
+            .filter(|value| !value.chars().any(char::is_control) && is_http_url(value))
             .map(|value| value.trim())
             .filter(|value| value.len() <= MAX_REFERER)
             .map(str::to_string);
@@ -321,7 +321,7 @@ fn parse_request(line: &str) -> ParsedLine {
         });
     }
 
-    if is_http_url(trimmed) {
+    if is_http_url(trimmed) && !trimmed.chars().any(char::is_control) {
         if trimmed.len() > MAX_URL {
             return ParsedLine::TooLarge;
         }
@@ -420,10 +420,17 @@ mod tests {
             request("http://example.com/plain")
         );
         assert_eq!(parse_request("ftp://example.com/file"), ParsedLine::NoUrl);
-        // Skema salah DI DALAM json dilaporkan sebagai invalid url, bukan no url
         assert_eq!(
             parse_request(r#"{"url":"ftp://example.com/file"}"#),
             ParsedLine::InvalidScheme
+        );
+        assert_eq!(
+            parse_request(r#"{"url":"https://example.com/a\r\nb"}"#),
+            ParsedLine::InvalidScheme
+        );
+        assert_eq!(
+            parse_request(r#"{"url":"https://cdn.test/f.iso","referer":"https://x.test/a\r\nb"}"#),
+            request("https://cdn.test/f.iso")
         );
     }
 

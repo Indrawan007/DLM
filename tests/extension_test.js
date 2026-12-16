@@ -277,6 +277,55 @@ const download = (over = {}) =>
             { url: "https://a.test/f.zip", referer: "https://a.test/" });
     }
 
+    // 12b. Cookie UTF-8 multibyte (<= 32768 karakter JS tapi > 32768 byte UTF-8)
+    //      tetap dibuang agar konsisten dengan MAX_COOKIE_LEN di Rust & host.
+    {
+        const { calls, listeners } = makeEnv({
+            cookies: [{ name: "s", value: "é".repeat(20000) }],
+        });
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://a.test/utf8.zip",
+            pageUrl: "https://a.test/",
+        });
+        await sleep(30);
+        check("cookie UTF-8 multibyte > 32 KB byte dibuang",
+            calls.find((c) => c[0] === "native")[1],
+            { url: "https://a.test/utf8.zip", referer: "https://a.test/" });
+    }
+
+    // 12c. Referer dengan karakter kontrol dibuang oleh isHttpUrl().
+    {
+        const { calls, listeners } = makeEnv();
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://a.test/ctrl.zip",
+            pageUrl: "https://a.test/ok\r\nInjected: 1",
+        });
+        await sleep(30);
+        check("referer dengan CR/LF dibuang ekstensi",
+            calls.find((c) => c[0] === "native")[1],
+            { url: "https://a.test/ctrl.zip" });
+    }
+
+    // 12d. URL non-http(s) atau berisi CR/LF ditolak sendToDLM tanpa memanggil
+    //      cookies.getAll atau native host.
+    {
+        const { calls, listeners } = makeEnv();
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://a.test/bad\r\nInjected",
+            pageUrl: "https://a.test/",
+        });
+        await sleep(30);
+        check("URL dengan CR/LF ditolak tanpa kirim ke native host",
+            calls.filter((c) => c[0] === "native").length,
+            0);
+        check("URL dengan CR/LF tidak membaca cookie",
+            calls.filter((c) => c[0] === "cookies").length,
+            0);
+    }
+
     // 13. Pesan dlm-video dari panel (sender chrome-extension://): referer
     //     halaman dari payload dipertahankan, filename_hint + max_bandwidth ikut.
     {

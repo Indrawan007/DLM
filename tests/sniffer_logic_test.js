@@ -548,6 +548,11 @@ async function main() {
     check("MPD static", staticMpd.type, "static");
     check("MPD tanpa type dianggap static", summarizeMpd("<MPD></MPD>").type, "static");
     check("bukan MPD", summarizeMpd("#EXTM3U\n").valid, false);
+    check(
+        "atribut MPD terikat batas spasi (fooType tidak menipu type)",
+        summarizeMpd('<MPD fooType="dynamic" mediaPresentationDuration="PT10S"></MPD>').type,
+        "static"
+    );
     checkTrue("bukan MPD punya pesan kesalahan", summarizeMpd("x").error !== null);
 
     check("PT1H2M3.5S", parseIsoDuration("PT1H2M3.5S"), 3723.5);
@@ -596,6 +601,7 @@ async function main() {
         check("tabId -1 diabaikan", tabs.size, 0);
 
         harness.respond(response({ initiator: "chrome-extension://abcdefghijklmnop/popup.html" }));
+        harness.respond(response({ initiator: "moz-extension://1234-5678/popup.html" }));
         check("initiator dari ekstensi diabaikan", tabs.size, 0);
 
         harness.respond(response({ url: "data:video/mp4;base64,AAAA" }));

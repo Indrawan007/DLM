@@ -390,6 +390,18 @@ const MAX_SEGMENT_ATTEMPTS: u32 = 6;
 /// di-`flush` sebelum jeda, retry, atau rename.
 const WRITE_BUF_SIZE: usize = 256 * 1024;
 
+/// Batas atas buffer tulis adaptif `pwrite` per worker pada koneksi cepat.
+const MAX_WRITE_BUF_SIZE: usize = 2 * 1024 * 1024;
+
+/// Ambang waktu pengisian buffer untuk menaikkan/menurunkan ukuran buffer adaptif.
+const FAST_BUF_FILL_THRESHOLD: Duration = Duration::from_millis(100);
+const SLOW_BUF_FILL_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// Buffer tulis lebih besar untuk jalur single-stream pada berkas >= 4 MiB
+/// (hanya satu file handle sehingga hemat RAM sambil memangkas syscall 4×).
+const SINGLE_STREAM_LARGE_BUF_SIZE: usize = 1024 * 1024;
+const SINGLE_STREAM_LARGE_THRESHOLD: u64 = 4 * 1024 * 1024;
+
 /// Interval minimum pembaruan event `ChunkProgress` ke TUI per koneksi.
 ///
 /// Mengirim event pada setiap paket TCP membanjiri channel `mpsc` dan membuat
@@ -696,6 +708,13 @@ impl Downloader {
                         head_info.url = get_info.url;
                     }
                     return Ok(head_info);
+                }
+                Ok(resp) if is_retryable_status(resp.status()) && attempt < 3 => {
+                    let wait = retry_after_header(&resp)
+                        .map(|d| d.min(Duration::from_secs(5)))
+                        .unwrap_or_else(|| Duration::from_secs(attempt));
+                    drop(resp);
+                    tokio::time::sleep(wait).await;
                 }
                 Ok(_) => {
                     return self
@@ -1075,8 +1094,18 @@ impl Downloader {
         let mut existing = file_size(part_path).await;
 
         if info.total_size > 0 && existing == info.total_size {
+            if let Ok(mut file) = File::open(part_path).await {
+                let _ = sync_file(&mut file).await;
+            }
             tokio::fs::rename(part_path, output_path).await?;
             sync_dir(output_path).await;
+            tx.send(DownloadEvent::ChunkProgress {
+                task_id: task_id.to_string(),
+                chunk_index: 0,
+                downloaded: existing,
+            })
+            .await
+            .ok();
             tx.send(DownloadEvent::Completed {
                 task_id: task_id.to_string(),
             })
@@ -1194,7 +1223,12 @@ impl Downloader {
         } else {
             File::create(part_path).await?
         };
-        let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, file);
+        let buf_cap = if info.total_size >= SINGLE_STREAM_LARGE_THRESHOLD {
+            SINGLE_STREAM_LARGE_BUF_SIZE
+        } else {
+            WRITE_BUF_SIZE
+        };
+        let mut writer = BufWriter::with_capacity(buf_cap, file);
 
         let mut stream = resp.bytes_stream();
         let mut downloaded = resume_from;
@@ -2093,6 +2127,8 @@ impl Downloader {
             output_path: output_path.to_path_buf(),
             total_size,
             offset_file: Arc::clone(&offset_file),
+            persist_epoch: Instant::now(),
+            last_persist_ms: Arc::new(AtomicU64::new(0)),
         };
         if resumed {
             emit_bucket_progress(&shared, true).await;
@@ -2169,6 +2205,9 @@ impl Downloader {
         {
             anyhow::bail!("Unduhan belum lengkap sebelum finalisasi — rename dibatalkan");
         }
+        // Lepas seluruh referensi `offset_file` di `shared` sebelum finalisasi
+        // supaya fd benar-benar tertutup sesudah `sync_all()` dan sebelum `rename`.
+        drop(shared);
         tx.send(DownloadEvent::Merging {
             task_id: task_id.to_string(),
         })
@@ -2386,9 +2425,25 @@ impl WorkCoordinator {
         Some((info, true))
     }
 
-    fn segment_bounds(&self, part_id: usize) -> Option<(u64, u64, u64, u64)> {
-        let seg = self.segments.iter().find(|s| s.part_id == part_id)?;
-        Some((seg.start, seg.end, seg.len(), seg.flushed))
+    /// Cari indeks `Vec` dan batas segmen sekali saat attempt dimulai.
+    ///
+    /// `self.segments` bersifat append-only (tidak pernah menghapus atau
+    /// mengurut ulang elemen), sehingga indeks `Vec` stabil sepanjang unduhan
+    /// dan seluruh operasi hot-path berjalan `O(1)`.
+    fn segment_lookup(&self, part_id: usize) -> Option<(usize, u64, u64, u64, u64)> {
+        let (idx, seg) = self
+            .segments
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.part_id == part_id)?;
+        Some((idx, seg.start, seg.end, seg.len(), seg.flushed))
+    }
+
+    fn segment_len_at(&self, seg_idx: usize) -> u64 {
+        self.segments
+            .get(seg_idx)
+            .map(DynamicSegment::len)
+            .unwrap_or(0)
     }
 
     fn segment_flushed(&self, part_id: usize) -> u64 {
@@ -2399,8 +2454,31 @@ impl WorkCoordinator {
             .unwrap_or(0)
     }
 
+    /// Klaim byte yang baru diterima DAN hitung pembaruan progress TUI dalam
+    /// satu akuisisi mutex. Saat belum melewati `PROGRESS_INTERVAL`, `Vec`
+    /// yang dikembalikan kosong (tanpa alokasi heap).
+    fn claim_bytes_and_progress_at(
+        &mut self,
+        seg_idx: usize,
+        available: u64,
+    ) -> (u64, bool, Vec<(usize, u64)>) {
+        let Some(seg) = self.segments.get_mut(seg_idx) else {
+            return (0, true, Vec::new());
+        };
+        let remaining = seg.remaining();
+        let take = available.min(remaining);
+        seg.claimed = seg.claimed.saturating_add(take);
+        let finished = seg.claimed >= seg.len();
+        let updates = self.changed_buckets(false);
+        (take, finished, updates)
+    }
+
+    #[cfg(test)]
     fn claim_bytes(&mut self, part_id: usize, available: u64) -> (u64, bool) {
-        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+        let Some(seg_idx) = self.segments.iter().position(|s| s.part_id == part_id) else {
+            return (0, true);
+        };
+        let Some(seg) = self.segments.get_mut(seg_idx) else {
             return (0, true);
         };
         let remaining = seg.remaining();
@@ -2410,8 +2488,8 @@ impl WorkCoordinator {
         (take, finished)
     }
 
-    fn set_flushed(&mut self, part_id: usize, flushed: u64) -> (u64, u64) {
-        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+    fn set_flushed_at(&mut self, seg_idx: usize, flushed: u64) -> (u64, u64) {
+        let Some(seg) = self.segments.get_mut(seg_idx) else {
             return (0, 0);
         };
         let len = seg.len();
@@ -2424,8 +2502,8 @@ impl WorkCoordinator {
         (seg.end, len)
     }
 
-    fn rollback_claimed_to_flushed(&mut self, part_id: usize) -> (u64, u64) {
-        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+    fn rollback_claimed_to_flushed_at(&mut self, seg_idx: usize) -> (u64, u64) {
+        let Some(seg) = self.segments.get_mut(seg_idx) else {
             return (0, 0);
         };
         let len = seg.len();
@@ -2433,13 +2511,27 @@ impl WorkCoordinator {
         (seg.flushed, len)
     }
 
-    fn mark_done(&mut self, part_id: usize) {
-        if let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) {
+    fn rollback_claimed_to_flushed(&mut self, part_id: usize) -> (u64, u64) {
+        let Some(seg_idx) = self.segments.iter().position(|s| s.part_id == part_id) else {
+            return (0, 0);
+        };
+        self.rollback_claimed_to_flushed_at(seg_idx)
+    }
+
+    fn mark_done_at(&mut self, seg_idx: usize) {
+        if let Some(seg) = self.segments.get_mut(seg_idx) {
             let len = seg.len();
             seg.claimed = len;
             seg.flushed = len;
             seg.state = SegState::Done;
             self.state_dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_done(&mut self, part_id: usize) {
+        if let Some(seg_idx) = self.segments.iter().position(|s| s.part_id == part_id) {
+            self.mark_done_at(seg_idx);
         }
     }
 
@@ -2475,22 +2567,12 @@ impl WorkCoordinator {
             return Vec::new();
         }
         self.last_report = Instant::now();
-        let mut totals = vec![0u64; self.buckets.len()];
-        for seg in &self.segments {
-            if seg.claimed == 0 {
-                continue;
-            }
-            let d_start = seg.start;
-            let d_end_excl = seg.start.saturating_add(seg.claimed);
-            for (i, bucket) in self.buckets.iter().enumerate() {
-                let b_end_excl = bucket.start.saturating_add(bucket.size);
-                let lo = d_start.max(bucket.start);
-                let hi = d_end_excl.min(b_end_excl);
-                if hi > lo {
-                    totals[i] = totals[i].saturating_add(hi - lo);
-                }
-            }
-        }
+        let intervals = self
+            .segments
+            .iter()
+            .filter(|seg| seg.claimed > 0)
+            .map(|seg| (seg.start, seg.claimed));
+        let totals = project_intervals_to_buckets(&self.buckets, intervals);
         let mut updates = Vec::new();
         for (i, total) in totals.into_iter().enumerate() {
             if force || self.last_sent[i] != total {
@@ -2511,6 +2593,76 @@ impl WorkCoordinator {
         list.sort_by_key(|c| c.start);
         list
     }
+}
+
+fn project_intervals_to_buckets(
+    buckets: &[ChunkInfo],
+    intervals: impl IntoIterator<Item = (u64, u64)>,
+) -> Vec<u64> {
+    let mut totals = vec![0u64; buckets.len()];
+    for (start, len) in intervals {
+        if len == 0 {
+            continue;
+        }
+        let end_excl = start.saturating_add(len);
+        for (i, bucket) in buckets.iter().enumerate() {
+            let b_end_excl = bucket.start.saturating_add(bucket.size);
+            let lo = start.max(bucket.start);
+            let hi = end_excl.min(b_end_excl);
+            if hi > lo {
+                totals[i] = totals[i].saturating_add(hi - lo);
+            }
+        }
+    }
+    totals
+}
+
+/// Baca progres awal per bucket dari sidecar `dlm-pwrite-v1` (jika berkas
+/// `.dlm-part` utuh), atau jatuh kembali ke ukuran berkas `.part.N` lama.
+///
+/// Dipakai handler `DownloadEvent::Started` di `app.rs` agar resume/retry
+/// unduhan `pwrite` tidak pernah sempat mereset tampilan progress bar ke 0%.
+pub fn seed_chunk_progress_sync(
+    output_path: &Path,
+    total_size: u64,
+    num_chunks: usize,
+) -> Vec<u64> {
+    let count = num_chunks.max(1);
+    if total_size > 0 {
+        let part_len = std::fs::metadata(unified_part_path(output_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if part_len == total_size {
+            if let Ok(text) = std::fs::read_to_string(chunk_layout_path(output_path)) {
+                if let Some(saved) = parse_pwrite_layout(&text, total_size) {
+                    let buckets = chunk_plan(total_size, count);
+                    let intervals = saved
+                        .into_iter()
+                        .filter(|s| s.flushed > 0)
+                        .map(|s| (s.start, s.flushed));
+                    return project_intervals_to_buckets(&buckets, intervals);
+                }
+            }
+        }
+    }
+    let sizes: Vec<u64> = if total_size > 0 {
+        chunk_plan(total_size, count)
+            .into_iter()
+            .map(|c| c.size)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (0..count)
+        .map(|i| {
+            let on_disk = part_file_size_sync(output_path, i);
+            if total_size == 0 {
+                on_disk
+            } else {
+                on_disk.min(*sizes.get(i).unwrap_or(&0))
+            }
+        })
+        .collect()
 }
 
 /// Path berkas unduhan sementara tunggal untuk penulisan offset langsung (`pwrite`).
@@ -2679,6 +2831,15 @@ async fn load_pwrite_layout(output_path: &Path, total_size: u64) -> Option<Vec<S
 }
 
 async fn persist_layout(shared: &ChunkShared, force: bool) {
+    if !force {
+        let last_ms = shared.last_persist_ms.load(Ordering::Relaxed);
+        if last_ms != 0 {
+            let now_ms = shared.persist_epoch.elapsed().as_millis() as u64 + 1;
+            if now_ms.saturating_sub(last_ms) < STATE_PERSIST_INTERVAL.as_millis() as u64 {
+                return;
+            }
+        }
+    }
     let _guard = shared.layout_lock.lock().await;
     let snapshot = {
         let mut coord = shared.coordinator.lock().await;
@@ -2695,6 +2856,9 @@ async fn persist_layout(shared: &ChunkShared, force: bool) {
     if let Err(err) = save_pwrite_layout(&shared.output_path, shared.total_size, &snapshot).await {
         shared.coordinator.lock().await.state_dirty = true;
         crate::diag::log(format!("⚠ Gagal menyimpan state chunk: {err}"));
+    } else {
+        let saved_ms = shared.persist_epoch.elapsed().as_millis() as u64 + 1;
+        shared.last_persist_ms.store(saved_ms, Ordering::Relaxed);
     }
 }
 
@@ -2801,9 +2965,22 @@ async fn finalize_pwrite_file(
 /// Migrasikan sisa unduhan multi-chunk format lama (`.part.N` dari v0.21.0 atau
 /// lebih awal) ke satu berkas `.dlm-part` + sidecar `dlm-pwrite-v1` sekali saja.
 async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, num_chunks: usize) {
+    let oversized = migrate_legacy_parts_with_report(output_path, total_size, num_chunks).await;
+    for (idx, src_len, max_size) in oversized {
+        crate::diag::log(format!(
+            "⚠ Migrasi .part.{idx} ({src_len} B) melebihi batas chunk ({max_size} B), dilewati"
+        ));
+    }
+}
+
+async fn migrate_legacy_parts_with_report(
+    output_path: &Path,
+    total_size: u64,
+    num_chunks: usize,
+) -> Vec<(usize, u64, u64)> {
     let part_path = unified_part_path(output_path);
-    if part_path.exists() || total_size == 0 || !part_file_path(output_path, 0).exists() {
-        return;
+    if part_path.exists() || total_size == 0 {
+        return Vec::new();
     }
     let layout_text = tokio::fs::read_to_string(chunk_layout_path(output_path))
         .await
@@ -2812,12 +2989,21 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
         .as_deref()
         .and_then(|text| parse_legacy_chunk_layout(text, total_size))
         .unwrap_or_else(|| chunk_plan(total_size, num_chunks));
+    // Cek SEMUA indeks legacy, bukan hanya `.part.0`: chunk 0 bisa gagal
+    // sebelum berkasnya dibuat sementara chunk 1..N sudah menyimpan ratusan MB.
+    let has_any_legacy = legacy_chunks
+        .iter()
+        .any(|c| part_file_path(output_path, c.index).exists());
+    if !has_any_legacy {
+        return Vec::new();
+    }
 
     let out_owned = output_path.to_path_buf();
     let chunks_owned = legacy_chunks.clone();
-    let migrated = tokio::task::spawn_blocking(move || -> Result<Vec<SavedSegment>> {
+    type MigrationResult = (Vec<SavedSegment>, Vec<(usize, u64, u64)>);
+    let migrated = tokio::task::spawn_blocking(move || -> Result<MigrationResult> {
         let migrate_tmp = unified_part_migrate_path(&out_owned);
-        let result = (|| -> Result<Vec<SavedSegment>> {
+        let result = (|| -> Result<MigrationResult> {
             let dest = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2826,13 +3012,16 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
                 .open(&migrate_tmp)?;
             dest.set_len(total_size)?;
             let mut saved = Vec::with_capacity(chunks_owned.len());
+            let mut oversized = Vec::new();
             let mut copy_buf = vec![0u8; 256 * 1024];
             for chunk in &chunks_owned {
                 let p = part_file_path(&out_owned, chunk.index);
                 let mut flushed = 0u64;
                 if let Ok(mut src) = std::fs::File::open(&p) {
                     let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
-                    if src_len > 0 && src_len <= chunk.size {
+                    if src_len > chunk.size {
+                        oversized.push((chunk.index, src_len, chunk.size));
+                    } else if src_len > 0 {
                         let mut offset = chunk.start;
                         loop {
                             let n = std::io::Read::read(&mut src, &mut copy_buf)?;
@@ -2856,7 +3045,7 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
             drop(dest);
             std::fs::rename(&migrate_tmp, unified_part_path(&out_owned))?;
             sync_dir_blocking(&out_owned);
-            Ok(saved)
+            Ok((saved, oversized))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&migrate_tmp);
@@ -2866,31 +3055,56 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
     .await;
 
     match migrated {
-        Ok(Ok(saved)) => {
-            if save_pwrite_layout(output_path, total_size, &saved)
-                .await
-                .is_ok()
-            {
-                for chunk in &legacy_chunks {
-                    let _ = tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
+        Ok(Ok((saved, oversized))) => {
+            match save_pwrite_layout(output_path, total_size, &saved).await {
+                Ok(()) => {
+                    for chunk in &legacy_chunks {
+                        let _ =
+                            tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
+                    }
+                    crate::diag::log(format!(
+                        "↻ Migrasi {} berkas .part.N lama ke pwrite tunggal selesai",
+                        legacy_chunks.len()
+                    ));
                 }
-                crate::diag::log(format!(
-                    "↻ Migrasi {} berkas .part.N lama ke pwrite tunggal selesai",
-                    legacy_chunks.len()
-                ));
+                Err(err) => {
+                    // Hapus `.dlm-part` hasil migrasi agar percobaan berikutnya bisa
+                    // mengulang migrasi dari `.part.N` yang masih utuh.
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    crate::diag::log(format!("⚠ Gagal menulis state migrasi .part.N: {err}"));
+                }
             }
+            oversized
         }
         Ok(Err(err)) => {
             crate::diag::log(format!("⚠ Migrasi .part.N lama gagal: {err}"));
+            Vec::new()
         }
         Err(err) => {
             crate::diag::log(format!("⚠ Task migrasi .part.N lama gagal: {err}"));
+            Vec::new()
         }
     }
 }
 
-async fn emit_bucket_progress(shared: &ChunkShared, force: bool) {
-    let updates = shared.coordinator.lock().await.changed_buckets(force);
+/// Hitung ukuran target buffer tulis `pwrite` berikutnya secara adaptif.
+///
+/// Koneksi cepat yang memenuhi buffer <= 100 ms menggandakan target hingga
+/// `MAX_WRITE_BUF_SIZE` (2 MiB) untuk memangkas dispatch `spawn_blocking` dan
+/// syscall `pwrite`. Koneksi lambat (>= 500 ms) menurunkan kembali ke 256 KiB.
+fn next_write_buf_target(current: usize, fill_elapsed: Duration) -> usize {
+    if fill_elapsed <= FAST_BUF_FILL_THRESHOLD {
+        current
+            .saturating_mul(2)
+            .clamp(WRITE_BUF_SIZE, MAX_WRITE_BUF_SIZE)
+    } else if fill_elapsed >= SLOW_BUF_FILL_THRESHOLD {
+        (current / 2).clamp(WRITE_BUF_SIZE, MAX_WRITE_BUF_SIZE)
+    } else {
+        current.clamp(WRITE_BUF_SIZE, MAX_WRITE_BUF_SIZE)
+    }
+}
+
+async fn emit_bucket_updates(shared: &ChunkShared, updates: Vec<(usize, u64)>, force: bool) {
     for (chunk_index, downloaded) in updates {
         let event = DownloadEvent::ChunkProgress {
             task_id: shared.task_id.clone(),
@@ -2902,6 +3116,13 @@ async fn emit_bucket_progress(shared: &ChunkShared, force: bool) {
         } else {
             let _ = shared.tx.try_send(event);
         }
+    }
+}
+
+async fn emit_bucket_progress(shared: &ChunkShared, force: bool) {
+    let updates = shared.coordinator.lock().await.changed_buckets(force);
+    if !updates.is_empty() {
+        emit_bucket_updates(shared, updates, force).await;
     }
 }
 
@@ -3111,7 +3332,9 @@ fn with_context_headers(
     headers: RequestHeaders<'_>,
 ) -> reqwest::RequestBuilder {
     let request = match headers.referer {
-        Some(value) if !value.trim().is_empty() => request.header("Referer", value),
+        Some(value) if !value.trim().is_empty() && !value.chars().any(char::is_control) => {
+            request.header("Referer", value)
+        }
         _ => request,
     };
     let request = match headers.user_agent {
@@ -3149,6 +3372,8 @@ struct ChunkShared {
     output_path: PathBuf,
     total_size: u64,
     offset_file: Arc<std::fs::File>,
+    persist_epoch: Instant,
+    last_persist_ms: Arc<AtomicU64>,
 }
 
 /// Unduh satu chunk sampai utuh dengan penulisan offset langsung (`pwrite`)
@@ -3213,35 +3438,98 @@ async fn download_one_chunk(
     }
 }
 
-async fn flush_chunk_buf(
-    shared: &ChunkShared,
-    part_id: usize,
+type PendingPwrite = tokio::task::JoinHandle<Result<(usize, Vec<u8>)>>;
+
+/// Pipa double-buffer per worker untuk tumpang-tindih baca jaringan dan
+/// `pwrite` disk (maksimal satu penulisan latar belakang per worker).
+///
+/// Offset `flushed` hanya naik setelah `JoinHandle` selesai menulis dengan
+/// sukses, dan `claimed` tetap di depan `flushed` sehingga work stealing
+/// tidak pernah membelah offset yang sedang ditulis.
+struct PwritePipe {
     start: u64,
-    flushed: &mut u64,
+    seg_idx: usize,
+    flushed: u64,
     buf: Vec<u8>,
-    force_persist: bool,
-) -> Result<(u64, Vec<u8>)> {
-    if buf.is_empty() {
-        let len = shared
+    spare: Vec<u8>,
+    pending: Option<PendingPwrite>,
+    buf_target: usize,
+    fill_start: Instant,
+}
+
+impl PwritePipe {
+    fn new(start: u64, seg_idx: usize, existing: u64) -> Self {
+        Self {
+            start,
+            seg_idx,
+            flushed: existing,
+            buf: Vec::with_capacity(WRITE_BUF_SIZE),
+            spare: Vec::new(),
+            pending: None,
+            buf_target: WRITE_BUF_SIZE,
+            fill_start: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, slice: &[u8]) {
+        self.buf.extend_from_slice(slice);
+    }
+
+    async fn drain_pending(&mut self, shared: &ChunkShared, force_persist: bool) -> Result<u64> {
+        let Some(handle) = self.pending.take() else {
+            if force_persist {
+                persist_layout(shared, true).await;
+            }
+            return Ok(shared.coordinator.lock().await.segment_len_at(self.seg_idx));
+        };
+        let (written, reused) = handle.await.context("Task penulisan offset gagal")??;
+        self.flushed = self.flushed.saturating_add(written as u64);
+        self.spare = reused;
+        let (_, current_len) = shared
             .coordinator
             .lock()
             .await
-            .segment_bounds(part_id)
-            .map(|b| b.2)
-            .unwrap_or(0);
-        return Ok((len, buf));
+            .set_flushed_at(self.seg_idx, self.flushed);
+        persist_layout(shared, force_persist).await;
+        Ok(current_len)
     }
-    let write_offset = start.saturating_add(*flushed);
-    let (written, reused) =
-        pwrite_chunk_buf(Arc::clone(&shared.offset_file), write_offset, buf).await?;
-    *flushed = flushed.saturating_add(written as u64);
-    let (_, current_len) = shared
-        .coordinator
-        .lock()
-        .await
-        .set_flushed(part_id, *flushed);
-    persist_layout(shared, force_persist).await;
-    Ok((current_len, reused))
+
+    async fn submit_if_full(&mut self, shared: &ChunkShared) -> Result<()> {
+        if self.buf.len() < self.buf_target {
+            return Ok(());
+        }
+        self.drain_pending(shared, false).await?;
+        self.buf_target = next_write_buf_target(self.buf_target, self.fill_start.elapsed());
+        self.fill_start = Instant::now();
+        let to_write = std::mem::replace(&mut self.buf, std::mem::take(&mut self.spare));
+        if self.buf.capacity() < self.buf_target {
+            self.buf.reserve(self.buf_target);
+        }
+        let write_offset = self.start.saturating_add(self.flushed);
+        let file = Arc::clone(&shared.offset_file);
+        self.pending = Some(tokio::spawn(pwrite_chunk_buf(file, write_offset, to_write)));
+        Ok(())
+    }
+
+    async fn flush_all(&mut self, shared: &ChunkShared, force_persist: bool) -> Result<u64> {
+        if self.buf.is_empty() {
+            return self.drain_pending(shared, force_persist).await;
+        }
+        let _ = self.drain_pending(shared, false).await?;
+        let to_write = std::mem::take(&mut self.buf);
+        let write_offset = self.start.saturating_add(self.flushed);
+        let (written, reused) =
+            pwrite_chunk_buf(Arc::clone(&shared.offset_file), write_offset, to_write).await?;
+        self.flushed = self.flushed.saturating_add(written as u64);
+        self.buf = reused;
+        let (_, current_len) = shared
+            .coordinator
+            .lock()
+            .await
+            .set_flushed_at(self.seg_idx, self.flushed);
+        persist_layout(shared, force_persist).await;
+        Ok(current_len)
+    }
 }
 
 async fn download_one_chunk_attempt(
@@ -3259,9 +3547,9 @@ async fn download_one_chunk_attempt(
         ..
     } = shared;
 
-    let (start, end, _seg_size, existing) = {
+    let (seg_idx, start, end, _seg_size, existing) = {
         let coord = shared.coordinator.lock().await;
-        let Some(bounds) = coord.segment_bounds(part_id) else {
+        let Some(bounds) = coord.segment_lookup(part_id) else {
             return Ok(());
         };
         bounds
@@ -3269,7 +3557,7 @@ async fn download_one_chunk_attempt(
     let actual_start = start.saturating_add(existing);
 
     if actual_start > end {
-        shared.coordinator.lock().await.mark_done(part_id);
+        shared.coordinator.lock().await.mark_done_at(seg_idx);
         persist_layout(shared, true).await;
         emit_bucket_progress(shared, true).await;
         return Ok(());
@@ -3319,19 +3607,18 @@ async fn download_one_chunk_attempt(
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
-    let mut flushed = existing;
-    let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_SIZE);
+    let mut pipe = PwritePipe::new(start, seg_idx, existing);
 
     loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let _ = flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await?;
+                let _ = pipe.flush_all(shared, true).await?;
                 shared
                     .coordinator
                     .lock()
                     .await
-                    .rollback_claimed_to_flushed(part_id);
+                    .rollback_claimed_to_flushed_at(seg_idx);
                 emit_bucket_progress(shared, true).await;
                 return Ok(());
             }
@@ -3344,23 +3631,21 @@ async fn download_one_chunk_attempt(
         let data = match data_result {
             Ok(bytes) => bytes,
             Err(err) => {
-                // Flush byte yang sudah diterima ke `.dlm-part` sebelum kembali
-                // supaya retry berikutnya langsung menyambung tanpa mengulang.
-                if let Err(io_err) =
-                    flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await
-                {
+                // Tuntaskan tulis latar belakang & flush buffer aktif sebelum
+                // kembali supaya retry langsung menyambung tanpa mengulang.
+                if let Err(io_err) = pipe.flush_all(shared, true).await {
                     shared
                         .coordinator
                         .lock()
                         .await
-                        .rollback_claimed_to_flushed(part_id);
+                        .rollback_claimed_to_flushed_at(seg_idx);
                     return Err(io_err);
                 }
                 shared
                     .coordinator
                     .lock()
                     .await
-                    .rollback_claimed_to_flushed(part_id);
+                    .rollback_claimed_to_flushed_at(seg_idx);
                 return Err(
                     anyhow::Error::new(err).context(format!("Chunk {part_id} stream terputus"))
                 );
@@ -3369,28 +3654,25 @@ async fn download_one_chunk_attempt(
         if data.is_empty() {
             continue;
         }
-        let (take, finished) = {
+        let (take, finished, updates) = {
             let mut coord = shared.coordinator.lock().await;
-            coord.claim_bytes(part_id, data.len() as u64)
+            coord.claim_bytes_and_progress_at(seg_idx, data.len() as u64)
         };
         if take == 0 {
             break;
         }
-        let slice = &data[..take as usize];
-        buf.extend_from_slice(slice);
+        pipe.push(&data[..take as usize]);
         downloaded = downloaded.saturating_add(take);
 
-        if buf.len() >= WRITE_BUF_SIZE || finished {
-            match flush_chunk_buf(shared, part_id, start, &mut flushed, buf, false).await {
-                Ok((_, reused)) => buf = reused,
-                Err(err) => {
-                    shared
-                        .coordinator
-                        .lock()
-                        .await
-                        .rollback_claimed_to_flushed(part_id);
-                    return Err(err);
-                }
+        if !finished {
+            let submit = pipe.submit_if_full(shared).await;
+            if let Err(err) = submit {
+                shared
+                    .coordinator
+                    .lock()
+                    .await
+                    .rollback_claimed_to_flushed_at(seg_idx);
+                return Err(err);
             }
         }
 
@@ -3399,12 +3681,12 @@ async fn download_one_chunk_attempt(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await?;
+                    let _ = pipe.flush_all(shared, true).await?;
                     shared
                         .coordinator
                         .lock()
                         .await
-                        .rollback_claimed_to_flushed(part_id);
+                        .rollback_claimed_to_flushed_at(seg_idx);
                     emit_bucket_progress(shared, true).await;
                     return Ok(());
                 }
@@ -3412,7 +3694,9 @@ async fn download_one_chunk_attempt(
             }
         }
 
-        emit_bucket_progress(shared, false).await;
+        if !updates.is_empty() {
+            emit_bucket_updates(shared, updates, false).await;
+        }
 
         if finished {
             // Batas segmen sudah tercapai (termasuk bila dipotong work stealing):
@@ -3421,34 +3705,34 @@ async fn download_one_chunk_attempt(
         }
     }
 
-    let current_len = match flush_chunk_buf(shared, part_id, start, &mut flushed, buf, false).await
-    {
-        Ok((len, _)) => len,
+    let current_len = match pipe.flush_all(shared, false).await {
+        Ok(len) => len,
         Err(err) => {
             shared
                 .coordinator
                 .lock()
                 .await
-                .rollback_claimed_to_flushed(part_id);
+                .rollback_claimed_to_flushed_at(seg_idx);
             return Err(err);
         }
     };
 
     // Periksa terhadap panjang segmen TERKINI di koordinator (bisa lebih kecil
     // bila bagian ekornya sudah dicuri worker lain).
-    if flushed != current_len || downloaded != current_len {
+    if pipe.flushed != current_len || downloaded != current_len {
         shared
             .coordinator
             .lock()
             .await
-            .rollback_claimed_to_flushed(part_id);
+            .rollback_claimed_to_flushed_at(seg_idx);
         persist_layout(shared, true).await;
         emit_bucket_progress(shared, true).await;
         return Err(transient(format!(
-            "Chunk {part_id} tidak lengkap: {flushed} dari {current_len} byte"
+            "Chunk {part_id} tidak lengkap: {} dari {current_len} byte",
+            pipe.flushed
         )));
     }
-    shared.coordinator.lock().await.mark_done(part_id);
+    shared.coordinator.lock().await.mark_done_at(seg_idx);
     persist_layout(shared, false).await;
     emit_bucket_progress(shared, true).await;
     Ok(())
@@ -3733,7 +4017,7 @@ fn segment_part_path(destination: &Path) -> PathBuf {
 /// Keduanya diputar VLC/mpv tanpa `ffmpeg` — itulah alasan jalur native ini
 /// dipilih (Opsi B di `docs/rencana-fitur-download-video.md`).
 ///
-/// Pola keamanannya mengikuti `merge_chunks`: verifikasi dulu, gabung ke
+/// Pola keamanannya mengikuti `finalize_pwrite_file`: verifikasi dulu, gabung ke
 /// berkas sementara, rename di akhir, dan baru hapus direktori kerja setelah
 /// berkas final utuh. Kalau gagal di tengah, segmen-segmen masih ada di disk
 /// dan retry melanjutkan tanpa mengunduh ulang.
@@ -7337,5 +7621,273 @@ s0.ts
         assert_eq!(captured[1].0, browser_ua);
         assert_eq!(captured[1].1, super::CDN_ACCEPT_HEADER);
         assert_eq!(captured[1].2, super::CDN_ACCEPT_LANGUAGE_HEADER);
+    }
+
+    #[test]
+    fn adaptive_write_buf_scales_up_on_fast_fill_and_down_on_slow_fill() {
+        use std::time::Duration;
+        let base = super::WRITE_BUF_SIZE;
+        let cap = super::MAX_WRITE_BUF_SIZE;
+        assert_eq!(
+            super::next_write_buf_target(base, Duration::from_millis(20)),
+            base * 2
+        );
+        assert_eq!(
+            super::next_write_buf_target(cap, Duration::from_millis(10)),
+            cap
+        );
+        assert_eq!(
+            super::next_write_buf_target(base * 4, Duration::from_millis(600)),
+            base * 2
+        );
+        assert_eq!(
+            super::next_write_buf_target(base, Duration::from_millis(900)),
+            base
+        );
+        assert_eq!(
+            super::next_write_buf_target(base * 2, Duration::from_millis(250)),
+            base * 2
+        );
+    }
+
+    #[test]
+    fn fused_claim_bytes_and_progress_projects_and_throttles() {
+        use std::time::Instant;
+        let chunks = super::chunk_plan(1_000, 2);
+        let mut coord = super::WorkCoordinator::new(chunks, 1_000, 2, 100, 8);
+        let (idx0, _, _, _, _) = coord.segment_lookup(0).unwrap();
+        let (idx1, _, _, _, _) = coord.segment_lookup(1).unwrap();
+        // Baru dibuat: belum melewati PROGRESS_INTERVAL sehingga updates kosong.
+        let (take, finished, updates) = coord.claim_bytes_and_progress_at(idx0, 200);
+        assert_eq!((take, finished), (200, false));
+        assert!(updates.is_empty());
+
+        // Simulasikan interval sudah lewat agar snapshot bucket langsung keluar.
+        coord.last_report = Instant::now() - super::PROGRESS_INTERVAL;
+        let (take, finished, updates) = coord.claim_bytes_and_progress_at(idx1, 500);
+        assert_eq!((take, finished), (500, true));
+        assert_eq!(updates, vec![(0, 200), (1, 500)]);
+
+        // Panggilan berikutnya segera kembali kosong tanpa alokasi.
+        let (_, _, updates_next) = coord.claim_bytes_and_progress_at(idx0, 50);
+        assert!(updates_next.is_empty());
+    }
+
+    #[tokio::test]
+    async fn double_buffered_pwrite_round_trips_large_multi_chunk_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: usize = 3 * 1024 * 1024 + 12345;
+        let payload: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(
+            (0..TOTAL)
+                .map(|i| ((i.wrapping_mul(37)) ^ (i >> 9)) as u8)
+                .collect(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/large.bin", listener.local_addr().unwrap());
+        let srv_payload = std::sync::Arc::clone(&payload);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let data = std::sync::Arc::clone(&srv_payload);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("Range") {
+                            Some(v.trim())
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((start, end)) = range_hdr.and_then(|h| byte_range_of(h, data.len()))
+                    else {
+                        return;
+                    };
+                    let slice = &data[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {start}-{end}/{}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let info = FileInfo {
+            url,
+            filename: "large.bin".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: TOTAL as u64,
+            accept_ranges: true,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            manifest: None,
+        };
+        let dir = work_dir_for_test("double-buf-pwrite");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+        result.expect("unduhan multi-chunk double-buffer harus berhasil");
+
+        let output = dir.join("large.bin");
+        assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        assert!(!super::unified_part_path(&output).exists());
+        assert!(!super::chunk_layout_path(&output).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_parts_even_when_part_zero_is_missing() {
+        let dir = work_dir_for_test("legacy-migrate-no-p0");
+        let output = dir.join("movie.bin");
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 241) as u8).collect();
+        // Hanya `.part.1` yang ada (mis. chunk 0 gagal sebelum membuat berkas).
+        std::fs::write(super::part_file_path(&output, 1), &payload[500..775]).unwrap();
+
+        super::migrate_legacy_parts_if_present(&output, 1_000, 2).await;
+
+        assert!(super::unified_part_path(&output).exists());
+        assert!(!super::part_file_path(&output, 1).exists());
+        let saved = super::load_pwrite_layout(&output, 1_000)
+            .await
+            .expect("state migrasi sah");
+        assert_eq!(saved[0].flushed, 0);
+        assert_eq!(saved[1].flushed, 275);
+        let raw = std::fs::read(super::unified_part_path(&output)).unwrap();
+        assert_eq!(&raw[500..775], &payload[500..775]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_chunk_progress_sync_reads_pwrite_sidecar_and_falls_back_to_legacy() {
+        let dir = work_dir_for_test("seed-progress");
+        let output = dir.join("data.bin");
+        let part = super::unified_part_path(&output);
+        let f = std::fs::File::create(&part).unwrap();
+        f.set_len(1_000).unwrap();
+        let saved = [
+            super::SavedSegment {
+                part_id: 0,
+                start: 0,
+                end: 299,
+                flushed: 250,
+            },
+            super::SavedSegment {
+                part_id: 2,
+                start: 300,
+                end: 499,
+                flushed: 100,
+            },
+            super::SavedSegment {
+                part_id: 1,
+                start: 500,
+                end: 999,
+                flushed: 400,
+            },
+        ];
+        std::fs::write(
+            super::chunk_layout_path(&output),
+            super::serialize_pwrite_layout(1_000, &saved),
+        )
+        .unwrap();
+        // Bucket 0 = 0..=499 (250 + 100 = 350), bucket 1 = 500..=999 (400).
+        assert_eq!(
+            super::seed_chunk_progress_sync(&output, 1_000, 2),
+            vec![350, 400]
+        );
+
+        // Tanpa `.dlm-part`, kembali membaca berkas `.part.N` lama.
+        std::fs::remove_file(&part).unwrap();
+        std::fs::write(super::part_file_path(&output, 0), vec![0u8; 120]).unwrap();
+        std::fs::write(super::part_file_path(&output, 1), vec![0u8; 80]).unwrap();
+        assert_eq!(
+            super::seed_chunk_progress_sync(&output, 1_000, 2),
+            vec![120, 80]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_headers_retries_transient_503_before_succeeding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                methods.push(first_line);
+                if i == 0 {
+                    let resp = concat!(
+                        "HTTP/1.1 503 Service Unavailable\r\n",
+                        "Retry-After: 1\r\n",
+                        "Content-Length: 0\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Length: 4096\r\n",
+                        "Accept-Ranges: bytes\r\n",
+                        "Content-Disposition: attachment; filename=\"ok.bin\"\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            methods
+        });
+
+        let dl =
+            super::Downloader::new(2, std::sync::Arc::new(RateLimiter::new(0)), "dlm-uji").unwrap();
+        let url = format!("http://{addr}/ok.bin");
+        let info = dl
+            .probe(&url, None, None, None, None, None)
+            .await
+            .expect("probe harus pulih dari 503 sementara di HEAD");
+        assert_eq!(info.filename, "ok.bin");
+        assert_eq!(info.total_size, 4096);
+        assert!(info.accept_ranges);
+
+        let methods = server.await.unwrap();
+        assert_eq!(methods.len(), 2);
+        assert!(methods[0].starts_with("HEAD "));
+        assert!(methods[1].starts_with("HEAD "));
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_parts_reports_and_skips_oversized_part() {
+        let dir = work_dir_for_test("legacy-migrate-oversized");
+        let output = dir.join("oversized.bin");
+        // Chunk 0 berukuran 500 B, jadi `.part.0` 600 B harus dilewati dan dilaporkan.
+        std::fs::write(super::part_file_path(&output, 0), vec![7u8; 600]).unwrap();
+        std::fs::write(super::part_file_path(&output, 1), vec![9u8; 100]).unwrap();
+
+        let oversized = super::migrate_legacy_parts_with_report(&output, 1_000, 2).await;
+
+        assert_eq!(oversized, vec![(0, 600, 500)]);
+        let saved = super::load_pwrite_layout(&output, 1_000)
+            .await
+            .expect("state migrasi sah");
+        assert_eq!(saved[0].flushed, 0);
+        assert_eq!(saved[1].flushed, 100);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

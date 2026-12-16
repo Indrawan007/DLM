@@ -149,7 +149,11 @@ function getSettings() {
 // ── Pembantu ────────────────────────────────────────────────────────────────
 
 function isHttpUrl(url) {
-    return typeof url === "string" && /^https?:\/\//i.test(url);
+    return (
+        typeof url === "string" &&
+        !/[\u0000-\u001f\u007f-\u009f]/.test(url) &&
+        /^https?:\/\//i.test(url)
+    );
 }
 
 function isSkippedScheme(url) {
@@ -191,8 +195,14 @@ function cookiesFor(url) {
                 // membuat server menolak dengan cara yang sulit dijelaskan,
                 // jadi kalau kepanjangan lebih baik tidak dikirim sama sekali.
                 // Panjangnya boleh disebut di log — isinya tidak.
-                if (header.length > MAX_COOKIE) {
-                    console.warn("DLM: cookie " + header.length + " byte, terlalu besar — tidak dikirim");
+                if (/[\u0000-\u001f\u007f-\u009f]/.test(header)) {
+                    console.warn("DLM: cookie memuat karakter kontrol — tidak dikirim");
+                    resolve("");
+                    return;
+                }
+                const cookieBytes = new TextEncoder().encode(header).length;
+                if (cookieBytes > MAX_COOKIE) {
+                    console.warn("DLM: cookie " + cookieBytes + " byte, terlalu besar — tidak dikirim");
                     resolve("");
                     return;
                 }
@@ -475,6 +485,10 @@ async function interceptDownload(item) {
 // ── Kirim manual (klik kanan, tombol overlay video, panel stream) ───────────
 
 async function sendToDLM(url, referer, filenameHint, maxBandwidth) {
+    if (!isHttpUrl(url)) {
+        notify("DLM", "URL tidak didukung atau tidak valid");
+        return;
+    }
     const message = { url: url };
     // pageUrl = halaman tempat link diklik. DLM meneruskannya sebagai header
     // Referer, karena banyak situs menolak request tanpa itu (hotlink
@@ -532,6 +546,9 @@ function notify(title, message) {
         iconUrl: chrome.runtime.getURL("icons/icon-96.png"),
         title: title,
         message: message
+    }, () => {
+        // Baca lastError supaya tidak muncul unchecked runtime error bila ikon/daemon gagal.
+        void chrome.runtime.lastError;
     });
 }
 

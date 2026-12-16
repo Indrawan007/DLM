@@ -80,10 +80,11 @@ async fn run_watcher(tx: &mpsc::Sender<String>, last_url: &mut String) -> Watche
         None => return WatcherExit::Ended(false),
     };
 
-    let mut reader = BufReader::new(stdout).lines();
+    const MAX_CLIPBOARD_LINE: usize = 8192 + 64;
+    let mut reader = BufReader::new(stdout);
     let mut delivered = false;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    while let Some(line) = read_bounded_line(&mut reader, MAX_CLIPBOARD_LINE).await {
         let trimmed = line.trim().to_string();
 
         // Filter: hanya URL http/https
@@ -107,4 +108,67 @@ async fn run_watcher(tx: &mpsc::Sender<String>, last_url: &mut String) -> Watche
 
     let _ = child.wait().await;
     WatcherExit::Ended(delivered)
+}
+
+/// Baca satu baris sampai batas `max_bytes`. Jika baris lebih panjang (mis.
+/// pengguna menyalin berkas teks/base64 raksasa), sisanya dikuras tanpa
+/// menumpuk di memori lalu dikembalikan sebagai string kosong agar dilewati.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = match reader.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let newline_pos = chunk.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map(|pos| pos + 1).unwrap_or(chunk.len());
+        if !oversized {
+            if buf.len().saturating_add(take) <= max_bytes {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    if buf.is_empty() && !oversized {
+        return None;
+    }
+    if oversized {
+        return Some(String::new());
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_bounded_line;
+    use std::io::Cursor;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn read_bounded_line_skips_oversized_and_keeps_following_url() {
+        let data = format!("{}\nhttps://ok.test/file\n", "x".repeat(200));
+        let mut reader = BufReader::new(Cursor::new(data.into_bytes()));
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await,
+            Some(String::new())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.as_deref(),
+            Some("https://ok.test/file\n")
+        );
+        assert_eq!(read_bounded_line(&mut reader, 64).await, None);
+    }
 }

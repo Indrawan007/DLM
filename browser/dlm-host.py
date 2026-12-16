@@ -142,8 +142,10 @@ def clean_referer(value):
     """
     if not isinstance(value, str):
         return None
+    if is_control_character(value):
+        return None
     value = value.strip()
-    if not value or len(value) > MAX_URL:
+    if not value or len(value.encode("utf-8")) > MAX_URL:
         return None
     if not value.startswith(("http://", "https://")):
         return None
@@ -173,7 +175,7 @@ def clean_cookie(value):
     if is_control_character(value):
         return None
     value = value.strip()
-    if not value or len(value) > MAX_COOKIE:
+    if not value or len(value.encode("utf-8")) > MAX_COOKIE:
         return None
     return value
 
@@ -370,7 +372,12 @@ def main():
         user_agent = clean_user_agent(message.get("user_agent")) if isinstance(message, dict) else None
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
-        if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
+        if (
+            not isinstance(url, str)
+            or is_control_character(url)
+            or len(url.encode("utf-8")) > MAX_URL
+            or not url.startswith(("http://", "https://"))
+        ):
             send_message({"status": "error", "msg": "url tidak valid"})
             continue
 

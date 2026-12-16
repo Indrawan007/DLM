@@ -184,6 +184,15 @@ function hostOf(url) {
     }
 }
 
+function isSiteBlocked(host, disabledSites) {
+    if (!host || !Array.isArray(disabledSites)) {
+        return false;
+    }
+    return disabledSites.some(
+        (site) => site !== "" && (host === site || host.endsWith("." + site))
+    );
+}
+
 // ── ambil data ─────────────────────────────────────────────────────────────
 
 function loadDirectVideo() {
@@ -343,7 +352,7 @@ function renderStreams() {
     // antaranya berarti "halaman ini memang tidak memutar apa pun". Semua
     // dijelaskan, supaya user tidak menyimpulkan bahwa fiturnya rusak.
     const notes = [];
-    const blocked = state.host !== "" && state.settings.disabledSites.indexOf(state.host) >= 0;
+    const blocked = isSiteBlocked(state.host, state.settings.disabledSites);
     if (!state.settings.enabled) {
         notes.push("Deteksi video dimatikan seluruhnya (enabled: false di preferensi).");
     } else if (blocked) {
@@ -700,7 +709,7 @@ function renderSettings() {
     if (!toggle) {
         return;
     }
-    const blocked = state.settings.disabledSites.indexOf(state.host) >= 0;
+    const blocked = isSiteBlocked(state.host, state.settings.disabledSites);
     toggle.checked = blocked;
     toggle.disabled = !state.host;
     toggle.onchange = () => toggleSite(toggle.checked);
@@ -836,7 +845,9 @@ function toggleSite(blocked) {
     if (!state.host) {
         return;
     }
-    const sites = state.settings.disabledSites.filter((site) => site !== state.host);
+    const sites = state.settings.disabledSites.filter(
+        (site) => !(site === state.host || state.host.endsWith("." + site))
+    );
     if (blocked) {
         sites.push(state.host);
     }

@@ -106,8 +106,10 @@ Keuntungan model ini:
 2. **Multi-chunk / Single-stream**: jika server mendukung Range dan ukuran
    mencukupi (`>= 256 KiB`), berkas dibagi `num_chunks` (1..=32) dan seluruh
    worker menulis langsung ke offset masing-masing pada satu berkas sementara
-   `<nama>.dlm-part` (`pwrite` / `FileExt::write_all_at` di Unix dengan buffer
-   256 KiB per worker). Worker yang selesai lebih dulu mencuri separuh sisa
+   `<nama>.dlm-part` (`pwrite` / `FileExt::write_all_at` di Unix dengan pipa
+   double-buffer adaptif 256 KiB..2 MiB per worker; single-stream `>= 4 MiB`
+   memakai buffer 1 MiB). Operasi koordinator berjalan `O(1)` dengan satu
+   akuisisi mutex per paket TCP. Worker yang selesai lebih dulu mencuri separuh sisa
    terbesar dari segmen aktif (work stealing, minimal sisa 1 MiB, maks 128
    segmen). Peta dan offset `flushed` disimpan atomik di sidecar
    `<nama>.dlm-chunks` (`dlm-pwrite-v1`), di-throttle 1 dtk dan dipaksa pada

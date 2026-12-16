@@ -21,8 +21,8 @@ use crate::config::Config;
 use crate::db::{Database, DbTask};
 use crate::diag;
 use crate::download::{
-    is_transient_error, part_file_size_sync, retry_after_of, stream_work_dir, Cookie,
-    DownloadEvent, Downloader, FileInfo, FilenameHint, RateLimiter,
+    is_transient_error, part_file_path, retry_after_of, seed_chunk_progress_sync, stream_work_dir,
+    unified_part_path, Cookie, DownloadEvent, Downloader, FileInfo, FilenameHint, RateLimiter,
 };
 use crate::notify;
 use crate::server;
@@ -36,7 +36,7 @@ use crate::ui;
 const MAX_DOWNLOAD_RETRIES: u32 = 5;
 
 /// Batas panjang input URL di dialog, dalam byte.
-const MAX_URL_INPUT: usize = 2048;
+const MAX_URL_INPUT: usize = 8192;
 
 // ═══════════════════════════════════════════
 //  STATUS (same as v0.5)
@@ -355,6 +355,9 @@ pub struct App {
     /// `handle_event`). Dibatasi jumlahnya: kalau event-nya tidak pernah
     /// datang, isinya tidak boleh tumbuh sepanjang sesi.
     removed_paths: Vec<RemovedTask>,
+    /// Kunci async per task agar jeda → lanjut cepat tidak pernah memicu
+    /// dua worker menulis `.dlm-part`/`.dlm-chunks` yang sama secara bersamaan.
+    task_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Penghitung monotonik untuk identitas setiap worker yang di-spawn
     /// (probe maupun download), dipakai mencocokkan `WorkerExited`.
     next_worker_id: u64,
@@ -451,6 +454,7 @@ impl App {
             socket_rx: sock_rx,
             socket_path,
             removed_paths: Vec::new(),
+            task_locks: HashMap::new(),
             next_worker_id: 1,
             should_quit: false,
         };
@@ -1005,10 +1009,25 @@ impl App {
         let nc = task.num_chunks;
         let limiter = Arc::clone(&self.limiter);
         let client = self.http_client.clone();
+        let task_lock = Arc::clone(
+            self.task_locks
+                .entry(tid.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
         let exit_tx = tx.clone();
         let exit_id = tid.clone();
 
         let worker = tokio::spawn(async move {
+            // Tunggu worker sebelumnya selesai meng-flush/menutup `.dlm-part`
+            // sebelum membuka berkas yang sama sesudah pause→resume cepat.
+            let _task_guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                guard = task_lock.lock_owned() => guard,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
             let dl = Downloader::with_client(client, nc, limiter);
 
             // ★ Retry otomatis tingkat-task untuk kegagalan sementara (sesudah
@@ -1199,6 +1218,8 @@ impl App {
             }
         }
 
+        // Kembalikan terminal dulu agar pengguna tidak tertahan di raw mode
+        // selagi worker aktif menyelesaikan flush terakhir `PwritePipe`.
         disable_raw_mode()?;
         execute!(
             terminal.backend_mut(),
@@ -1206,6 +1227,9 @@ impl App {
             LeaveAlternateScreen
         )?;
         terminal.show_cursor()?;
+
+        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = self.task_locks.values().cloned().collect();
+        wait_for_workers_flush(locks, Duration::from_secs(2)).await;
 
         // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
         if let Some(our_path) = &self.socket_path {
@@ -1460,15 +1484,18 @@ impl App {
             token.cancel();
         }
         let output_path = task.output_dir.join(&task.filename);
-        remove_part_files(&output_path);
-        if task.status != Status::Completed {
+        if task.status != Status::Probing {
+            remove_part_files(&output_path);
+        }
+        if task.status != Status::Completed && task.status != Status::Probing {
             let _ = std::fs::remove_file(&output_path);
         }
         let _ = self.db.delete(&task.id);
         self.cookies.remove(&task.id);
+        self.task_locks.remove(&task.id);
         // Worker mungkin masih hidup sesaat; catat pathnya supaya event
         // terminalnya bisa membersihkan part file / segmen yang dibuat ulang.
-        if task.status != Status::Completed {
+        if task.status != Status::Completed && task.status != Status::Probing {
             const MAX_PENDING_CLEANUP: usize = 64;
             self.removed_paths.push(RemovedTask {
                 id: task.id.clone(),
@@ -1516,6 +1543,7 @@ impl App {
         for id in completed_ids {
             let _ = self.db.delete(&id);
             self.cookies.remove(&id);
+            self.task_locks.remove(&id);
         }
 
         // Clear completed entries from the manager only. Keep the actual
@@ -1598,11 +1626,14 @@ impl App {
                         candidate
                     } else {
                         unique_filename(&candidate, |name| {
+                            let target = self.output_dir.join(name);
                             self.tasks
                                 .iter()
                                 .enumerate()
                                 .any(|(i, t)| i != idx && t.filename == name)
-                                || self.output_dir.join(name).exists()
+                                || target.exists()
+                                || unified_part_path(&target).exists()
+                                || part_file_path(&target, 0).exists()
                         })
                     };
 
@@ -1697,21 +1728,9 @@ impl App {
                     // `downloaded` = jumlah chunk_progress, progress bar
                     // sempat ANJLOK ke ~1/n lalu naik lagi setiap kali
                     // unduhan di-resume atau di-retry.
-                    let total_size = task.total_size;
-                    let chunk_sizes = task.chunk_sizes.clone();
                     let output_path = task.output_dir.join(&task.filename);
-                    task.chunk_progress = (0..num_chunks)
-                        .map(|i| {
-                            let on_disk = part_file_size_sync(&output_path, i);
-                            // Ukuran file belum diketahui (server tanpa
-                            // Content-Length): tidak ada batas untuk di-clamp.
-                            if total_size == 0 {
-                                on_disk
-                            } else {
-                                on_disk.min(*chunk_sizes.get(i).unwrap_or(&0))
-                            }
-                        })
-                        .collect();
+                    task.chunk_progress =
+                        seed_chunk_progress_sync(&output_path, task.total_size, num_chunks);
                     task.downloaded = task.chunk_progress.iter().sum();
 
                     // Simpan rencana chunk yang benar-benar dipakai, supaya
@@ -1727,6 +1746,10 @@ impl App {
                 downloaded,
             } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    // Abaikan event terlambat dari worker lama sesudah pause/selesai/error.
+                    if !task.status.is_active() {
+                        return;
+                    }
                     if chunk_index < task.chunk_progress.len() {
                         task.chunk_progress[chunk_index] = downloaded;
                     }
@@ -1797,7 +1820,11 @@ impl App {
                 // Membuangnya di sini membatasi berapa lama cookie hidup di
                 // memori. (Task `Error` sengaja TIDAK dibuang: [r] perlu
                 // cookie yang sama untuk mencoba ulang situs ber-login.)
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.user_agent = None;
+                }
                 self.cookies.remove(&task_id);
+                self.task_locks.remove(&task_id);
                 if self.config.notifications && !fn_.is_empty() {
                     notify::notify_download_complete(&fn_, &sz);
                 }
@@ -2072,15 +2099,45 @@ pub fn format_speed(bps: f64) -> String {
     }
 }
 
+/// Tunggu secara paralel agar seluruh worker aktif melepas `task_lock`
+/// (selesai meng-flush `.dlm-part`/`.dlm-chunks`) maksimal selama `limit`.
+async fn wait_for_workers_flush(locks: Vec<Arc<tokio::sync::Mutex<()>>>, limit: Duration) {
+    if locks.is_empty() {
+        return;
+    }
+    let handles: Vec<_> = locks
+        .into_iter()
+        .map(|lock| {
+            tokio::spawn(async move {
+                let _ = lock.lock().await;
+            })
+        })
+        .collect();
+    let waiters = handles.iter().map(|h| h.abort_handle()).collect::<Vec<_>>();
+    let done = tokio::time::timeout(limit, async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+    if done.is_err() {
+        for abort in waiters {
+            abort.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
         remove_part_files, source_rejects_duplicates, status_blocks_duplicate, unique_filename,
-        url_is_same, DownloadTask, Status, UrlSource,
+        url_is_same, wait_for_workers_flush, DownloadTask, Status, UrlSource,
     };
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("dlm-test-{tag}-{}", std::process::id()));
@@ -2451,5 +2508,26 @@ mod tests {
         ));
         assert!(url_is_same(original, None, original));
         assert!(!url_is_same(original, None, final_url));
+    }
+
+    #[tokio::test]
+    async fn wait_for_workers_flush_waits_for_release_and_times_out_cleanly() {
+        let fast = Arc::new(tokio::sync::Mutex::new(()));
+        let fast_guard = fast.clone().lock_owned().await;
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(fast_guard);
+        });
+        let t0 = Instant::now();
+        wait_for_workers_flush(vec![fast], Duration::from_secs(1)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(25));
+        releaser.await.unwrap();
+
+        let stuck = Arc::new(tokio::sync::Mutex::new(()));
+        let _stuck_guard = stuck.clone().lock_owned().await;
+        let t1 = Instant::now();
+        wait_for_workers_flush(vec![stuck], Duration::from_millis(40)).await;
+        assert!(t1.elapsed() >= Duration::from_millis(35));
+        assert!(t1.elapsed() < Duration::from_millis(500));
     }
 }

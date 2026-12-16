@@ -229,7 +229,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
     let stats = if task.status.is_active() {
         let eta = task
             .eta_secs()
-            .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
+            .map(|s| format!("ETA {}", format_duration(s as f64)))
             .unwrap_or("ETA --:--".into());
         let mbps = task.speed_bps * 8.0 / 1_000_000.0;
         format!(

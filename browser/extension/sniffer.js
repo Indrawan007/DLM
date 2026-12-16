@@ -329,7 +329,7 @@ const DlmSniffer = (function () {
     function summarizeMpd(text) {
         const body = String(text);
         const attr = (name) => {
-            const found = body.match(new RegExp(name + '="([^"]*)"'));
+            const found = body.match(new RegExp("(?:^|\\s)" + name + '="([^"]*)"'));
             return found ? found[1] : "";
         };
         const count = (pattern) => (body.match(pattern) || []).length;
@@ -476,15 +476,14 @@ const DlmSniffer = (function () {
     // (`credentials: "include"`): banyak situs menolak melayani manifest tanpa
     // sesi login, dan tanpa itu hasilnya terlihat seperti "stream rusak".
     async function inspectManifest(item) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
         try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
             const response = await fetch(item.url, {
                 credentials: "include",
                 redirect: "follow",
                 signal: controller.signal
             });
-            clearTimeout(timer);
             if (!response.ok) {
                 item.manifest = { error: "HTTP " + response.status };
                 scheduleFlush();
@@ -505,6 +504,8 @@ const DlmSniffer = (function () {
         } catch (error) {
             item.manifest = { error: describeError(error) };
             scheduleFlush();
+        } finally {
+            clearTimeout(timer);
         }
     }
 
@@ -747,7 +748,7 @@ const DlmSniffer = (function () {
             return;
         }
         const initiator = details.initiator || details.originUrl || details.documentUrl || "";
-        if (/^chrome-extension:\/\//i.test(initiator)) {
+        if (/^(chrome|moz)-extension:\/\//i.test(initiator)) {
             return;
         }
         if (!/^https?:\/\//i.test(details.url || "")) {
