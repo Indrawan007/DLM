@@ -39,6 +39,8 @@ const MAX_HINT = 256;
 // kirim (Mbps tertulis sebagai bps, atau timestamp), dan DLM akan membuangnya
 // juga — jadi lebih baik tidak dikirim sama sekali.
 const MAX_BANDWIDTH = 2000000000;
+// Selaras dengan MAX_USER_AGENT_LEN di src/download.rs.
+const MAX_USER_AGENT = 512;
 // Jenis pesan dari content script (content.js) dan dari popup.js.
 const VIDEO_MESSAGE = "dlm-video";
 
@@ -228,6 +230,27 @@ function cleanHint(value) {
 // di dua tempat daripada nilai yang "hampir" benar sampai ke pemilihan
 // kualitas. Boolean ditolak lebih dulu karena di JavaScript `Number(true)`
 // adalah 1 — batas 1 bit/detik yang sah bentuknya tapi jelas bukan maksud user.
+// User-Agent browser pengirim (opsional, dibuang kalau kosong/cacat/>512 byte).
+// DLM hanya meneruskannya ke server bila `forward_browser_user_agent = true`.
+function browserUserAgent() {
+    if (typeof navigator === "undefined" || !navigator || typeof navigator.userAgent !== "string") {
+        return null;
+    }
+    const value = navigator.userAgent;
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return null;
+    }
+    const bytes = new TextEncoder().encode(trimmed);
+    if (bytes.length > MAX_USER_AGENT) {
+        return null;
+    }
+    return trimmed;
+}
+
 function cleanBandwidth(value) {
     if (typeof value === "boolean" || value === null || value === "") {
         return null;
@@ -425,6 +448,10 @@ async function interceptDownload(item) {
     if (cookie) {
         message.cookie = cookie;
     }
+    const userAgent = browserUserAgent();
+    if (userAgent) {
+        message.user_agent = userAgent;
+    }
 
     const response = await sendNative(message);
     if (response && response.status === "ok") {
@@ -479,6 +506,10 @@ async function sendToDLM(url, referer, filenameHint, maxBandwidth) {
     const cookie = await cookiesFor(url);
     if (cookie) {
         message.cookie = cookie;
+    }
+    const userAgent = browserUserAgent();
+    if (userAgent) {
+        message.user_agent = userAgent;
     }
 
     const response = await sendNative(message);

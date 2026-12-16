@@ -4,7 +4,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use crate::diag;
-use crate::download::{Cookie, FilenameHint};
+use crate::download::{clean_user_agent, Cookie, FilenameHint};
 
 /// Batas panjang satu baris request, dalam byte.
 ///
@@ -57,6 +57,9 @@ pub struct Request {
     /// Hanya berpengaruh pada master playlist: berkas tunggal tidak punya
     /// tangga kualitas, dan media playlist langsung sudah satu kualitas.
     pub max_bandwidth: Option<u64>,
+    /// `User-Agent` browser pengirim (opsional, disaring `clean_user_agent`).
+    /// Hanya dipakai bila `config.forward_browser_user_agent = true`.
+    pub user_agent: Option<String>,
 }
 
 /// Hasil parsing satu baris request.
@@ -302,12 +305,19 @@ fn parse_request(line: &str) -> ParsedLine {
             .get("max_bandwidth")
             .and_then(|field| field.as_u64())
             .filter(|limit| *limit > 0 && *limit <= MAX_BANDWIDTH_LIMIT);
+        // User-Agent browser opsional: nilai cacat (CR/LF, kosong, >512 byte)
+        // dibuang tanpa menggagalkan permintaan unduhan.
+        let user_agent = value
+            .get("user_agent")
+            .and_then(|field| field.as_str())
+            .and_then(clean_user_agent);
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
             cookie,
             filename_hint,
             max_bandwidth,
+            user_agent,
         });
     }
 
@@ -321,6 +331,7 @@ fn parse_request(line: &str) -> ParsedLine {
             cookie: None,
             filename_hint: None,
             max_bandwidth: None,
+            user_agent: None,
         });
     }
 
@@ -362,6 +373,7 @@ mod tests {
             cookie: None,
             filename_hint: None,
             max_bandwidth: None,
+            user_agent: None,
         })
     }
 
@@ -428,6 +440,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
             })
         );
 
@@ -463,6 +476,7 @@ mod tests {
                 cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
             })
         );
     }
@@ -532,6 +546,7 @@ mod tests {
                 cookie: None,
                 filename_hint: FilenameHint::parse("Judul Video di Halaman"),
                 max_bandwidth: None,
+                user_agent: None,
             })
         );
         // URL polos tidak pernah membawa hint.
@@ -676,6 +691,7 @@ mod tests {
             cookie: Some(cookie),
             filename_hint: None,
             max_bandwidth: None,
+            user_agent: None,
         };
         assert!(!format!("{request:?}").contains("RAHASIA"));
     }
@@ -737,6 +753,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
             }
         );
 
@@ -755,6 +772,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
             }
         );
 
@@ -794,6 +812,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
             }
         );
 
@@ -827,5 +846,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_optional_user_agent_and_drops_invalid_values() {
+        let ua = "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/135.0";
+        let ok = parse_request(&format!(
+            r#"{{"url":"https://a.test/f.bin","user_agent":"{ua}"}}"#
+        ));
+        assert_eq!(
+            ok,
+            ParsedLine::Valid(Request {
+                url: "https://a.test/f.bin".into(),
+                referer: None,
+                cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
+                user_agent: Some(ua.into()),
+            })
+        );
+        for bad in [
+            r#"{"url":"https://a.test/f.bin","user_agent":"bad\r\nInject: 1"}"#,
+            r#"{"url":"https://a.test/f.bin","user_agent":"   "}"#,
+            r#"{"url":"https://a.test/f.bin","user_agent":123}"#,
+        ] {
+            assert_eq!(parse_request(bad), request("https://a.test/f.bin"));
+        }
     }
 }

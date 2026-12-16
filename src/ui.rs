@@ -124,7 +124,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &App) {
                 "--".to_string()
             };
             let name = fit_width(&task.filename, 30);
-            let line = format!(" {} {}  {}  {:>14}  {:>8}", icon, name, pct, size, speed);
+            let line = format!(" {} {}  {}  {:>14}  {:>9}", icon, name, pct, size, speed);
             let style = if i == app.selected {
                 Style::default()
                     .fg(Color::White)
@@ -231,9 +231,11 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
             .eta_secs()
             .map(|s| format!("ETA {:02}:{:02}", s / 60, s % 60))
             .unwrap_or("ETA --:--".into());
+        let mbps = task.speed_bps * 8.0 / 1_000_000.0;
         format!(
-            " ⚡ {}  {}  {}",
+            " ⚡ {} ({:.1} Mbps)  {}  {}",
             format_speed(task.speed_bps),
+            mbps,
             format_bytes(task.downloaded),
             eta
         )
@@ -533,6 +535,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
             "  🔌 Socket path: {}",
             crate::server::socket_path().display()
         ),
+        format!("  🕵️  Fwd UA    : {}", cfg.forward_browser_user_agent),
         format!("  🖥️  Hyprland  : {}", cfg.hyprland.enabled),
         String::new(),
         "  [any key] Close".into(),

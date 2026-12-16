@@ -115,6 +115,7 @@ function makeEnv(opts = {}) {
         Set,
         Object,
         TextEncoder,
+        navigator: opts.navigator,
     };
     context.globalThis = context;
     vm.createContext(context);
@@ -326,6 +327,47 @@ const download = (over = {}) =>
                 referer: "https://player.test/embed/123",
                 filename_hint: "Klip",
             });
+    }
+
+    // 15. Browser User-Agent ikut diteruskan bila valid, dibuang bila cacat.
+    {
+        const ua = "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/135.0";
+        const { calls, listeners } = makeEnv({ navigator: { userAgent: ua } });
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://cdn.test/file.iso",
+            pageUrl: "https://situs.test/dl",
+        });
+        await sleep(30);
+        check("user_agent browser sah dikirim ke native host",
+            calls.find((c) => c[0] === "native")[1],
+            {
+                url: "https://cdn.test/file.iso",
+                referer: "https://situs.test/dl",
+                user_agent: ua,
+            });
+    }
+    {
+        const { calls, listeners } = makeEnv({ navigator: { userAgent: "Mozilla/5.0\r\nEvil: 1" } });
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://cdn.test/file2.iso",
+        });
+        await sleep(30);
+        check("user_agent dengan CR/LF dibuang dari pesan",
+            calls.find((c) => c[0] === "native")[1],
+            { url: "https://cdn.test/file2.iso" });
+    }
+    {
+        const { calls, listeners } = makeEnv({ navigator: { userAgent: "A".repeat(513) } });
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://cdn.test/file3.iso",
+        });
+        await sleep(30);
+        check("user_agent melebihi 512 byte dibuang dari pesan",
+            calls.find((c) => c[0] === "native")[1],
+            { url: "https://cdn.test/file3.iso" });
     }
 
     console.log(fails === 0 ? "\nSEMUA LULUS" : `\n${fails} GAGAL`);

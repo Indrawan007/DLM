@@ -188,6 +188,21 @@ check("DLM mati -> pesan jelas", (rc, res),
 rc, res = run(frame({"ping": True}), live)
 check("ping saat DLM hidup dibalas ok", (rc, res), (0, [{"status": "ok"}]))
 
+ua_ok = "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/135.0"
+rc, res = run(frame({"url": "https://a.test/ua", "user_agent": ua_ok}), live)
+check("user_agent sah diteruskan ke DLM", (rc, res),
+      (0, [{"status": "ok", "user_agent": ua_ok}]))
+
+for label, bad_ua in [
+    ("CR/LF", "Mozilla/5.0\r\nInject: 1"),
+    ("kosong", "   "),
+    ("oversized", "A" * 513),
+    ("bukan string", 123),
+]:
+    rc, res = run(frame({"url": "https://a.test/ua-bad", "user_agent": bad_ua}), live)
+    check(f"user_agent cacat ({label}) dibuang tapi URL tetap diterima", (rc, res),
+          (0, [{"status": "ok"}]))
+
 rc, res = run(frame({"ping": True}), {})
 check("ping saat DLM mati dibalas error", (rc, res),
       (0, [{"status": "error", "msg": "aplikasi DLM tidak berjalan"}]))

@@ -21,6 +21,7 @@ MAX_URL = 8192             # byte, selaras MAX_URL di src/server.rs
 MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
 MAX_HINT = 256             # byte, selaras MAX_HINT_LEN di src/download.rs
 MAX_BANDWIDTH = 2_000_000_000   # bit/detik, selaras MAX_BANDWIDTH_LIMIT di src/server.rs
+MAX_USER_AGENT = 512            # byte, selaras MAX_USER_AGENT_LEN di src/download.rs
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
 
 
@@ -234,7 +235,19 @@ def clean_max_bandwidth(value):
     return number
 
 
-def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandwidth=None):
+def clean_user_agent(value):
+    """User-Agent browser opsional, selaras clean_user_agent di src/download.rs."""
+    if not isinstance(value, str):
+        return None
+    if is_control_character(value):
+        return None
+    value = value.strip()
+    if not value or len(value.encode("utf-8")) > MAX_USER_AGENT:
+        return None
+    return value
+
+
+def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandwidth=None, user_agent=None):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
     payload = {"url": url}
     if referer:
@@ -248,6 +261,8 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandw
     # murah" dan hasilnya kualitas terendah.
     if max_bandwidth:
         payload["max_bandwidth"] = max_bandwidth
+    if user_agent:
+        payload["user_agent"] = user_agent
     last_error = None
     for path in candidate_socket_paths():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -352,6 +367,7 @@ def main():
         hint = clean_filename_hint(message.get("filename_hint")) if isinstance(message, dict) else None
         raw_ceiling = message.get("max_bandwidth") if isinstance(message, dict) else None
         ceiling = clean_max_bandwidth(raw_ceiling)
+        user_agent = clean_user_agent(message.get("user_agent")) if isinstance(message, dict) else None
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
         if not isinstance(url, str) or len(url) > MAX_URL or not url.startswith(("http://", "https://")):
@@ -359,7 +375,7 @@ def main():
             continue
 
         try:
-            send_message(forward_to_dlm(url, referer, cookie, hint, ceiling))
+            send_message(forward_to_dlm(url, referer, cookie, hint, ceiling, user_agent))
         except Exception as e:
             send_message({"status": "error", "msg": describe_os_error(e)})
 

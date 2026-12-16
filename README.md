@@ -2,9 +2,9 @@
 
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
-- Multi-connection per file (HTTP `Range`), otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
-- Resume setelah pause/restart (part file `.part.N`). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
-- Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari part file, bukan dari nol.
+- Multi-connection per file (HTTP `Range`) dengan **segmentasi dinamis (work stealing)** dan **penulisan offset langsung (`pwrite`)** ke satu berkas sementara `<nama>.dlm-part` tanpa fase salin/merge 2×; otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
+- Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
+- Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari offset terakhir yang aman ditulis, bukan dari nol.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
 - Persisten di SQLite — riwayat unduhan (termasuk alasan kegagalan) tetap ada setelah aplikasi ditutup.
@@ -190,6 +190,7 @@ clipboard_monitor = true # pantau clipboard
 clipboard_auto_add = false # true = URL hasil copy langsung masuk antrian
 socket_server = true     # socket untuk ekstensi browser
 user_agent = "dlm/<versi>" # default-nya mengikuti versi aplikasi
+forward_browser_user_agent = false # true = teruskan User-Agent browser untuk link dari ekstensi (hanya di memori)
 
 [theme]
 header = "Cyan"          # nama warna, "#RRGGBB", atau "Rgb(255,87,51)"

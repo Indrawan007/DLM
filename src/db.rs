@@ -19,8 +19,8 @@ pub struct DbTask {
     pub referer: String,
     /// Jenis unduhan: `file` (berkas tunggal) atau `hls`/`dash` (manifest
     /// berisi daftar segmen). Dipakai TUI untuk menandai baris sebelum probe
-    /// ulang selesai, dan untuk tahu bahwa `.part.N` bukan satu-satunya sisa
-    /// unduhan di disk.
+    /// ulang selesai, dan untuk tahu bahwa `.dlm-part`/`.part.N` bukan
+    /// satu-satunya sisa unduhan di disk.
     pub kind: String,
     /// URL media playlist yang dipilih, kosong untuk berkas tunggal.
     pub manifest_url: String,
@@ -213,7 +213,7 @@ impl Database {
     ///
     /// `download()` bisa memangkas `num_chunks` (file kecil) atau turun ke 1
     /// chunk (server tanpa Accept-Ranges). Kalau itu tidak dipersisten, restart
-    /// akan menghitung ulang rencana chunk dari config dan part file `.part.N`
+    /// akan menghitung ulang rencana chunk dari config dan sisa `.dlm-part`/`.part.N`
     /// yang lama jadi tidak cocok lagi untuk di-resume.
     pub fn update_chunks(&self, id: &str, num_chunks: usize, accept_ranges: bool) -> Result<()> {
         self.conn.execute(
