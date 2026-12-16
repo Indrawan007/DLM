@@ -440,7 +440,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             })
         );
 
@@ -476,7 +476,7 @@ mod tests {
                 cookie: Cookie::for_url("sess=abc; tema=gelap", "https://cdn.test/f.iso"),
                 filename_hint: None,
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             })
         );
     }
@@ -546,7 +546,7 @@ mod tests {
                 cookie: None,
                 filename_hint: FilenameHint::parse("Judul Video di Halaman"),
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             })
         );
         // URL polos tidak pernah membawa hint.
@@ -753,7 +753,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             }
         );
 
@@ -772,7 +772,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             }
         );
 
@@ -812,7 +812,7 @@ mod tests {
                 cookie: None,
                 filename_hint: None,
                 max_bandwidth: None,
-            user_agent: None,
+                user_agent: None,
             }
         );
 

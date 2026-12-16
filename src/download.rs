@@ -5339,7 +5339,14 @@ vod.m3u8
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
         downloader
-            .probe(url, Some("https://situs.test/nonton"), None, None, None, None)
+            .probe(
+                url,
+                Some("https://situs.test/nonton"),
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("probe playlist berhasil")
     }
@@ -6979,7 +6986,7 @@ s0.ts
 
     #[test]
     fn chunk_layout_round_trip_and_rejects_corrupt_data() {
-        let chunks = vec![
+        let chunks = [
             super::ChunkInfo {
                 index: 0,
                 start: 0,
