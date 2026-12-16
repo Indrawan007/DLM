@@ -2498,8 +2498,7 @@ async fn run_chunk_worker(
             ));
         }
         let part_path = part_file_path(&shared.output_path, chunk.index);
-        if let Err(err) =
-            download_one_chunk(&client, &url, chunk.index, &part_path, &shared).await
+        if let Err(err) = download_one_chunk(&client, &url, chunk.index, &part_path, &shared).await
         {
             return (chunk.index, Err(err));
         }
@@ -2875,7 +2874,11 @@ async fn download_one_chunk_attempt(
                 // supaya retry berikutnya langsung menyambung tanpa mengulang.
                 let _ = writer.flush().await;
                 let on_disk = file_size(part_path).await;
-                shared.coordinator.lock().await.set_claimed(part_id, on_disk);
+                shared
+                    .coordinator
+                    .lock()
+                    .await
+                    .set_claimed(part_id, on_disk);
                 return Err(
                     anyhow::Error::new(err).context(format!("Chunk {part_id} stream terputus"))
                 );
@@ -2895,7 +2898,11 @@ async fn download_one_chunk_attempt(
         if let Err(err) = writer.write_all(slice).await {
             let _ = writer.flush().await;
             let on_disk = file_size(part_path).await;
-            shared.coordinator.lock().await.set_claimed(part_id, on_disk);
+            shared
+                .coordinator
+                .lock()
+                .await
+                .set_claimed(part_id, on_disk);
             return Err(err.into());
         }
         downloaded += take;
@@ -6702,10 +6709,9 @@ s0.ts
         let mut dec = SegmentDecryptor::new(cipher);
         let mut pbuf = Vec::new();
         for piece in large.chunks(super::DECRYPT_BATCH_SIZE) {
-            let (next_dec, _, next_pbuf) =
-                super::decrypt_batch(dec, piece.to_vec(), pbuf, false)
-                    .await
-                    .expect("batch decrypt berhasil");
+            let (next_dec, _, next_pbuf) = super::decrypt_batch(dec, piece.to_vec(), pbuf, false)
+                .await
+                .expect("batch decrypt berhasil");
             batched_out.extend_from_slice(&next_pbuf);
             dec = next_dec;
             pbuf = next_pbuf;
@@ -6722,10 +6728,9 @@ s0.ts
         )
         .await
         .expect("batch pertama");
-        let (_, _, out2) =
-            super::decrypt_batch(dec, fixture[50..].to_vec(), Vec::new(), true)
-                .await
-                .expect("batch terakhir");
+        let (_, _, out2) = super::decrypt_batch(dec, fixture[50..].to_vec(), Vec::new(), true)
+            .await
+            .expect("batch terakhir");
         out1.extend_from_slice(&out2);
         let expected: Vec<u8> = (0..100u32)
             .map(|index| ((index * 7 + 3) % 256) as u8)
