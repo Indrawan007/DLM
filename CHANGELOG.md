@@ -9,6 +9,25 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.3] - 2026-12-16
+
+### Fixed
+
+- **Perbaikan parser HLS (`src/stream.rs`).** `#EXT-X-MAP:BYTERANGE` tanpa
+  `@offset` kini memakai offset `0` sesuai RFC 8216 §4.3.2.5; overflow `u64`
+  pada `ByteRange` ditolak saat resolusi dan dilindungi `saturating_add` pada
+  `header_value()`/`end()`; `resolve()` menolak skema non-HTTP(S); serta
+  `parse_iv()` dan `parse_media_sequence()` menolak tanda `+` di depan angka.
+- **Hardening ekstensi browser (`background.js`, `content.js`, `sniffer.js`,
+  `popup.js`).** `sendToDLM()` kini memvalidasi `isHttpUrl(url)` sebelum
+  membaca cookie atau mengirim ke native host; `cookiesFor()` menolak karakter
+  kontrol; `notify()` membaca `chrome.runtime.lastError`; `content.js`
+  menolak karakter kontrol di `isHttpUrl()`; `inspectManifest()` di
+  `sniffer.js` membersihkan timeout di `finally` agar aktif selama body
+  dibaca, menyaring `moz-extension://` di samping `chrome-extension://`, dan
+  mengikat batas spasi pada regex atribut `summarizeMpd()`; serta `popup.js`
+  mencocokkan subdomain pada `disabledSites` selaras `content.js`/`sniffer.js`.
+
 ## [0.23.2] - 2026-12-16
 
 ### Fixed

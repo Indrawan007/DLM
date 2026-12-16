@@ -236,14 +236,14 @@ impl ByteRange {
     /// Nilai header `Range` untuk rentang ini. Batas atasnya inklusif, jadi
     /// satu byte pertama sebuah berkas adalah `bytes=0-0`.
     pub fn header_value(&self) -> String {
-        let end = self.offset + self.length.saturating_sub(1);
+        let end = self.offset.saturating_add(self.length.saturating_sub(1));
         format!("bytes={}-{end}", self.offset)
     }
 
     /// Byte pertama SESUDAH rentang ini — dipakai `#EXT-X-BYTERANGE` tanpa
     /// offset, yang artinya "lanjutkan dari ujung segmen sebelumnya".
     fn end(&self) -> u64 {
-        self.offset + self.length
+        self.offset.saturating_add(self.length)
     }
 }
 
@@ -327,8 +327,9 @@ pub fn parse_iv(text: &str) -> Result<[u8; crate::aes::BLOCK_SIZE]> {
     if digits.len() > 2 * crate::aes::BLOCK_SIZE {
         bail!("#EXT-X-KEY IV=\"{text}\" lebih dari 32 digit heksadesimal (128 bit)");
     }
-    // Panjangnya sudah dibatasi 32 digit, jadi satu-satunya cara gagal di sini
-    // adalah digit yang bukan heksadesimal (atau IV yang kosong).
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("#EXT-X-KEY IV=\"{text}\" bukan angka heksadesimal 128 bit");
+    }
     let Ok(number) = u128::from_str_radix(digits, 16) else {
         bail!("#EXT-X-KEY IV=\"{text}\" bukan angka heksadesimal 128 bit");
     };
@@ -765,7 +766,9 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                     let byte_range = match attr(&attrs, "BYTERANGE") {
                         Some(text) => {
                             let (length, offset) = parse_byte_range(text)?;
-                            Some(resolve_byte_range(length, offset, uri, None)?)
+                            // RFC 8216 §4.3.2.5: pada `#EXT-X-MAP`, BYTERANGE
+                            // tanpa `@offset` dimulai dari byte 0.
+                            Some(resolve_byte_range(length, offset.or(Some(0)), uri, None)?)
                         }
                         None => None,
                     };
@@ -841,6 +844,9 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
 /// tampak utuh ukurannya tapi tidak bisa diputar.
 fn parse_media_sequence(value: &str) -> Result<u64> {
     let text = value.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("#EXT-X-MEDIA-SEQUENCE bukan angka: {value}");
+    }
     let Ok(number) = text.parse::<u64>() else {
         bail!("#EXT-X-MEDIA-SEQUENCE bukan angka: {value}");
     };
@@ -943,19 +949,23 @@ fn resolve_byte_range(
     if length == 0 {
         bail!("#EXT-X-BYTERANGE dengan panjang 0 tidak bisa diunduh");
     }
-    if let Some(offset) = offset {
-        return Ok(ByteRange { offset, length });
+    let resolved_offset = match offset {
+        Some(offset) => offset,
+        None => match previous {
+            Some((previous_url, range)) if previous_url == url => range.end(),
+            _ => bail!(
+                "#EXT-X-BYTERANGE tanpa offset hanya sah untuk segmen yang \
+                 melanjutkan URI segmen sebelumnya"
+            ),
+        },
+    };
+    if resolved_offset.checked_add(length).is_none() {
+        bail!("#EXT-X-BYTERANGE melampaui batas u64");
     }
-    match previous {
-        Some((previous_url, range)) if previous_url == url => Ok(ByteRange {
-            offset: range.end(),
-            length,
-        }),
-        _ => bail!(
-            "#EXT-X-BYTERANGE tanpa offset hanya sah untuk segmen yang \
-             melanjutkan URI segmen sebelumnya"
-        ),
-    }
+    Ok(ByteRange {
+        offset: resolved_offset,
+        length,
+    })
 }
 
 /// `1920x1080` → `(1920, 1080)`.
@@ -975,9 +985,13 @@ fn resolve(base: &Url, reference: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("URI kosong di dalam playlist");
     }
-    base.join(trimmed)
-        .with_context(|| format!("URI tidak bisa diselesaikan terhadap {base}: {trimmed}"))
-        .map(|joined| joined.to_string())
+    let joined = base
+        .join(trimmed)
+        .with_context(|| format!("URI tidak bisa diselesaikan terhadap {base}: {trimmed}"))?;
+    if !matches!(joined.scheme(), "http" | "https") {
+        bail!("URI berskema tidak didukung di dalam playlist: {trimmed}");
+    }
+    Ok(joined.to_string())
 }
 
 /// Parse daftar atribut gaya HLS: `NAME=value,NAME2="a,b"`.
@@ -1724,6 +1738,57 @@ b.ts
                 "{value}: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn init_segment_byterange_without_offset_defaults_to_zero() {
+        let text = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"movie.mp4\",BYTERANGE=\"720\"
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4@720
+movie.mp4
+#EXT-X-ENDLIST
+";
+        let playlist = media(text);
+        let init = playlist.init_segment.expect("ada #EXT-X-MAP");
+        assert_eq!(
+            init.byte_range,
+            Some(ByteRange {
+                offset: 0,
+                length: 720,
+            })
+        );
+    }
+
+    #[test]
+    fn byterange_overflow_is_rejected() {
+        let text = format!(
+            "#EXTM3U\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:10@{}\nmovie.mp4\n",
+            u64::MAX - 5
+        );
+        let error = parse_playlist(&text, "https://cdn.test/i.m3u8").unwrap_err();
+        assert!(error.to_string().contains("u64"), "{error:#}");
+    }
+
+    #[test]
+    fn resolve_rejects_non_http_schemes() {
+        let text = "#EXTM3U\n#EXTINF:6.0,\nfile:///etc/passwd\n";
+        let error = parse_playlist(text, "https://cdn.test/i.m3u8").unwrap_err();
+        assert!(error.to_string().contains("skema"), "{error:#}");
+
+        let key_text =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"ftp://evil.test/k\"\n#EXTINF:6.0,\na.ts\n";
+        let error = parse_playlist(key_text, "https://cdn.test/i.m3u8").unwrap_err();
+        assert!(error.to_string().contains("skema"), "{error:#}");
+    }
+
+    #[test]
+    fn parse_iv_and_media_sequence_reject_plus_sign() {
+        assert!(parse_iv("0x+1").is_err());
+        assert!(parse_iv("+1").is_err());
+        let text = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:+5\n#EXTINF:6.0,\na.ts\n";
+        assert!(parse_playlist(text, "https://cdn.test/i.m3u8").is_err());
     }
 
     #[test]

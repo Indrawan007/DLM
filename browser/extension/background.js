@@ -195,6 +195,11 @@ function cookiesFor(url) {
                 // membuat server menolak dengan cara yang sulit dijelaskan,
                 // jadi kalau kepanjangan lebih baik tidak dikirim sama sekali.
                 // Panjangnya boleh disebut di log — isinya tidak.
+                if (/[\u0000-\u001f\u007f-\u009f]/.test(header)) {
+                    console.warn("DLM: cookie memuat karakter kontrol — tidak dikirim");
+                    resolve("");
+                    return;
+                }
                 const cookieBytes = new TextEncoder().encode(header).length;
                 if (cookieBytes > MAX_COOKIE) {
                     console.warn("DLM: cookie " + cookieBytes + " byte, terlalu besar — tidak dikirim");
@@ -480,6 +485,10 @@ async function interceptDownload(item) {
 // ── Kirim manual (klik kanan, tombol overlay video, panel stream) ───────────
 
 async function sendToDLM(url, referer, filenameHint, maxBandwidth) {
+    if (!isHttpUrl(url)) {
+        notify("DLM", "URL tidak didukung atau tidak valid");
+        return;
+    }
     const message = { url: url };
     // pageUrl = halaman tempat link diklik. DLM meneruskannya sebagai header
     // Referer, karena banyak situs menolak request tanpa itu (hotlink
@@ -537,6 +546,9 @@ function notify(title, message) {
         iconUrl: chrome.runtime.getURL("icons/icon-96.png"),
         title: title,
         message: message
+    }, () => {
+        // Baca lastError supaya tidak muncul unchecked runtime error bila ikon/daemon gagal.
+        void chrome.runtime.lastError;
     });
 }
 

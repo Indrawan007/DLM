@@ -308,6 +308,24 @@ const download = (over = {}) =>
             { url: "https://a.test/ctrl.zip" });
     }
 
+    // 12d. URL non-http(s) atau berisi CR/LF ditolak sendToDLM tanpa memanggil
+    //      cookies.getAll atau native host.
+    {
+        const { calls, listeners } = makeEnv();
+        listeners.menu({
+            menuItemId: "dlm-download",
+            linkUrl: "https://a.test/bad\r\nInjected",
+            pageUrl: "https://a.test/",
+        });
+        await sleep(30);
+        check("URL dengan CR/LF ditolak tanpa kirim ke native host",
+            calls.filter((c) => c[0] === "native").length,
+            0);
+        check("URL dengan CR/LF tidak membaca cookie",
+            calls.filter((c) => c[0] === "cookies").length,
+            0);
+    }
+
     // 13. Pesan dlm-video dari panel (sender chrome-extension://): referer
     //     halaman dari payload dipertahankan, filename_hint + max_bandwidth ikut.
     {

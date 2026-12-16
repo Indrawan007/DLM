@@ -75,7 +75,11 @@
     ].join("");
 
     function isHttpUrl(value) {
-        return typeof value === "string" && /^https?:\/\//i.test(value);
+        return (
+            typeof value === "string" &&
+            !/[\u0000-\u001f\u007f-\u009f]/.test(value) &&
+            /^https?:\/\//i.test(value)
+        );
     }
 
     // Nilai storage berasal dari pengguna sendiri, tapi tetap diperlakukan
