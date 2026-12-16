@@ -147,7 +147,7 @@ def clean_referer(value):
     value = value.strip()
     if not value or len(value.encode("utf-8")) > MAX_URL:
         return None
-    if not value.startswith(("http://", "https://")):
+    if not value.lower().startswith(("http://", "https://")):
         return None
     return value
 
@@ -273,8 +273,8 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandw
             sock.connect(path)
             request = (json.dumps(payload) + "\n").encode("utf-8")
             sock.sendall(request)
-            reader = sock.makefile("rb")
-            line = reader.readline(64 * 1024)
+            with sock.makefile("rb") as reader:
+                line = reader.readline(64 * 1024)
             if not line:
                 return {"status": "error", "msg": "DLM tidak mengirim respons"}
             response = json.loads(line.decode("utf-8", "replace").strip())
@@ -318,8 +318,8 @@ def ping_dlm():
         try:
             sock.connect(path)
             sock.sendall(b"{}\n")
-            reader = sock.makefile("rb")
-            line = reader.readline(64 * 1024)
+            with sock.makefile("rb") as reader:
+                line = reader.readline(64 * 1024)
             if line:
                 return {"status": "ok"}
         except Exception:
@@ -372,11 +372,13 @@ def main():
         user_agent = clean_user_agent(message.get("user_agent")) if isinstance(message, dict) else None
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
+        if not isinstance(url, str) or is_control_character(url):
+            send_message({"status": "error", "msg": "url tidak valid"})
+            continue
+        url = url.strip()
         if (
-            not isinstance(url, str)
-            or is_control_character(url)
-            or len(url.encode("utf-8")) > MAX_URL
-            or not url.startswith(("http://", "https://"))
+            len(url.encode("utf-8")) > MAX_URL
+            or not url.lower().startswith(("http://", "https://"))
         ):
             send_message({"status": "error", "msg": "url tidak valid"})
             continue

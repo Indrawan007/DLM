@@ -105,12 +105,18 @@ def parse_request(s):
         if not isinstance(data, dict):
             return None, None, None, None, None, None
         url = data.get("url")
-        url = url if isinstance(url, str) else None
+        if isinstance(url, str):
+            if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in url):
+                url = "\x00"
+            else:
+                url = url.strip()
+        else:
+            url = None
         referer = data.get("referer")
         if (
             isinstance(referer, str)
             and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in referer)
-            and referer.strip().startswith(("http://", "https://"))
+            and referer.strip().lower().startswith(("http://", "https://"))
         ):
             referer = referer.strip()
             if len(referer.encode("utf-8")) > MAX_REFERER:
@@ -125,7 +131,7 @@ def parse_request(s):
             clean_max_bandwidth(data.get("max_bandwidth")),
             clean_user_agent(data.get("user_agent")),
         )
-    if s.startswith(("http://", "https://")):
+    if s.lower().startswith(("http://", "https://")):
         return s, None, None, None, None, None
     return None, None, None, None, None, None
 
@@ -140,7 +146,11 @@ def handle(c):
             reply = {"status": "error", "msg": "url too long"}
         else:
             url, referer, cookie, hint, ceiling, user_agent = parse_request(line.decode())
-            if url and url.startswith(("http://", "https://")):
+            if (
+                url
+                and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in url)
+                and url.lower().startswith(("http://", "https://"))
+            ):
                 if len(url.encode("utf-8")) > MAX_URL:
                     reply = {"status": "error", "msg": "url too long"}
                 else:

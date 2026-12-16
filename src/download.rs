@@ -585,6 +585,10 @@ impl Downloader {
             .tcp_keepalive(Duration::from_secs(20))
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(60))
+            // Redirect diikuti manual lewat `send_with_origin_redirects` agar
+            // cookie origin-bound tidak ikut terbawa saat redirect lintas
+            // origin (skema + host + port) atau downgrade https -> http.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Gagal membuat HTTP client")
     }
@@ -645,10 +649,15 @@ impl Downloader {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match with_context_headers(self.client.head(url), url, headers)
-                .timeout(std::time::Duration::from_secs(30))
-                .send()
-                .await
+            match send_with_origin_redirects(
+                &self.client,
+                reqwest::Method::HEAD,
+                url,
+                headers,
+                None,
+                Some(std::time::Duration::from_secs(30)),
+            )
+            .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     let mut head_info = file_info_from_response(
@@ -758,13 +767,14 @@ impl Downloader {
         // Accept-Ranges), dan tanpa Range server akan mengirim seluruh body —
         // koneksi yang dibuang di tengah jalan tetap menyedot bandwidth user
         // sampai reqwest menutupnya.
-        let resp = with_context_headers(
-            self.client.get(url).header("Range", "bytes=0-0"),
+        let resp = send_with_origin_redirects(
+            &self.client,
+            reqwest::Method::GET,
             url,
             headers,
+            Some("bytes=0-0"),
+            Some(std::time::Duration::from_secs(30)),
         )
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
         .await
         .map_err(|e| {
             let m = e.to_string();
@@ -914,11 +924,16 @@ impl Downloader {
     /// dengan `BufReader::take` di `src/server.rs`: satu URL nakal tidak boleh
     /// memaksa alokasi tak terbatas.
     async fn fetch_text(&self, url: &str, headers: RequestHeaders<'_>) -> Result<(String, String)> {
-        let resp = with_context_headers(self.client.get(url), url, headers)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .context("Gagal mengambil manifest")?;
+        let resp = send_with_origin_redirects(
+            &self.client,
+            reqwest::Method::GET,
+            url,
+            headers,
+            None,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .context("Gagal mengambil manifest")?;
         if !resp.status().is_success() {
             let status = resp.status();
             anyhow::bail!("HTTP {status} saat mengambil manifest");
@@ -1120,22 +1135,19 @@ impl Downloader {
 
         let mut requested_range = existing > 0 && info.accept_ranges;
         let resp = loop {
-            let request = with_context_headers(
-                self.client.get(&info.url),
+            let range_header = requested_range.then(|| format!("bytes={}-", existing));
+            let send_fut = send_with_origin_redirects(
+                &self.client,
+                reqwest::Method::GET,
                 &info.url,
                 RequestHeaders {
                     referer: info.referer.as_deref(),
                     cookie: info.cookie.as_ref(),
                     user_agent: info.user_agent.as_deref(),
                 },
+                range_header.as_deref(),
+                None,
             );
-            let send_fut = if requested_range {
-                request
-                    .header("Range", format!("bytes={}-", existing))
-                    .send()
-            } else {
-                request.send()
-            };
             let resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -1756,22 +1768,23 @@ impl Downloader {
     ) -> Result<SegmentOutcome> {
         let url = segment.url.as_str();
         let byte_range = segment.byte_range;
-        let mut request = with_context_headers(
-            self.client.get(url),
+        let range_header = byte_range.map(|range| range.header_value());
+        let send_fut = send_with_origin_redirects(
+            &self.client,
+            reqwest::Method::GET,
             url,
             RequestHeaders {
                 referer: info.referer.as_deref(),
                 cookie: info.cookie.as_ref(),
                 user_agent: info.user_agent.as_deref(),
             },
+            range_header.as_deref(),
+            None,
         );
-        if let Some(range) = byte_range {
-            request = request.header("Range", range.header_value());
-        }
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(SegmentOutcome::Cancelled),
-            result = request.send() => result
+            result = send_fut => result
                 .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?,
         };
         let status = resp.status();
@@ -1967,11 +1980,16 @@ impl Downloader {
         url: &str,
         headers: RequestHeaders<'_>,
     ) -> Result<[u8; aes::KEY_SIZE]> {
-        let resp = with_context_headers(self.client.get(url), url, headers)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
+        let resp = send_with_origin_redirects(
+            &self.client,
+            reqwest::Method::GET,
+            url,
+            headers,
+            None,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .with_context(|| format!("gagal menghubungi {}", crate::ui::truncate(url, 48)))?;
         let status = resp.status();
         if !status.is_success() {
             if is_retryable_status(status) {
@@ -3350,6 +3368,90 @@ fn with_context_headers(
     }
 }
 
+const MAX_REDIRECTS: usize = 10;
+
+fn resolve_redirect_target(current_url: &str, location: &str) -> Result<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        anyhow::bail!("Header Location redirect tidak valid");
+    }
+    let base = url::Url::parse(current_url).context("URL asal redirect tidak valid")?;
+    let next = base
+        .join(trimmed)
+        .context("Header Location redirect tidak bisa di-resolve")?;
+    if !matches!(next.scheme(), "http" | "https") {
+        anyhow::bail!("Redirect ke skema non-http(s) ditolak: {}", next.scheme());
+    }
+    Ok(next.to_string())
+}
+
+/// Kirim permintaan HTTP sambil mengikuti redirect secara manual.
+///
+/// Menjamin `Cookie` dicopot permanen begitu satu hop berpindah origin
+/// (skema + host + port) atau turun dari `https` ke `http`, bahkan dalam
+/// rantai `A -> B -> A`, serta menolak redirect ke skema non-HTTP(S).
+async fn send_with_origin_redirects(
+    client: &Client,
+    method: reqwest::Method,
+    initial_url: &str,
+    headers: RequestHeaders<'_>,
+    range: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response> {
+    let mut current_url = initial_url.to_string();
+    let mut hop_headers = headers;
+    let started = std::time::Instant::now();
+
+    for hop in 0..=MAX_REDIRECTS {
+        if let Some(cookie) = hop_headers.cookie {
+            if !cookie.applies_to(&current_url) {
+                hop_headers.cookie = None;
+            }
+        }
+        let mut request = with_context_headers(
+            client.request(method.clone(), &current_url),
+            &current_url,
+            hop_headers,
+        );
+        if let Some(range_value) = range {
+            request = request.header("Range", range_value);
+        }
+        if let Some(limit) = timeout {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(transient("timeout saat mengikuti redirect"));
+            }
+            request = request.timeout(remaining);
+        }
+        let resp = request.send().await?;
+        let status = resp.status();
+        if !matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok(resp);
+        }
+        if method == reqwest::Method::HEAD && status == reqwest::StatusCode::SEE_OTHER {
+            return Ok(resp);
+        }
+        let Some(raw_location) = resp.headers().get(reqwest::header::LOCATION) else {
+            return Ok(resp);
+        };
+        if hop == MAX_REDIRECTS {
+            anyhow::bail!("Terlalu banyak redirect (maks {MAX_REDIRECTS})");
+        }
+        let location = raw_location
+            .to_str()
+            .context("Header Location redirect bukan ASCII valid")?;
+        current_url = resolve_redirect_target(&current_url, location)?;
+    }
+    unreachable!()
+}
+
 // ═══════════════════════════════════════════
 //  CHUNK WORKER (DIRECT OFFSET PWRITE)
 // ═══════════════════════════════════════════
@@ -3563,18 +3665,19 @@ async fn download_one_chunk_attempt(
         return Ok(());
     }
 
-    let send_fut = with_context_headers(
-        client
-            .get(url)
-            .header("Range", format!("bytes={}-{}", actual_start, end)),
+    let range_header = format!("bytes={}-{}", actual_start, end);
+    let send_fut = send_with_origin_redirects(
+        client,
+        reqwest::Method::GET,
         url,
         RequestHeaders {
             referer: referer.as_deref(),
             cookie: cookie.as_ref(),
             user_agent: user_agent.as_deref(),
         },
-    )
-    .send();
+        Some(&range_header),
+        None,
+    );
 
     let resp = tokio::select! {
         biased;
@@ -7889,5 +7992,111 @@ s0.ts
         assert_eq!(saved[0].flushed, 0);
         assert_eq!(saved[1].flushed, 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_redirect_target_validates_scheme_and_controls() {
+        assert_eq!(
+            super::resolve_redirect_target("https://a.test/dir/file", "next.bin").unwrap(),
+            "https://a.test/dir/next.bin"
+        );
+        assert_eq!(
+            super::resolve_redirect_target("https://a.test/dir/file", "//cdn.test/x.bin").unwrap(),
+            "https://cdn.test/x.bin"
+        );
+        assert!(super::resolve_redirect_target("https://a.test/f", "file:///etc/passwd").is_err());
+        assert!(super::resolve_redirect_target("https://a.test/f", "javascript:alert(1)").is_err());
+        assert!(
+            super::resolve_redirect_target("https://a.test/f", "https://b.test/\r\nx").is_err()
+        );
+        assert!(super::resolve_redirect_target("https://a.test/f", "   ").is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_drops_cookie_permanently_across_origin_bounce() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let server_a = tokio::spawn(async move {
+            let mut seen_cookies = Vec::new();
+            for step in 0..2 {
+                let (mut sock, _) = listener_a.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let cookie_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                    .map(str::to_string);
+                seen_cookies.push(cookie_line);
+                if step == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/bounce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Length: 2\r\n",
+                        "Connection: close\r\n\r\nok"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            seen_cookies
+        });
+
+        let server_b = tokio::spawn(async move {
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let cookie_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(str::to_string);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_a}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            cookie_line
+        });
+
+        let client = super::Downloader::build_client("dlm-uji").unwrap();
+        let start_url = format!("http://{addr_a}/start");
+        let cookie = super::Cookie::for_url("session=rahasia", &start_url).unwrap();
+        let resp = super::send_with_origin_redirects(
+            &client,
+            reqwest::Method::GET,
+            &start_url,
+            super::RequestHeaders {
+                referer: None,
+                cookie: Some(&cookie),
+                user_agent: None,
+            },
+            None,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.url().as_str(), format!("http://{addr_a}/final"));
+
+        let cookies_a = server_a.await.unwrap();
+        let cookie_b = server_b.await.unwrap();
+        assert_eq!(
+            cookies_a[0].as_deref().map(|s| s.to_ascii_lowercase()),
+            Some("cookie: session=rahasia".to_string())
+        );
+        assert!(cookie_b.is_none(), "cookie bocor ke origin B: {cookie_b:?}");
+        assert!(
+            cookies_a[1].is_none(),
+            "cookie tidak boleh dipasang lagi sesudah balik dari origin B: {:?}",
+            cookies_a[1]
+        );
     }
 }

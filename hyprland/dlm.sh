@@ -10,9 +10,13 @@
 WIN_CLASS="dlm"
 WIN_RULES="[workspace special:dlm float;size 900 550;center]"
 TERMINAL="${DLM_TERMINAL:-kitty}"
+case "$(basename "$TERMINAL")" in
+    foot|footclient) CLASS_FLAG="--app-id" ;;
+    *) CLASS_FLAG="--class" ;;
+esac
 
 launch_fallback() {
-    "$TERMINAL" --class "$WIN_CLASS" -e dlm &
+    "$TERMINAL" "$CLASS_FLAG" "$WIN_CLASS" -e dlm &
 }
 
 if ! command -v hyprctl >/dev/null 2>&1; then
@@ -20,7 +24,7 @@ if ! command -v hyprctl >/dev/null 2>&1; then
     exit 0
 fi
 
-out="$(hyprctl dispatch exec "$WIN_RULES $TERMINAL --class $WIN_CLASS -e dlm" 2>&1)"
+out="$(hyprctl dispatch exec "$WIN_RULES $TERMINAL $CLASS_FLAG $WIN_CLASS -e dlm" 2>&1)"
 rc=$?
 
 if [ $rc -ne 0 ] || printf '%s' "$out" | grep -qi 'unknown\|invalid\|error'; then

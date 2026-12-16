@@ -34,8 +34,18 @@ install_manifest() {
         return 0
     fi
     mkdir -p "$target_dir"
-    sed "s|@DLM_HOST_PATH@|$HOST_PATH|" "$SCRIPT_DIR/$template" \
-        > "$target_dir/$HOST_NAME.json"
+    python3 - "$SCRIPT_DIR/$template" "$target_dir/$HOST_NAME.json" "$HOST_PATH" <<'PY'
+import json
+import sys
+
+template_path, output_path, host_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(template_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["path"] = host_path
+with open(output_path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
     echo "  ✓ $target_dir/$HOST_NAME.json"
 }
 

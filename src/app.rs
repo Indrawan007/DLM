@@ -250,6 +250,46 @@ impl DownloadTask {
     }
 }
 
+fn is_http_url_ci(value: &str) -> bool {
+    let value = value.trim();
+    value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || value
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn validate_incoming_url(raw: &str) -> Result<String, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("URL tidak boleh mengandung karakter kontrol");
+    }
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("URL kosong — tempel atau ketik link http(s)://");
+    }
+    if url.len() > MAX_URL_INPUT {
+        return Err("URL terlalu panjang (maks 8192 byte)");
+    }
+    if !is_http_url_ci(url) {
+        return Err("URL harus diawali http:// atau https://");
+    }
+    Ok(url.to_string())
+}
+
+fn clean_referer_url(raw: Option<String>) -> Option<String> {
+    raw.filter(|value| !value.chars().any(char::is_control))
+        .map(|value| value.trim().to_string())
+        .filter(|value| is_http_url_ci(value))
+}
+
+fn status_accepts_error(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Probing | Status::Downloading | Status::Merging
+    )
+}
+
 /// Status yang membuat sebuah URL dianggap duplikat (lihat
 /// `DownloadTask::blocks_duplicate`).
 ///
@@ -652,35 +692,26 @@ impl App {
         source: UrlSource,
     ) -> bool {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
-        // socket browser). Dialog membatasi ketikan 2048 char, tapi jalur
-        // clipboard/socket sebelumnya lolos tanpa batas panjang dan tanpa
-        // cek skema di titik ini.
-        let url = url.trim().to_string();
-        if url.is_empty() {
-            if source == UrlSource::Manual {
-                self.add_error = Some("URL kosong — tempel atau ketik link http(s)://".into());
+        // socket browser). Dialog membatasi ketikan MAX_URL_INPUT byte, tapi
+        // jalur clipboard/socket sebelumnya lolos tanpa batas panjang, cek
+        // karakter kontrol, dan cek skema di titik ini.
+        let url = match validate_incoming_url(&url) {
+            Ok(valid) => valid,
+            Err(reason) => {
+                // Jangan ditelan diam-diam: user menekan Enter / browser
+                // mengirim link, dan kalau tidak ada yang muncul di daftar dia
+                // perlu tahu alasannya.
+                if source == UrlSource::Manual {
+                    self.add_error = Some(reason.into());
+                }
+                diag::log(format!(
+                    "URL ditolak ({}): {}",
+                    reason,
+                    ui::truncate(&url, 60)
+                ));
+                return false;
             }
-            return false;
-        }
-        if url.len() > 8192 || !(url.starts_with("http://") || url.starts_with("https://")) {
-            let reason = if url.len() > 8192 {
-                "URL terlalu panjang (maks 8192 byte)"
-            } else {
-                "URL harus diawali http:// atau https://"
-            };
-            // Jangan ditelan diam-diam: user menekan Enter / browser mengirim
-            // link, dan kalau tidak ada yang muncul di daftar dia perlu tahu
-            // alasannya.
-            if source == UrlSource::Manual {
-                self.add_error = Some(reason.into());
-            }
-            diag::log(format!(
-                "URL ditolak ({}): {}",
-                reason,
-                ui::truncate(&url, 60)
-            ));
-            return false;
-        }
+        };
         if let Some(reason) = self.duplicate_reason(&url) {
             if source_rejects_duplicates(source) {
                 diag::log(format!(
@@ -696,9 +727,7 @@ impl App {
                 ui::truncate(&url, 60)
             ));
         }
-        let referer = referer
-            .map(|value| value.trim().to_string())
-            .filter(|value| value.starts_with("http://") || value.starts_with("https://"));
+        let referer = clean_referer_url(referer);
         // Isi cookie TIDAK pernah dicatat — hanya panjangnya, supaya log
         // diagnostik tidak jadi tempat bocornya sesi login user.
         if let Some(value) = &cookie {
@@ -1415,8 +1444,9 @@ impl App {
             }
             KeyCode::Char(c)
                 if !c.is_control()
-                // Batasi panjang agar paste raksasa tidak OOM (S-03)
-                && self.url_input.len() < MAX_URL_INPUT =>
+                // Batasi panjang dalam byte agar paste/ketikan UTF-8 tidak
+                // melampaui MAX_URL_INPUT atau OOM (S-03)
+                && self.url_input.len().saturating_add(c.len_utf8()) <= MAX_URL_INPUT =>
             {
                 self.add_error = None;
                 let index = cursor_byte_index(&self.url_input, self.url_cursor);
@@ -1447,7 +1477,7 @@ impl App {
         self.add_error = None;
         let candidate = text
             .split_whitespace()
-            .find(|part| part.starts_with("http://") || part.starts_with("https://"))
+            .find(|part| is_http_url_ci(part))
             .or_else(|| text.split_whitespace().next())
             .unwrap_or("");
         let room = MAX_URL_INPUT.saturating_sub(self.url_input.len());
@@ -1848,7 +1878,7 @@ impl App {
             DownloadEvent::Error { task_id, msg } => {
                 let mut fn_ = String::new();
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if task.status != Status::Paused {
+                    if status_accepts_error(&task.status) {
                         fn_ = task.filename.clone();
                         task.status = Status::Error(msg.clone());
                         task.speed_bps = 0.0;
@@ -2529,5 +2559,39 @@ mod tests {
         wait_for_workers_flush(vec![stuck], Duration::from_millis(40)).await;
         assert!(t1.elapsed() >= Duration::from_millis(35));
         assert!(t1.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn incoming_url_and_referer_validation_hardening() {
+        assert_eq!(
+            validate_incoming_url("  HTTPS://Example.COM/file.bin  ").unwrap(),
+            "HTTPS://Example.COM/file.bin"
+        );
+        assert!(validate_incoming_url("https://a.test/f\0x").is_err());
+        assert!(validate_incoming_url("https://a.test/f\x07").is_err());
+        assert!(validate_incoming_url("https://a.test/f\r\nx").is_err());
+        assert!(validate_incoming_url("ftp://a.test/f").is_err());
+        let too_long = format!("https://a.test/{}", "a".repeat(MAX_URL_INPUT));
+        assert!(validate_incoming_url(&too_long).is_err());
+        assert_eq!(
+            clean_referer_url(Some("  HTTP://ref.test/page ".into())),
+            Some("HTTP://ref.test/page".into())
+        );
+        assert_eq!(
+            clean_referer_url(Some("https://ref.test/a\0b".into())),
+            None
+        );
+        assert_eq!(clean_referer_url(Some("file:///etc/passwd".into())), None);
+    }
+
+    #[test]
+    fn error_event_only_overwrites_active_worker_statuses() {
+        assert!(status_accepts_error(&Status::Probing));
+        assert!(status_accepts_error(&Status::Downloading));
+        assert!(status_accepts_error(&Status::Merging));
+        assert!(!status_accepts_error(&Status::Queued));
+        assert!(!status_accepts_error(&Status::Paused));
+        assert!(!status_accepts_error(&Status::Completed));
+        assert!(!status_accepts_error(&Status::Error("lama".into())));
     }
 }

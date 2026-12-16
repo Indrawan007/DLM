@@ -140,9 +140,10 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
                 e
             ));
         }
-        // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
+        // Pastikan hanya owner yang bisa akses bila folder dibuat khusus untuk DLM.
+        // Jangan mengubah izin direktori bersama seperti ~/.cache atau /tmp.
         #[cfg(unix)]
-        {
+        if parent.file_name() == Some(std::ffi::OsStr::new("dlm")) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
@@ -175,7 +176,24 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     }
     let _ = std::fs::remove_file(path);
 
-    UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
+    // Kunci izin file socket itu sendiri agar tetap owner-only meski
+    // DLM_SOCKET_PATH diarahkan ke direktori bersama.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            drop(listener);
+            let _ = std::fs::remove_file(path);
+            return Err(format!(
+                "⚠ Gagal mengatur izin socket {}: {}",
+                path.display(),
+                e
+            ));
+        }
+    }
+    Ok(listener)
 }
 
 /// Masih adakah proses yang mendengarkan di path ini?
@@ -189,7 +207,27 @@ fn write_discovery_file(path: &Path) {
     if let Some(cfg) = dirs::config_dir() {
         let disc_dir = cfg.join("dlm");
         let _ = std::fs::create_dir_all(&disc_dir);
-        let _ = std::fs::write(disc_dir.join("socket.path"), path.display().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&disc_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let disc_path = disc_dir.join("socket.path");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&disc_path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::io::Write::write_all(&mut file, path.display().to_string().as_bytes());
+        }
     }
 }
 
@@ -259,10 +297,11 @@ fn parse_request(line: &str) -> ParsedLine {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             return ParsedLine::NoUrl;
         };
-        let Some(url) = value.get("url").and_then(|field| field.as_str()) else {
+        let Some(raw_url) = value.get("url").and_then(|field| field.as_str()) else {
             return ParsedLine::NoUrl;
         };
-        if !is_http_url(url) || url.chars().any(char::is_control) {
+        let url = raw_url.trim();
+        if raw_url.chars().any(char::is_control) || !is_http_url(url) {
             return ParsedLine::InvalidScheme;
         }
         if url.len() > MAX_URL {
@@ -340,7 +379,12 @@ fn parse_request(line: &str) -> ParsedLine {
 
 fn is_http_url(value: &str) -> bool {
     let value = value.trim();
-    value.starts_with("http://") || value.starts_with("https://")
+    value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || value
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 #[cfg(test)]
@@ -879,5 +923,41 @@ mod tests {
         ] {
             assert_eq!(parse_request(bad), request("https://a.test/f.bin"));
         }
+    }
+
+    #[test]
+    fn json_url_is_trimmed_and_scheme_is_case_insensitive() {
+        assert_eq!(
+            parse_request(r#"{"url":"  HTTPS://example.com/file.bin  "}"#),
+            request("HTTPS://example.com/file.bin")
+        );
+        assert_eq!(
+            parse_request(r#"{"url":"HTTP://example.com/plain"}"#),
+            request("HTTP://example.com/plain")
+        );
+        assert_eq!(
+            parse_request(r#"{"url":" https://example.com/\u0000bad "}"#),
+            ParsedLine::InvalidScheme
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dlm-sock-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.join("test.sock");
+        let (tx, _rx) = mpsc::channel(4);
+        serve_on(sock.clone(), tx);
+        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+        // Folder non-"dlm" tidak boleh diubah paksa izinnya oleh bind_socket.
+        assert_eq!(dir_mode, 0o755);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

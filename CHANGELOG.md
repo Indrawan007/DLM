@@ -9,6 +9,40 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.4] - 2026-12-16
+
+### Security
+
+- **Kebijakan redirect manual untuk perlindungan cookie lintas origin
+  (`src/download.rs`).** `Downloader::build_client()` kini memakai
+  `redirect::Policy::none()`, dan seluruh permintaan HTTP mengikuti redirect
+  lewat `send_with_origin_redirects()` (maks 10 hop) yang memverifikasi ulang
+  origin (`skema + host + port`), mencopot `Cookie` secara permanen setelah
+  berpindah origin atau turun `https` → `http` (termasuk rantai `A -> B -> A`),
+  serta menolak `Location` dengan karakter kontrol atau skema non-HTTP(S).
+- **Hardening izin berkas lokal & socket Unix (`src/server.rs`, `src/config.rs`,
+  `src/db.rs`).** Socket Unix dikunci ke `0o600` setelah `bind()` tanpa
+  mengubah izin folder bersama non-`dlm`, `socket.path` ditulis dengan `0o600`
+  di dalam folder `0o700`, `config.toml` ditulis atomik via berkas sementara
+  `0o600` + `sync_all()` + `rename()`, dan `dlm.db` dikunci ke `0o600` dengan
+  `busy_timeout` 5 detik.
+
+### Fixed
+
+- **Validasi URL & transisi status (`src/app.rs`, `src/server.rs`,
+  `browser/dlm-host.py`).** `validate_incoming_url()` dan
+  `clean_referer_url()` menolak karakter kontrol sebelum `trim()` dan
+  menerima skema HTTP(S) case-insensitive; `handle_add_dialog_key` memeriksa
+  `len + c.len_utf8() <= MAX_URL_INPUT`; `DownloadEvent::Error` hanya menimpa
+  status worker aktif (`Probing`/`Downloading`/`Merging`); `parse_request()` dan
+  `dlm-host.py` melakukan `trim()` pada URL JSON sesudah cek karakter kontrol;
+  serta `dlm-host.py` menutup `sock.makefile("rb")` lewat context manager.
+- **Perbaikan minor UI & skrip instalasi (`src/ui.rs`, `browser/install.sh`,
+  `hyprland/dlm.sh`).** `draw_stats` memotong `largest_file` sesuai lebar box,
+  `browser/install.sh` menyisipkan path native host dengan serializer JSON
+  Python (aman terhadap `|`, `&`, `\`, dan tanda kutip), serta
+  `hyprland/dlm.sh` memakai `--app-id` untuk terminal `foot`/`footclient`.
+
 ## [0.23.3] - 2026-12-16
 
 ### Fixed

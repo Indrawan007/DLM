@@ -102,9 +102,20 @@ impl Database {
         let db_path = Self::db_path()?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent.file_name() == Some(std::ffi::OsStr::new("dlm")) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Gagal buka DB: {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         init_schema(&conn)?;
         Ok(Self { conn })
     }

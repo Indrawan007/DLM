@@ -567,7 +567,10 @@ fn draw_stats(frame: &mut Frame, app: &App) {
         format!("  Total Downloaded: {}", format_bytes(s.total_bytes)),
         format!(
             "  Largest File    : {} ({})",
-            s.largest_file,
+            truncate(
+                &s.largest_file,
+                (inner.width as usize).saturating_sub(33).max(8),
+            ),
             format_bytes(s.largest_size)
         ),
         String::new(),

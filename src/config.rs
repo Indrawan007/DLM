@@ -235,14 +235,47 @@ impl Config {
     fn save_to(&self, config_path: &Path) -> Result<()> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent.file_name() == Some(std::ffi::OsStr::new("dlm")) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let content = format!(
             "# DLM v{} Configuration\n\n{}",
             crate::VERSION,
             toml::to_string_pretty(self)?
         );
-        std::fs::write(config_path, content)?;
-        Ok(())
+        let tmp_path = {
+            let mut s = config_path.as_os_str().to_os_string();
+            s.push(format!(".tmp.{}", std::process::id()));
+            PathBuf::from(s)
+        };
+        let write_result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, config_path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     pub fn config_path() -> Result<PathBuf> {

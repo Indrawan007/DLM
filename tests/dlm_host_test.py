@@ -214,6 +214,14 @@ rc, res = run(frame({"ping": True}) + frame({"url": "https://a.test/setelah-ping
 check("ping diikuti URL dalam sesi yang sama", (rc, res),
       (0, [{"status": "ok"}, {"status": "ok"}]))
 
+rc, res = run(frame({"url": "  HTTPS://a.test/besar  ", "referer": "HTTP://ref.test/p"}), live)
+check("skema uppercase diterima dan URL di-trim sebelum dikirim", (rc, res),
+      (0, [{"status": "ok", "referer": "HTTP://ref.test/p"}]))
+
+rc, res = run(frame({"url": "https://a.test/\x00evil"}), live)
+check("URL dengan karakter kontrol ditolak", (rc, res),
+      (0, [{"status": "error", "msg": "url tidak valid"}]))
+
 rc, res = run(b"", live)
 check("EOF browser -> exit bersih", (rc, res), (0, []))
 
