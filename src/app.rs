@@ -1218,6 +1218,8 @@ impl App {
             }
         }
 
+        // Kembalikan terminal dulu agar pengguna tidak tertahan di raw mode
+        // selagi worker aktif menyelesaikan flush terakhir `PwritePipe`.
         disable_raw_mode()?;
         execute!(
             terminal.backend_mut(),
@@ -1225,6 +1227,9 @@ impl App {
             LeaveAlternateScreen
         )?;
         terminal.show_cursor()?;
+
+        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = self.task_locks.values().cloned().collect();
+        wait_for_workers_flush(locks, Duration::from_secs(2)).await;
 
         // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
         if let Some(our_path) = &self.socket_path {
@@ -2094,15 +2099,45 @@ pub fn format_speed(bps: f64) -> String {
     }
 }
 
+/// Tunggu secara paralel agar seluruh worker aktif melepas `task_lock`
+/// (selesai meng-flush `.dlm-part`/`.dlm-chunks`) maksimal selama `limit`.
+async fn wait_for_workers_flush(locks: Vec<Arc<tokio::sync::Mutex<()>>>, limit: Duration) {
+    if locks.is_empty() {
+        return;
+    }
+    let handles: Vec<_> = locks
+        .into_iter()
+        .map(|lock| {
+            tokio::spawn(async move {
+                let _ = lock.lock().await;
+            })
+        })
+        .collect();
+    let waiters = handles.iter().map(|h| h.abort_handle()).collect::<Vec<_>>();
+    let done = tokio::time::timeout(limit, async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+    if done.is_err() {
+        for abort in waiters {
+            abort.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
         remove_part_files, source_rejects_duplicates, status_blocks_duplicate, unique_filename,
-        url_is_same, DownloadTask, Status, UrlSource,
+        url_is_same, wait_for_workers_flush, DownloadTask, Status, UrlSource,
     };
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("dlm-test-{tag}-{}", std::process::id()));
@@ -2473,5 +2508,26 @@ mod tests {
         ));
         assert!(url_is_same(original, None, original));
         assert!(!url_is_same(original, None, final_url));
+    }
+
+    #[tokio::test]
+    async fn wait_for_workers_flush_waits_for_release_and_times_out_cleanly() {
+        let fast = Arc::new(tokio::sync::Mutex::new(()));
+        let fast_guard = fast.clone().lock_owned().await;
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(fast_guard);
+        });
+        let t0 = Instant::now();
+        wait_for_workers_flush(vec![fast], Duration::from_secs(1)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(25));
+        releaser.await.unwrap();
+
+        let stuck = Arc::new(tokio::sync::Mutex::new(()));
+        let _stuck_guard = stuck.clone().lock_owned().await;
+        let t1 = Instant::now();
+        wait_for_workers_flush(vec![stuck], Duration::from_millis(40)).await;
+        assert!(t1.elapsed() >= Duration::from_millis(35));
+        assert!(t1.elapsed() < Duration::from_millis(500));
     }
 }

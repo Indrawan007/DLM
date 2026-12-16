@@ -709,6 +709,13 @@ impl Downloader {
                     }
                     return Ok(head_info);
                 }
+                Ok(resp) if is_retryable_status(resp.status()) && attempt < 3 => {
+                    let wait = retry_after_header(&resp)
+                        .map(|d| d.min(Duration::from_secs(5)))
+                        .unwrap_or_else(|| Duration::from_secs(attempt));
+                    drop(resp);
+                    tokio::time::sleep(wait).await;
+                }
                 Ok(_) => {
                     return self
                         .probe_via_get(
@@ -2958,9 +2965,22 @@ async fn finalize_pwrite_file(
 /// Migrasikan sisa unduhan multi-chunk format lama (`.part.N` dari v0.21.0 atau
 /// lebih awal) ke satu berkas `.dlm-part` + sidecar `dlm-pwrite-v1` sekali saja.
 async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, num_chunks: usize) {
+    let oversized = migrate_legacy_parts_with_report(output_path, total_size, num_chunks).await;
+    for (idx, src_len, max_size) in oversized {
+        crate::diag::log(format!(
+            "⚠ Migrasi .part.{idx} ({src_len} B) melebihi batas chunk ({max_size} B), dilewati"
+        ));
+    }
+}
+
+async fn migrate_legacy_parts_with_report(
+    output_path: &Path,
+    total_size: u64,
+    num_chunks: usize,
+) -> Vec<(usize, u64, u64)> {
     let part_path = unified_part_path(output_path);
     if part_path.exists() || total_size == 0 {
-        return;
+        return Vec::new();
     }
     let layout_text = tokio::fs::read_to_string(chunk_layout_path(output_path))
         .await
@@ -2975,14 +2995,15 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
         .iter()
         .any(|c| part_file_path(output_path, c.index).exists());
     if !has_any_legacy {
-        return;
+        return Vec::new();
     }
 
     let out_owned = output_path.to_path_buf();
     let chunks_owned = legacy_chunks.clone();
-    let migrated = tokio::task::spawn_blocking(move || -> Result<Vec<SavedSegment>> {
+    type MigrationResult = (Vec<SavedSegment>, Vec<(usize, u64, u64)>);
+    let migrated = tokio::task::spawn_blocking(move || -> Result<MigrationResult> {
         let migrate_tmp = unified_part_migrate_path(&out_owned);
-        let result = (|| -> Result<Vec<SavedSegment>> {
+        let result = (|| -> Result<MigrationResult> {
             let dest = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2991,13 +3012,16 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
                 .open(&migrate_tmp)?;
             dest.set_len(total_size)?;
             let mut saved = Vec::with_capacity(chunks_owned.len());
+            let mut oversized = Vec::new();
             let mut copy_buf = vec![0u8; 256 * 1024];
             for chunk in &chunks_owned {
                 let p = part_file_path(&out_owned, chunk.index);
                 let mut flushed = 0u64;
                 if let Ok(mut src) = std::fs::File::open(&p) {
                     let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
-                    if src_len > 0 && src_len <= chunk.size {
+                    if src_len > chunk.size {
+                        oversized.push((chunk.index, src_len, chunk.size));
+                    } else if src_len > 0 {
                         let mut offset = chunk.start;
                         loop {
                             let n = std::io::Read::read(&mut src, &mut copy_buf)?;
@@ -3021,7 +3045,7 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
             drop(dest);
             std::fs::rename(&migrate_tmp, unified_part_path(&out_owned))?;
             sync_dir_blocking(&out_owned);
-            Ok(saved)
+            Ok((saved, oversized))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&migrate_tmp);
@@ -3031,28 +3055,34 @@ async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, nu
     .await;
 
     match migrated {
-        Ok(Ok(saved)) => match save_pwrite_layout(output_path, total_size, &saved).await {
-            Ok(()) => {
-                for chunk in &legacy_chunks {
-                    let _ = tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
+        Ok(Ok((saved, oversized))) => {
+            match save_pwrite_layout(output_path, total_size, &saved).await {
+                Ok(()) => {
+                    for chunk in &legacy_chunks {
+                        let _ =
+                            tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
+                    }
+                    crate::diag::log(format!(
+                        "↻ Migrasi {} berkas .part.N lama ke pwrite tunggal selesai",
+                        legacy_chunks.len()
+                    ));
                 }
-                crate::diag::log(format!(
-                    "↻ Migrasi {} berkas .part.N lama ke pwrite tunggal selesai",
-                    legacy_chunks.len()
-                ));
+                Err(err) => {
+                    // Hapus `.dlm-part` hasil migrasi agar percobaan berikutnya bisa
+                    // mengulang migrasi dari `.part.N` yang masih utuh.
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    crate::diag::log(format!("⚠ Gagal menulis state migrasi .part.N: {err}"));
+                }
             }
-            Err(err) => {
-                // Hapus `.dlm-part` hasil migrasi agar percobaan berikutnya bisa
-                // mengulang migrasi dari `.part.N` yang masih utuh.
-                let _ = tokio::fs::remove_file(&part_path).await;
-                crate::diag::log(format!("⚠ Gagal menulis state migrasi .part.N: {err}"));
-            }
-        },
+            oversized
+        }
         Ok(Err(err)) => {
             crate::diag::log(format!("⚠ Migrasi .part.N lama gagal: {err}"));
+            Vec::new()
         }
         Err(err) => {
             crate::diag::log(format!("⚠ Task migrasi .part.N lama gagal: {err}"));
+            Vec::new()
         }
     }
 }
@@ -7786,6 +7816,78 @@ s0.ts
             super::seed_chunk_progress_sync(&output, 1_000, 2),
             vec![120, 80]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_headers_retries_transient_503_before_succeeding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                methods.push(first_line);
+                if i == 0 {
+                    let resp = concat!(
+                        "HTTP/1.1 503 Service Unavailable\r\n",
+                        "Retry-After: 1\r\n",
+                        "Content-Length: 0\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Length: 4096\r\n",
+                        "Accept-Ranges: bytes\r\n",
+                        "Content-Disposition: attachment; filename=\"ok.bin\"\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            methods
+        });
+
+        let dl = super::Downloader::new(2, std::sync::Arc::new(RateLimiter::new(0)), "dlm-uji")
+            .unwrap();
+        let url = format!("http://{addr}/ok.bin");
+        let info = dl
+            .probe(&url, None, None, None, None, None)
+            .await
+            .expect("probe harus pulih dari 503 sementara di HEAD");
+        assert_eq!(info.filename, "ok.bin");
+        assert_eq!(info.total_size, 4096);
+        assert!(info.accept_ranges);
+
+        let methods = server.await.unwrap();
+        assert_eq!(methods.len(), 2);
+        assert!(methods[0].starts_with("HEAD "));
+        assert!(methods[1].starts_with("HEAD "));
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_parts_reports_and_skips_oversized_part() {
+        let dir = work_dir_for_test("legacy-migrate-oversized");
+        let output = dir.join("oversized.bin");
+        // Chunk 0 berukuran 500 B, jadi `.part.0` 600 B harus dilewati dan dilaporkan.
+        std::fs::write(super::part_file_path(&output, 0), vec![7u8; 600]).unwrap();
+        std::fs::write(super::part_file_path(&output, 1), vec![9u8; 100]).unwrap();
+
+        let oversized = super::migrate_legacy_parts_with_report(&output, 1_000, 2).await;
+
+        assert_eq!(oversized, vec![(0, 600, 500)]);
+        let saved = super::load_pwrite_layout(&output, 1_000)
+            .await
+            .expect("state migrasi sah");
+        assert_eq!(saved[0].flushed, 0);
+        assert_eq!(saved[1].flushed, 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

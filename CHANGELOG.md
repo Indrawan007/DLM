@@ -9,6 +9,28 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.23.2] - 2026-12-16
+
+### Fixed
+
+- **Retry status sementara pada probe `HEAD` sebelum fallback ke `GET`.**
+  `probe_headers` kini mengulang status sementara yang dikenali
+  `is_retryable_status` (`408`/`425`/`429`/`500`/`502`/`503`/`504`) hingga 3
+  percobaan — menghormati `Retry-After` yang dibatasi maksimal 5 detik —
+  sebelum jatuh ke `probe_via_get`.
+- **Tunggu singkat flush worker saat keluar aplikasi.** Setelah menyimpan
+  progres ke DB, membatalkan token, dan memulihkan terminal dari raw mode,
+  `App::run` kini memanggil `wait_for_workers_flush` (paralel, batas 2 detik)
+  supaya worker aktif sempat menuntaskan flush `PwritePipe` dan penulisan
+  sidecar `.dlm-chunks` sebelum runtime berakhir.
+- **Pencatatan diagnostik untuk `.part.N` legacy yang melebihi batas chunk.**
+  `migrate_legacy_parts_if_present` kini mencatat peringatan ke ring buffer
+  diagnostik alih-alih melewatkannya secara diam-diam saat `src_len > chunk.size`.
+- **Konsistensi byte UTF-8 & anti-karakter kontrol di ekstensi browser.**
+  `cookiesFor` di `browser/extension/background.js` kini mengukur `MAX_COOKIE`
+  dalam byte UTF-8 (`TextEncoder`), dan `isHttpUrl` menolak karakter kontrol
+  agar selaras dengan `dlm-host.py` dan `server.rs`.
+
 ## [0.23.1] - 2026-12-16
 
 ### Fixed

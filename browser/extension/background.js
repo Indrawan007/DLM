@@ -149,7 +149,11 @@ function getSettings() {
 // ── Pembantu ────────────────────────────────────────────────────────────────
 
 function isHttpUrl(url) {
-    return typeof url === "string" && /^https?:\/\//i.test(url);
+    return (
+        typeof url === "string" &&
+        !/[\u0000-\u001f\u007f-\u009f]/.test(url) &&
+        /^https?:\/\//i.test(url)
+    );
 }
 
 function isSkippedScheme(url) {
@@ -191,8 +195,9 @@ function cookiesFor(url) {
                 // membuat server menolak dengan cara yang sulit dijelaskan,
                 // jadi kalau kepanjangan lebih baik tidak dikirim sama sekali.
                 // Panjangnya boleh disebut di log — isinya tidak.
-                if (header.length > MAX_COOKIE) {
-                    console.warn("DLM: cookie " + header.length + " byte, terlalu besar — tidak dikirim");
+                const cookieBytes = new TextEncoder().encode(header).length;
+                if (cookieBytes > MAX_COOKIE) {
+                    console.warn("DLM: cookie " + cookieBytes + " byte, terlalu besar — tidak dikirim");
                     resolve("");
                     return;
                 }
