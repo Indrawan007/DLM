@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
@@ -362,6 +363,24 @@ const WRITE_BUF_SIZE: usize = 256 * 1024;
 /// kecepatan unduh tertahan oleh frame rate TUI. Throttling 75 ms menjaga
 /// progress bar halus (~13 FPS per chunk) tanpa backpressure ke jaringan.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(75);
+
+/// Interval pelaporan kemajuan tengah-segmen HLS ke TUI.
+const HLS_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Ambang ukuran minimum untuk masuk jalur multi-chunk (256 KiB).
+const MULTI_CHUNK_MIN_SIZE: u64 = 256 * 1024;
+
+/// Ukuran minimum setengah potongan saat memecah sisa range (work stealing).
+/// Segmen hanya dibelah bila sisa byte-nya >= 2 * nilai ini (1 MiB), sehingga
+/// kedua bagian hasil pecahan masing-masing minimal 512 KiB.
+const MIN_STEAL_HALF_BYTES: u64 = 512 * 1024;
+
+/// Batas maksimum total segmen dinamis (awal + hasil work stealing) agar
+/// jumlah file `.part.N` tetap terkendali.
+const MAX_DYNAMIC_SEGMENTS: usize = 128;
+
+/// Ukuran batch ciphertext AES-128 sebelum didekripsi di blocking threadpool.
+const DECRYPT_BATCH_SIZE: usize = 256 * 1024;
 
 /// Batas percobaan ulang berturut-turut TANPA kemajuan untuk satu chunk
 /// (atau single-stream) sebelum kegagalan diteruskan ke atas.
@@ -904,7 +923,7 @@ impl Downloader {
                 .await;
         }
 
-        if !info.accept_ranges || info.total_size == 0 || info.total_size < 1_048_576 {
+        if !info.accept_ranges || info.total_size == 0 || info.total_size < MULTI_CHUNK_MIN_SIZE {
             tx.send(DownloadEvent::Started {
                 task_id: tid.clone(),
                 num_chunks: 1,
@@ -1479,9 +1498,13 @@ impl Downloader {
         // `RateLimiter`-nya global — batas bandwidth pilihan user tetap satu
         // angka untuk seluruh jendela, bukan dikalikan per segmen.
         let window = segment_window(self.num_chunks);
+        // Penghitung bersama byte yang sedang diterima di tengah segmen aktif,
+        // supaya TUI menerima kemajuan halus tanpa menunggu segmen utuh selesai.
+        let in_flight = Arc::new(AtomicU64::new(0));
         // Diikat lebih dulu: blok `async move` menangkap dengan memindahkan,
         // sementara token yang sama masih dibutuhkan `select!` di bawah.
         let token = &cancel;
+        let live_bytes = &in_flight;
         // Di-`Box::pin` supaya `next()` di bawah selalu bisa dipakai: stream
         // hasil `buffer_unordered` tidak dijamin `Unpin`, dan `StreamExt::next`
         // menuntutnya.
@@ -1493,12 +1516,18 @@ impl Downloader {
                     // nomor segmen yang disebut pesan tetap nomor menurut
                     // playlist walau segmennya selesai tidak berurutan.
                     let nomor = segment.position + 1;
-                    self.fetch_segment(&segment, info, token)
+                    self.fetch_segment(&segment, info, token, Arc::clone(live_bytes))
                         .await
                         .with_context(|| format!("segmen ke-{nomor} gagal"))
                 })
                 .buffer_unordered(window),
         );
+
+        let mut progress_tick = tokio::time::interval(HLS_PROGRESS_INTERVAL);
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Lewati tick pertama yang langsung berbunyi agar transfer sangat cepat
+        // tidak memicu laporan tengah-segmen palsu.
+        progress_tick.tick().await;
 
         // Segmen selesai dalam urutan apa pun, tapi yang dihitung di sini hanya
         // "satu lagi selesai" — `state` tetap satu pemilik dan tidak perlu
@@ -1509,6 +1538,17 @@ impl Downloader {
         while !dibatalkan {
             let berikutnya = tokio::select! {
                 _ = cancel.cancelled() => None,
+                _ = progress_tick.tick() => {
+                    let live = in_flight.load(Ordering::Relaxed);
+                    if live > 0 {
+                        let _ = tx.try_send(DownloadEvent::ChunkProgress {
+                            task_id: tid.clone(),
+                            chunk_index: 0,
+                            downloaded: state.bytes.saturating_add(live),
+                        });
+                    }
+                    continue;
+                }
                 item = results.next() => item,
             };
             let Some(outcome) = berikutnya else {
@@ -1568,7 +1608,7 @@ impl Downloader {
 
     /// Unduh satu segmen sampai lengkap, dengan retry untuk kegagalan sementara.
     ///
-    /// Part file hanya di-rename setelah seluruh segmen masuk dan di-fsync,
+    /// Part file hanya di-rename setelah seluruh segmen masuk dan di-flush,
     /// jadi berkas tanpa akhiran `.part` selalu berarti "segmen ini utuh" —
     /// itulah penanda resume-nya, dan alasan satu segmen yang terpotong tidak
     /// pernah masuk ke hasil penggabungan. Untuk segmen terenkripsi "utuh"
@@ -1579,6 +1619,7 @@ impl Downloader {
         segment: &PendingSegment,
         info: &FileInfo,
         cancel: &CancellationToken,
+        in_flight: Arc<AtomicU64>,
     ) -> Result<SegmentOutcome> {
         let part_path = segment_part_path(&segment.destination);
         let mut attempt = 0u32;
@@ -1586,7 +1627,8 @@ impl Downloader {
             // Satu percobaan = satu future yang dibuat dari nol: part file
             // ditulis ulang tiap percobaan, jadi tidak ada state yang dibawa
             // antar percobaan kecuali nomor attempt di atas.
-            let percobaan = self.fetch_segment_once(segment, &part_path, info, cancel);
+            let percobaan =
+                self.fetch_segment_once(segment, &part_path, info, cancel, Arc::clone(&in_flight));
             match percobaan.await {
                 Ok(SegmentOutcome::Cancelled) => return Ok(SegmentOutcome::Cancelled),
                 Ok(SegmentOutcome::Complete(bytes)) => {
@@ -1623,15 +1665,16 @@ impl Downloader {
     ///
     /// Untuk segmen terenkripsi, byte yang datang dari jaringan adalah
     /// ciphertext dan yang ditulis ke part file adalah plaintext-nya. Dekripsi
-    /// berjalan di dalam loop penerimaan yang sama, bukan dalam lintasan
-    /// terpisah sesudah segmen selesai, supaya segmen sebesar apa pun tidak
-    /// pernah perlu ditahan utuh di memori.
+    /// dibatch per `DECRYPT_BATCH_SIZE` dan dijalankan di blocking threadpool
+    /// supaya loop jaringan tidak tertahan komputasi AES software, tanpa perlu
+    /// menahan seluruh segmen utuh di memori.
     async fn fetch_segment_once(
         &self,
         segment: &PendingSegment,
         part_path: &Path,
         info: &FileInfo,
         cancel: &CancellationToken,
+        in_flight: Arc<AtomicU64>,
     ) -> Result<SegmentOutcome> {
         let url = segment.url.as_str();
         let byte_range = segment.byte_range;
@@ -1696,9 +1739,10 @@ impl Downloader {
         // PLAINTEXT yang masuk part file (dipakai progress dan hasil akhir).
         let mut written = 0u64;
         let mut disimpan = 0u64;
-        let mut decryptor = segment.cipher.map(SegmentDecryptor::new);
-        // Dipakai ulang antar chunk supaya tidak ada alokasi per chunk.
-        let mut buffer: Vec<u8> = Vec::new();
+        let mut live_guard = InFlightGuard::new(in_flight);
+        let mut decrypt_state: Option<(SegmentDecryptor, Vec<u8>, Vec<u8>)> = segment
+            .cipher
+            .map(|cipher| (SegmentDecryptor::new(cipher), Vec::new(), Vec::new()));
         loop {
             let next = tokio::select! {
                 biased;
@@ -1712,15 +1756,28 @@ impl Downloader {
                 break;
             };
             let data = chunk.context("koneksi segmen terputus")?;
-            match decryptor.as_mut() {
-                Some(decryptor) => {
-                    decryptor.push(&data, &mut buffer);
-                    writer.write_all(&buffer).await?;
-                    disimpan += buffer.len() as u64;
+            match decrypt_state.take() {
+                Some((dec, mut cbuf, pbuf)) => {
+                    cbuf.extend_from_slice(&data);
+                    decrypt_state = Some(if cbuf.len() >= DECRYPT_BATCH_SIZE {
+                        let (dec, mut cbuf, pbuf) = decrypt_batch(dec, cbuf, pbuf, false).await?;
+                        cbuf.clear();
+                        if !pbuf.is_empty() {
+                            writer.write_all(&pbuf).await?;
+                            let plain_len = pbuf.len() as u64;
+                            disimpan += plain_len;
+                            live_guard.add(plain_len);
+                        }
+                        (dec, cbuf, pbuf)
+                    } else {
+                        (dec, cbuf, pbuf)
+                    });
                 }
                 None => {
                     writer.write_all(&data).await?;
-                    disimpan += data.len() as u64;
+                    let len = data.len() as u64;
+                    disimpan += len;
+                    live_guard.add(len);
                 }
             }
             written += data.len() as u64;
@@ -1756,18 +1813,23 @@ impl Downloader {
         // Blok terakhir baru bisa dikerjakan di sini: padding PKCS#7 ada di
         // blok itu, jadi panjang plaintext yang sebenarnya baru diketahui
         // sesudah seluruh ciphertext masuk.
-        if let Some(decryptor) = decryptor.as_mut() {
-            decryptor.finish(&mut buffer)?;
-            writer.write_all(&buffer).await?;
-            disimpan += buffer.len() as u64;
+        if let Some((dec, cbuf, pbuf)) = decrypt_state.take() {
+            let (_, _, pbuf) = decrypt_batch(dec, cbuf, pbuf, true).await?;
+            if !pbuf.is_empty() {
+                writer.write_all(&pbuf).await?;
+                let plain_len = pbuf.len() as u64;
+                disimpan += plain_len;
+                live_guard.add(plain_len);
+            }
         }
-        // Flush + fsync SEBELUM rename. Tanpa ini, crash sesaat setelah rename
-        // bisa meninggalkan segmen 0 byte yang dianggap lengkap oleh resume dan
-        // ikut tergabung sebagai lubang di tengah video.
+        // Flush sebelum rename (tanpa fsync per segmen: ratusan/ribuan fsync
+        // menghambat I/O disk pada SSD/HDD). `merge_segments_blocking` tetap
+        // memanggil `sync_all()` penuh pada berkas akhir dan direktori sebelum
+        // direktori segmen dihapus, dan `download_stream` mengulang segmen 0
+        // byte saat resume.
         writer.flush().await?;
-        let mut file = writer.into_inner();
-        sync_file(&mut file).await?;
-        drop(file);
+        drop(writer);
+        live_guard.clear();
         Ok(SegmentOutcome::Complete(disimpan))
     }
 
@@ -1905,47 +1967,104 @@ impl Downloader {
         tx: mpsc::Sender<DownloadEvent>,
         cancel: CancellationToken,
     ) -> Result<()> {
+        self.download_chunked_with_config(
+            info,
+            output_path,
+            num_chunks,
+            task_id,
+            tx,
+            cancel,
+            MIN_STEAL_HALF_BYTES,
+            MAX_DYNAMIC_SEGMENTS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_chunked_with_config(
+        &self,
+        info: &FileInfo,
+        output_path: &Path,
+        num_chunks: usize,
+        task_id: &str,
+        tx: mpsc::Sender<DownloadEvent>,
+        cancel: CancellationToken,
+        min_split_half: u64,
+        max_segments: usize,
+    ) -> Result<()> {
         let total_size = info.total_size;
-        let chunks = chunk_plan(total_size, num_chunks);
+        let has_saved_layout = load_chunk_layout(output_path, total_size).await;
+        let initial_chunks = has_saved_layout
+            .clone()
+            .unwrap_or_else(|| chunk_plan(total_size, num_chunks));
+        let mut coordinator = WorkCoordinator::new(
+            initial_chunks.clone(),
+            total_size,
+            num_chunks,
+            min_split_half,
+            max_segments,
+        );
+        if has_saved_layout.is_some() {
+            coordinator.layout_dirty = true;
+        }
+        // Seed progress dari part file yang sudah ada di disk (termasuk hasil
+        // work stealing dari sesi sebelumnya bila ada `.dlm-chunks`).
+        for chunk in &initial_chunks {
+            let part_path = part_file_path(output_path, chunk.index);
+            let existing = file_size(&part_path).await;
+            if existing > chunk.size {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                coordinator.set_claimed(chunk.index, 0);
+            } else if existing == chunk.size {
+                coordinator.mark_done(chunk.index);
+            } else if existing > 0 {
+                coordinator.set_claimed(chunk.index, existing);
+            }
+        }
+        let coordinator = Arc::new(Mutex::new(coordinator));
+        let layout_lock = Arc::new(Mutex::new(()));
         // Token anak: pembatalan user pada `cancel` otomatis membatalkan semua
         // chunk, dan bila SATU chunk gagal permanen kita membatalkan
         // `chunk_cancel` agar chunk lain langsung meng-flush buffer lalu keluar
         // bersih (tanpa `abort()` mendadak yang membuang buffer tulis).
         let chunk_cancel = cancel.child_token();
-        let mut join_set: JoinSet<(usize, Result<()>)> = JoinSet::new();
+        let shared = ChunkShared {
+            tx: tx.clone(),
+            cancel: chunk_cancel.clone(),
+            task_id: task_id.to_string(),
+            // Satu limiter yang sama untuk SEMUA chunk dan SEMUA task:
+            // limit di config berlaku untuk total bandwidth aplikasi,
+            // bukan per-unduhan.
+            limiter: Arc::clone(&self.limiter),
+            referer: info.referer.clone(),
+            cookie: info.cookie.clone(),
+            coordinator: Arc::clone(&coordinator),
+            layout_lock: Arc::clone(&layout_lock),
+            output_path: output_path.to_path_buf(),
+        };
+        if has_saved_layout.is_some() {
+            emit_bucket_progress(&shared, true).await;
+        }
 
-        for chunk in &chunks {
+        let mut join_set: JoinSet<(usize, Result<()>)> = JoinSet::new();
+        for worker_index in 0..num_chunks {
             let client = self.client.clone();
             let url = info.url.clone();
-            let chunk = chunk.clone();
-            let index = chunk.index;
-            let part_path = part_file_path(output_path, index);
-            let shared = ChunkShared {
-                tx: tx.clone(),
-                cancel: chunk_cancel.clone(),
-                task_id: task_id.to_string(),
-                // Satu limiter yang sama untuk SEMUA chunk dan SEMUA task:
-                // limit di config berlaku untuk total bandwidth aplikasi,
-                // bukan per-unduhan.
-                limiter: Arc::clone(&self.limiter),
-                referer: info.referer.clone(),
-                cookie: info.cookie.clone(),
+            let worker_shared = shared.clone();
+            // Tanpa stagger untuk <= 8 koneksi agar ramp-up langsung penuh;
+            // stagger ringan hanya dipakai saat koneksi > 8.
+            let delay = if num_chunks > 8 {
+                Duration::from_millis((worker_index as u64 * 10).min(150))
+            } else {
+                Duration::ZERO
             };
-
-            join_set.spawn(async move {
-                // Stagger singkat (25 ms/chunk, maks 250 ms) menghindari
-                // ledakan SYN serentak ke CDN tanpa menunda ramp-up penuh.
-                let delay = Duration::from_millis((index as u64 * 25).min(250));
-                if !delay.is_zero() {
-                    tokio::select! {
-                        biased;
-                        _ = shared.cancel.cancelled() => return (index, Ok(())),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                }
-                let res = download_one_chunk(&client, &url, &chunk, &part_path, shared).await;
-                (index, res)
-            });
+            join_set.spawn(run_chunk_worker(
+                worker_index,
+                client,
+                url,
+                delay,
+                worker_shared,
+            ));
         }
 
         let mut first_error: Option<anyhow::Error> = None;
@@ -1971,6 +2090,9 @@ impl Downloader {
             }
         }
 
+        // Pastikan layout terbaru tersimpan bila ada split sebelum jeda/gagal.
+        persist_layout(&shared).await;
+
         if cancel.is_cancelled() {
             tx.send(DownloadEvent::Paused {
                 task_id: task_id.to_string(),
@@ -1984,18 +2106,404 @@ impl Downloader {
             return Err(err);
         }
 
+        let final_chunks = coordinator.lock().await.sorted_chunks();
         tx.send(DownloadEvent::Merging {
             task_id: task_id.to_string(),
         })
         .await
         .ok();
-        merge_chunks(output_path, &chunks).await?;
+        merge_chunks(output_path, &final_chunks).await?;
         tx.send(DownloadEvent::Completed {
             task_id: task_id.to_string(),
         })
         .await
         .ok();
         Ok(())
+    }
+}
+
+// ═══════════════════════════════════════════
+//  DYNAMIC SEGMENTATION (WORK STEALING)
+// ═══════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegState {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+struct DynamicSegment {
+    part_id: usize,
+    start: u64,
+    end: u64,
+    /// Byte yang sudah diklaim untuk ditulis ke `.part.<part_id>`.
+    /// Selalu memenuhi `0 <= claimed <= end - start + 1`.
+    claimed: u64,
+    state: SegState,
+}
+
+impl DynamicSegment {
+    fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    fn remaining(&self) -> u64 {
+        self.len().saturating_sub(self.claimed)
+    }
+
+    fn to_chunk_info(&self) -> ChunkInfo {
+        ChunkInfo {
+            index: self.part_id,
+            start: self.start,
+            end: self.end,
+            size: self.len(),
+        }
+    }
+}
+
+/// Koordinator range dinamis untuk work stealing bergaya IDM/aria2.
+///
+/// Seluruh segmen dipartisi rapat di `[0, total_size - 1]` tanpa celah maupun
+/// tumpang tindih. Saat worker kehabisan tugas, sisa segmen aktif terbesar
+/// (bila >= `2 * min_split_half`) dibelah tepat di atas byte yang sudah
+/// diklaim pemiliknya, sehingga kedua worker tidak pernah menulis byte yang
+/// sama. Progres dilaporkan lewat proyeksi interval ke bucket awal
+/// (`0..num_chunks`) agar jumlah `chunk_progress` di `App` selalu tepat.
+struct WorkCoordinator {
+    min_split_half: u64,
+    max_segments: usize,
+    segments: Vec<DynamicSegment>,
+    next_part_id: usize,
+    buckets: Vec<ChunkInfo>,
+    last_sent: Vec<u64>,
+    last_report: Instant,
+    layout_dirty: bool,
+}
+
+impl WorkCoordinator {
+    fn new(
+        initial_chunks: Vec<ChunkInfo>,
+        total_size: u64,
+        num_buckets: usize,
+        min_split_half: u64,
+        max_segments: usize,
+    ) -> Self {
+        let next_part_id = initial_chunks
+            .iter()
+            .map(|c| c.index)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0);
+        let segments = initial_chunks
+            .into_iter()
+            .map(|c| DynamicSegment {
+                part_id: c.index,
+                start: c.start,
+                end: c.end,
+                claimed: 0,
+                state: SegState::Pending,
+            })
+            .collect();
+        let buckets = chunk_plan(total_size, num_buckets);
+        let last_sent = vec![u64::MAX; buckets.len()];
+        Self {
+            min_split_half: min_split_half.max(1),
+            max_segments: max_segments.max(1),
+            segments,
+            next_part_id,
+            buckets,
+            last_sent,
+            last_report: Instant::now(),
+            layout_dirty: false,
+        }
+    }
+
+    /// Ambil segmen `Pending` berikutnya, atau belah sisa terbesar dari
+    /// segmen `Active`. Mengembalikan `(segmen, apakah_hasil_split)`.
+    fn claim_next_or_split(&mut self) -> Option<(ChunkInfo, bool)> {
+        if let Some(seg) = self
+            .segments
+            .iter_mut()
+            .find(|s| s.state == SegState::Pending)
+        {
+            seg.state = SegState::Active;
+            return Some((seg.to_chunk_info(), false));
+        }
+        if self.segments.len() >= self.max_segments {
+            return None;
+        }
+        let min_remaining = self.min_split_half.saturating_mul(2);
+        let (victim_idx, remaining) = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == SegState::Active)
+            .map(|(i, s)| (i, s.remaining()))
+            .max_by_key(|&(_, rem)| rem)?;
+        if remaining < min_remaining {
+            return None;
+        }
+        let half = remaining / 2;
+        if half == 0 {
+            return None;
+        }
+        let new_part_id = self.next_part_id;
+        self.next_part_id = self.next_part_id.saturating_add(1);
+        let victim = &mut self.segments[victim_idx];
+        let new_end = victim.end;
+        let new_start = victim
+            .start
+            .saturating_add(victim.claimed)
+            .saturating_add(half);
+        victim.end = new_start - 1;
+        let new_seg = DynamicSegment {
+            part_id: new_part_id,
+            start: new_start,
+            end: new_end,
+            claimed: 0,
+            state: SegState::Active,
+        };
+        let info = new_seg.to_chunk_info();
+        self.segments.push(new_seg);
+        self.layout_dirty = true;
+        Some((info, true))
+    }
+
+    fn segment_bounds(&self, part_id: usize) -> Option<(u64, u64, u64)> {
+        let seg = self.segments.iter().find(|s| s.part_id == part_id)?;
+        Some((seg.start, seg.end, seg.len()))
+    }
+
+    fn claim_bytes(&mut self, part_id: usize, available: u64) -> (u64, bool) {
+        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+            return (0, true);
+        };
+        let remaining = seg.remaining();
+        let take = available.min(remaining);
+        seg.claimed = seg.claimed.saturating_add(take);
+        let finished = seg.claimed >= seg.len();
+        (take, finished)
+    }
+
+    fn set_claimed(&mut self, part_id: usize, on_disk: u64) -> (u64, u64) {
+        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+            return (0, 0);
+        };
+        let len = seg.len();
+        seg.claimed = on_disk.min(len);
+        (seg.end, len)
+    }
+
+    fn mark_done(&mut self, part_id: usize) {
+        if let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) {
+            seg.claimed = seg.len();
+            seg.state = SegState::Done;
+        }
+    }
+
+    fn changed_buckets(&mut self, force: bool) -> Vec<(usize, u64)> {
+        if !force && self.last_report.elapsed() < PROGRESS_INTERVAL {
+            return Vec::new();
+        }
+        self.last_report = Instant::now();
+        let mut totals = vec![0u64; self.buckets.len()];
+        for seg in &self.segments {
+            if seg.claimed == 0 {
+                continue;
+            }
+            let d_start = seg.start;
+            let d_end_excl = seg.start.saturating_add(seg.claimed);
+            for (i, bucket) in self.buckets.iter().enumerate() {
+                let b_end_excl = bucket.start.saturating_add(bucket.size);
+                let lo = d_start.max(bucket.start);
+                let hi = d_end_excl.min(b_end_excl);
+                if hi > lo {
+                    totals[i] = totals[i].saturating_add(hi - lo);
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        for (i, total) in totals.into_iter().enumerate() {
+            if force || self.last_sent[i] != total {
+                self.last_sent[i] = total;
+                updates.push((i, total));
+            }
+        }
+        updates
+    }
+
+    fn sorted_chunks(&self) -> Vec<ChunkInfo> {
+        let mut list: Vec<ChunkInfo> = self
+            .segments
+            .iter()
+            .map(DynamicSegment::to_chunk_info)
+            .collect();
+        list.sort_by_key(|c| c.start);
+        list
+    }
+}
+
+/// Path sidecar layout segmen dinamis (`<nama>.dlm-chunks`) untuk resume aman
+/// sesudah work stealing terjadi.
+pub fn chunk_layout_path(output_path: &Path) -> PathBuf {
+    let mut s = output_path.as_os_str().to_os_string();
+    s.push(".dlm-chunks");
+    PathBuf::from(s)
+}
+
+fn chunk_layout_tmp_path(output_path: &Path) -> PathBuf {
+    let mut s = chunk_layout_path(output_path).into_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+fn serialize_chunk_layout(chunks: &[ChunkInfo]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for c in chunks {
+        let _ = writeln!(out, "{}:{}:{}", c.index, c.start, c.end);
+    }
+    out
+}
+
+fn parse_chunk_layout(text: &str, total_size: u64) -> Option<Vec<ChunkInfo>> {
+    if total_size == 0 {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let index: usize = parts.next()?.parse().ok()?;
+        let start: u64 = parts.next()?.parse().ok()?;
+        let end: u64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || start > end || end >= total_size || !seen_ids.insert(index) {
+            return None;
+        }
+        chunks.push(ChunkInfo {
+            index,
+            start,
+            end,
+            size: end.saturating_sub(start).saturating_add(1),
+        });
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    chunks.sort_by_key(|c| c.start);
+    if chunks[0].start != 0 || chunks[chunks.len() - 1].end != total_size - 1 {
+        return None;
+    }
+    for pair in chunks.windows(2) {
+        if pair[0].end.saturating_add(1) != pair[1].start {
+            return None;
+        }
+    }
+    Some(chunks)
+}
+
+async fn save_chunk_layout(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
+    let path = chunk_layout_path(output_path);
+    let tmp = chunk_layout_tmp_path(output_path);
+    let text = serialize_chunk_layout(chunks);
+    tokio::fs::write(&tmp, text).await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    Ok(())
+}
+
+async fn load_chunk_layout(output_path: &Path, total_size: u64) -> Option<Vec<ChunkInfo>> {
+    let path = chunk_layout_path(output_path);
+    let text = tokio::fs::read_to_string(&path).await.ok()?;
+    let parsed = parse_chunk_layout(&text, total_size);
+    if parsed.is_none() {
+        crate::diag::log(format!(
+            "⚠ Layout chunk {} tidak valid, diabaikan",
+            path.display()
+        ));
+    }
+    parsed
+}
+
+async fn persist_layout(shared: &ChunkShared) {
+    let _guard = shared.layout_lock.lock().await;
+    let snapshot = {
+        let coord = shared.coordinator.lock().await;
+        if !coord.layout_dirty {
+            return;
+        }
+        coord.sorted_chunks()
+    };
+    if let Err(err) = save_chunk_layout(&shared.output_path, &snapshot).await {
+        crate::diag::log(format!("⚠ Gagal menyimpan layout chunk: {err}"));
+    }
+}
+
+async fn emit_bucket_progress(shared: &ChunkShared, force: bool) {
+    let updates = shared.coordinator.lock().await.changed_buckets(force);
+    for (chunk_index, downloaded) in updates {
+        let event = DownloadEvent::ChunkProgress {
+            task_id: shared.task_id.clone(),
+            chunk_index,
+            downloaded,
+        };
+        if force {
+            shared.tx.send(event).await.ok();
+        } else {
+            let _ = shared.tx.try_send(event);
+        }
+    }
+}
+
+async fn run_chunk_worker(
+    worker_index: usize,
+    client: Client,
+    url: String,
+    initial_delay: Duration,
+    shared: ChunkShared,
+) -> (usize, Result<()>) {
+    if !initial_delay.is_zero() {
+        tokio::select! {
+            biased;
+            _ = shared.cancel.cancelled() => return (worker_index, Ok(())),
+            _ = tokio::time::sleep(initial_delay) => {}
+        }
+    }
+
+    let mut current_part_id = worker_index;
+    loop {
+        if shared.cancel.is_cancelled() {
+            return (current_part_id, Ok(()));
+        }
+        let next = {
+            let mut coord = shared.coordinator.lock().await;
+            coord.claim_next_or_split()
+        };
+        let Some((chunk, did_split)) = next else {
+            return (current_part_id, Ok(()));
+        };
+        current_part_id = chunk.index;
+        if did_split {
+            // Simpan layout SEBELUM part file baru dibuat supaya resume sesudah
+            // crash/pause tidak pernah menemukan `.part.N` tanpa batas range.
+            persist_layout(&shared).await;
+            crate::diag::log(format!(
+                "⚡ Work stealing: worker {worker_index} membantu chunk {} ({}..={})",
+                chunk.index, chunk.start, chunk.end
+            ));
+        }
+        let part_path = part_file_path(&shared.output_path, chunk.index);
+        if let Err(err) =
+            download_one_chunk(&client, &url, chunk.index, &part_path, &shared).await
+        {
+            return (chunk.index, Err(err));
+        }
+        emit_bucket_progress(&shared, false).await;
     }
 }
 
@@ -2181,6 +2689,7 @@ fn with_context_headers(
 ///
 /// Dibundel supaya `download_one_chunk` tidak punya banyak argumen; tiap
 /// worker tetap memegang clone-nya sendiri.
+#[derive(Clone)]
 struct ChunkShared {
     tx: mpsc::Sender<DownloadEvent>,
     cancel: CancellationToken,
@@ -2188,6 +2697,9 @@ struct ChunkShared {
     limiter: Arc<RateLimiter>,
     referer: Option<String>,
     cookie: Option<Cookie>,
+    coordinator: Arc<Mutex<WorkCoordinator>>,
+    layout_lock: Arc<Mutex<()>>,
+    output_path: PathBuf,
 }
 
 /// Unduh satu chunk sampai utuh, dengan retry mandiri untuk kegagalan
@@ -2200,9 +2712,9 @@ struct ChunkShared {
 async fn download_one_chunk(
     client: &Client,
     url: &str,
-    chunk: &ChunkInfo,
+    part_id: usize,
     part_path: &Path,
-    shared: ChunkShared,
+    shared: &ChunkShared,
 ) -> Result<()> {
     let mut consecutive_failures = 0u32;
     let mut total_retries = 0u32;
@@ -2212,7 +2724,7 @@ async fn download_one_chunk(
             return Ok(());
         }
         let before = file_size(part_path).await;
-        match download_one_chunk_attempt(client, url, chunk, part_path, &shared).await {
+        match download_one_chunk_attempt(client, url, part_id, part_path, shared).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if shared.cancel.is_cancelled() {
@@ -2222,6 +2734,7 @@ async fn download_one_chunk(
                     return Err(error);
                 }
                 let after = file_size(part_path).await;
+                shared.coordinator.lock().await.set_claimed(part_id, after);
                 if after.saturating_sub(before) >= PROGRESS_RESET_BYTES {
                     consecutive_failures = 0;
                 } else {
@@ -2233,13 +2746,10 @@ async fn download_one_chunk(
                 {
                     return Err(error);
                 }
-                let wait = retry_backoff(consecutive_failures.max(1), chunk.index, &error);
+                let wait = retry_backoff(consecutive_failures.max(1), part_id, &error);
                 crate::diag::log(format!(
-                    "↻ Chunk {} lanjut otomatis (#{}, {:.1}s): {:#}",
-                    chunk.index,
-                    total_retries,
+                    "↻ Chunk {part_id} lanjut otomatis (#{total_retries}, {:.1}s): {error:#}",
                     wait.as_secs_f64(),
-                    error
                 ));
                 tokio::select! {
                     biased;
@@ -2254,42 +2764,48 @@ async fn download_one_chunk(
 async fn download_one_chunk_attempt(
     client: &Client,
     url: &str,
-    chunk: &ChunkInfo,
+    part_id: usize,
     part_path: &Path,
     shared: &ChunkShared,
 ) -> Result<()> {
     let ChunkShared {
-        tx,
         cancel,
-        task_id,
         limiter,
         referer,
         cookie,
+        ..
     } = shared;
 
     let mut existing = file_size(part_path).await;
-    if existing > chunk.size {
+    let (start, end, seg_size) = {
+        let mut coord = shared.coordinator.lock().await;
+        let Some((start, end, len)) = coord.segment_bounds(part_id) else {
+            return Ok(());
+        };
+        if existing > len {
+            coord.set_claimed(part_id, 0);
+        } else {
+            coord.set_claimed(part_id, existing);
+        }
+        (start, end, len)
+    };
+    if existing > seg_size {
         // Discard incompatible/corrupt partial data before retrying this range.
         tokio::fs::remove_file(part_path).await?;
         existing = 0;
     }
-    let actual_start = chunk.start + existing;
+    let actual_start = start + existing;
 
-    if actual_start > chunk.end {
-        tx.send(DownloadEvent::ChunkProgress {
-            task_id: task_id.clone(),
-            chunk_index: chunk.index,
-            downloaded: chunk.size,
-        })
-        .await
-        .ok();
+    if actual_start > end {
+        shared.coordinator.lock().await.mark_done(part_id);
+        emit_bucket_progress(shared, true).await;
         return Ok(());
     }
 
     let send_fut = with_context_headers(
         client
             .get(url)
-            .header("Range", format!("bytes={}-{}", actual_start, chunk.end)),
+            .header("Range", format!("bytes={}-{}", actual_start, end)),
         url,
         referer.as_deref(),
         cookie.as_ref(),
@@ -2299,7 +2815,7 @@ async fn download_one_chunk_attempt(
     let resp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
-        result = send_fut => result.with_context(|| format!("Chunk {} connect", chunk.index))?,
+        result = send_fut => result.with_context(|| format!("Chunk {part_id} connect"))?,
     };
 
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -2308,22 +2824,19 @@ async fn download_one_chunk_attempt(
         // (403, 404) permanen — retry hanya membuang waktu user.
         if is_retryable_status(status) {
             return Err(transient_after(
-                format!("Chunk {} HTTP {status}", chunk.index),
+                format!("Chunk {part_id} HTTP {status}"),
                 retry_after_header(&resp),
             ));
         }
-        anyhow::bail!("Chunk {} expected HTTP 206, got {status}", chunk.index);
+        anyhow::bail!("Chunk {part_id} expected HTTP 206, got {status}");
     }
 
     // 206 untuk range yang salah = isi chunk bergeser = file hasil merge
     // korup diam-diam. Tolak sebelum satu byte pun ditulis.
-    if let Some(start) = content_range_start(&resp) {
-        if start != actual_start {
+    if let Some(resp_start) = content_range_start(&resp) {
+        if resp_start != actual_start {
             anyhow::bail!(
-                "Chunk {} server mengirim range mulai byte {}, diminta {}",
-                chunk.index,
-                start,
-                actual_start
+                "Chunk {part_id} server mengirim range mulai byte {resp_start}, diminta {actual_start}"
             );
         }
     }
@@ -2340,18 +2853,13 @@ async fn download_one_chunk_attempt(
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
-    let mut last_report = Instant::now();
 
     loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 writer.flush().await?;
-                let _ = tx.try_send(DownloadEvent::ChunkProgress {
-                    task_id: task_id.clone(),
-                    chunk_index: chunk.index,
-                    downloaded,
-                });
+                emit_bucket_progress(shared, true).await;
                 return Ok(());
             }
             item = stream.next() => item,
@@ -2366,21 +2874,31 @@ async fn download_one_chunk_attempt(
                 // Flush byte yang sudah diterima sebelum mengembalikan error
                 // supaya retry berikutnya langsung menyambung tanpa mengulang.
                 let _ = writer.flush().await;
-                return Err(anyhow::Error::new(err)
-                    .context(format!("Chunk {} stream terputus", chunk.index)));
+                let on_disk = file_size(part_path).await;
+                shared.coordinator.lock().await.set_claimed(part_id, on_disk);
+                return Err(
+                    anyhow::Error::new(err).context(format!("Chunk {part_id} stream terputus"))
+                );
             }
         };
-        let len = data.len() as u64;
-        writer.write_all(&data).await?;
-        downloaded += len;
-        if downloaded > chunk.size {
-            anyhow::bail!(
-                "Chunk {} melebihi ukuran rangenya ({} > {} byte)",
-                chunk.index,
-                downloaded,
-                chunk.size
-            );
+        if data.is_empty() {
+            continue;
         }
+        let (take, finished) = {
+            let mut coord = shared.coordinator.lock().await;
+            coord.claim_bytes(part_id, data.len() as u64)
+        };
+        if take == 0 {
+            break;
+        }
+        let slice = &data[..take as usize];
+        if let Err(err) = writer.write_all(slice).await {
+            let _ = writer.flush().await;
+            let on_disk = file_size(part_path).await;
+            shared.coordinator.lock().await.set_claimed(part_id, on_disk);
+            return Err(err.into());
+        }
+        downloaded += take;
 
         // ★ Bandwidth limiter global (satu bucket untuk semua chunk & task)
         if !limiter.is_unlimited() {
@@ -2388,46 +2906,39 @@ async fn download_one_chunk_attempt(
                 biased;
                 _ = cancel.cancelled() => {
                     writer.flush().await?;
+                    emit_bucket_progress(shared, true).await;
                     return Ok(());
                 }
-                _ = limiter.acquire(len) => {}
+                _ = limiter.acquire(take) => {}
             }
         }
 
-        if last_report.elapsed() >= PROGRESS_INTERVAL {
-            let _ = tx.try_send(DownloadEvent::ChunkProgress {
-                task_id: task_id.clone(),
-                chunk_index: chunk.index,
-                downloaded,
-            });
-            last_report = Instant::now();
+        emit_bucket_progress(shared, false).await;
+
+        if finished {
+            // Batas segmen sudah tercapai (termasuk bila dipotong work stealing):
+            // buang sisa paket dari range lama agar tidak tumpang tindih.
+            break;
         }
     }
 
     writer.flush().await?;
 
-    // Versi lama di sini memaksa progress = chunk.size dan melaporkan
-    // chunk selesai, berapa pun byte yang benar-benar diterima. Koneksi
-    // yang putus diam-diam menghasilkan chunk pendek yang lolos ke merge
-    // dan mengkorupsi file akhir.
-    if downloaded != chunk.size {
-        let _ = tx.try_send(DownloadEvent::ChunkProgress {
-            task_id: task_id.clone(),
-            chunk_index: chunk.index,
-            downloaded,
-        });
+    // Periksa terhadap panjang segmen TERKINI di koordinator (bisa lebih kecil
+    // bila bagian ekornya sudah dicuri worker lain).
+    let (_, current_len) = shared
+        .coordinator
+        .lock()
+        .await
+        .set_claimed(part_id, downloaded);
+    if downloaded != current_len {
+        emit_bucket_progress(shared, true).await;
         return Err(transient(format!(
-            "Chunk {} tidak lengkap: {} dari {} byte",
-            chunk.index, downloaded, chunk.size
+            "Chunk {part_id} tidak lengkap: {downloaded} dari {current_len} byte"
         )));
     }
-    tx.send(DownloadEvent::ChunkProgress {
-        task_id: task_id.clone(),
-        chunk_index: chunk.index,
-        downloaded,
-    })
-    .await
-    .ok();
+    shared.coordinator.lock().await.mark_done(part_id);
+    emit_bucket_progress(shared, true).await;
     Ok(())
 }
 
@@ -2466,6 +2977,12 @@ async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
         let part_path = part_file_path(output_path, chunk.index);
         tokio::fs::remove_file(&part_path).await.ok();
     }
+    tokio::fs::remove_file(chunk_layout_path(output_path))
+        .await
+        .ok();
+    tokio::fs::remove_file(chunk_layout_tmp_path(output_path))
+        .await
+        .ok();
     Ok(())
 }
 
@@ -2671,6 +3188,70 @@ impl SegmentDecryptor {
         self.emitted += keep as u64;
         Ok(())
     }
+}
+
+/// Menjaga penghitung byte yang sedang diunduh di tengah segmen HLS.
+///
+/// Selalu mengurangi jumlah yang pernah ditambahkan saat keluar dari scope
+/// (selesai, error, retry, atau batal), sehingga angka live progress tidak
+/// pernah bocor atau dihitung ganda.
+struct InFlightGuard {
+    counter: Arc<AtomicU64>,
+    added: u64,
+}
+
+impl InFlightGuard {
+    fn new(counter: Arc<AtomicU64>) -> Self {
+        Self { counter, added: 0 }
+    }
+
+    fn add(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.counter.fetch_add(bytes, Ordering::Relaxed);
+        self.added = self.added.saturating_add(bytes);
+    }
+
+    fn clear(&mut self) {
+        if self.added > 0 {
+            self.counter.fetch_sub(self.added, Ordering::Relaxed);
+            self.added = 0;
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Jalankan satu batch dekripsi AES-128-CBC di blocking threadpool agar loop
+/// penerimaan jaringan tidak tertahan komputasi dekripsi software.
+async fn decrypt_batch(
+    mut decryptor: SegmentDecryptor,
+    cipher_buf: Vec<u8>,
+    mut plain_buf: Vec<u8>,
+    finish: bool,
+) -> Result<(SegmentDecryptor, Vec<u8>, Vec<u8>)> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        if finish {
+            if !cipher_buf.is_empty() {
+                let mut rest = Vec::new();
+                decryptor.push(&cipher_buf, &mut plain_buf);
+                decryptor.finish(&mut rest)?;
+                plain_buf.extend_from_slice(&rest);
+            } else {
+                decryptor.finish(&mut plain_buf)?;
+            }
+        } else {
+            decryptor.push(&cipher_buf, &mut plain_buf);
+        }
+        Ok((decryptor, cipher_buf, plain_buf))
+    })
+    .await
+    .context("Task dekripsi segmen gagal")?
 }
 
 /// Lebar jendela unduhan segmen: berapa segmen diambil pada satu waktu.
@@ -5885,5 +6466,270 @@ s0.ts
         assert!(!is_transient_error(&err), "403 bersifat permanen");
         assert!(!dir.join("forbidden.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Dynamic segmentation (work stealing) & batched AES decrypt ──
+
+    #[test]
+    fn work_coordinator_splits_largest_active_segment_without_overlap() {
+        let initial = chunk_plan(1_000, 2);
+        let mut coord = super::WorkCoordinator::new(initial, 1_000, 2, 100, 8);
+
+        let (c0, s0) = coord.claim_next_or_split().expect("ambil chunk 0");
+        assert!(!s0);
+        assert_eq!((c0.index, c0.start, c0.end), (0, 0, 499));
+        let (c1, s1) = coord.claim_next_or_split().expect("ambil chunk 1");
+        assert!(!s1);
+        assert_eq!((c1.index, c1.start, c1.end), (1, 500, 999));
+
+        // Chunk 0 baru mengunduh 100 byte (sisa 400); chunk 1 selesai.
+        assert_eq!(coord.claim_bytes(0, 100), (100, false));
+        coord.mark_done(1);
+
+        // Worker bebas mencuri setengah sisa chunk 0: [300, 499].
+        let (stolen, did_split) = coord.claim_next_or_split().expect("harus split");
+        assert!(did_split);
+        assert_eq!((stolen.index, stolen.start, stolen.end), (2, 300, 499));
+
+        let sorted = coord.sorted_chunks();
+        assert_eq!(sorted.len(), 3);
+        assert_eq!(sorted[0].start, 0);
+        assert_eq!(sorted.last().unwrap().end, 999);
+        assert_eq!(sorted.iter().map(|c| c.size).sum::<u64>(), 1_000);
+        for pair in sorted.windows(2) {
+            assert_eq!(pair[0].end + 1, pair[1].start);
+        }
+
+        // Klaim lebih besar daripada sisa baru chunk 0 harus dipotong tepat di 299.
+        assert_eq!(coord.claim_bytes(0, 300), (200, true));
+        coord.mark_done(0);
+        // Sisa chunk 2 adalah 200 byte (< 2 * 100? tepat 200 -> boleh split jadi 100+100).
+        // Setelah itu sisa masing-masing 100 byte (< 200) -> tidak split lagi.
+        let (stolen2, did_split2) = coord.claim_next_or_split().expect("split tepat 2*min");
+        assert!(did_split2);
+        assert_eq!((stolen2.index, stolen2.start, stolen2.end), (3, 400, 499));
+        assert!(coord.claim_next_or_split().is_none());
+
+        // Proyeksi bucket wajib sama persis dengan total byte yang diklaim.
+        assert_eq!(coord.claim_bytes(2, 50), (50, false));
+        assert_eq!(coord.claim_bytes(3, 100), (100, true));
+        let updates = coord.changed_buckets(true);
+        assert_eq!(updates, vec![(0, 450), (1, 500)]);
+    }
+
+    #[test]
+    fn chunk_layout_round_trip_and_rejects_corrupt_data() {
+        let chunks = vec![
+            super::ChunkInfo {
+                index: 0,
+                start: 0,
+                end: 299,
+                size: 300,
+            },
+            super::ChunkInfo {
+                index: 2,
+                start: 300,
+                end: 499,
+                size: 200,
+            },
+            super::ChunkInfo {
+                index: 1,
+                start: 500,
+                end: 999,
+                size: 500,
+            },
+        ];
+        let text = super::serialize_chunk_layout(&chunks);
+        let parsed = super::parse_chunk_layout(&text, 1_000).expect("layout sah");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[1].index, 2);
+        assert_eq!(parsed[1].size, 200);
+
+        // Celah, tumpang tindih, id duplikat, atau ukuran salah harus ditolak.
+        assert!(super::parse_chunk_layout("0:0:299\n1:301:999\n", 1_000).is_none());
+        assert!(super::parse_chunk_layout("0:0:500\n1:500:999\n", 1_000).is_none());
+        assert!(super::parse_chunk_layout("0:0:499\n0:500:999\n", 1_000).is_none());
+        assert!(super::parse_chunk_layout("0:0:499\n1:500:998\n", 1_000).is_none());
+        assert!(super::parse_chunk_layout("", 1_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn work_stealing_completes_file_when_one_chunk_stalls() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: usize = 400_000;
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..TOTAL).map(|i| ((i * 37 + 13) % 253) as u8).collect());
+        let stole_from_chunk0 = Arc::new(AtomicBool::new(false));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/steal.bin", listener.local_addr().unwrap());
+
+        let srv_payload = Arc::clone(&payload);
+        let srv_stole = Arc::clone(&stole_from_chunk0);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let data = Arc::clone(&srv_payload);
+                let stole = Arc::clone(&srv_stole);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("Range") {
+                            Some(v.trim())
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((start, end)) = range_hdr.and_then(|h| byte_range_of(h, data.len()))
+                    else {
+                        return;
+                    };
+                    if start > 0 && start < TOTAL / 2 {
+                        stole.store(true, Ordering::SeqCst);
+                    }
+                    let slice = &data[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {start}-{end}/{}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if start == 0 {
+                        // Perlambat chunk 0 agar worker 1 mencuri ekornya.
+                        for part in slice.chunks(10_000) {
+                            if socket.write_all(part).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    } else {
+                        let _ = socket.write_all(slice).await;
+                    }
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let info = FileInfo {
+            url,
+            filename: "steal.bin".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: TOTAL as u64,
+            accept_ranges: true,
+            referer: None,
+            cookie: None,
+            manifest: None,
+        };
+        let dir = work_dir_for_test("work-stealing");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let limiter = Arc::new(RateLimiter::new(0));
+        let dl = super::Downloader::new(2, limiter, "dlm-uji").unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let output_dir = dir.clone();
+        let handle = tokio::spawn(async move {
+            dl.download_chunked_with_config(
+                &info,
+                &output_dir.join(&info.filename),
+                2,
+                "t1",
+                tx,
+                cancel,
+                32 * 1024,
+                8,
+            )
+            .await
+        });
+        let mut bucket_last = [0u64; 2];
+        let mut saw_complete = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                super::DownloadEvent::ChunkProgress {
+                    chunk_index,
+                    downloaded,
+                    ..
+                } => {
+                    bucket_last[chunk_index] = downloaded;
+                }
+                super::DownloadEvent::Completed { .. } => saw_complete = true,
+                _ => {}
+            }
+        }
+        handle.await.unwrap().expect("work stealing harus sukses");
+        assert!(saw_complete);
+        assert!(
+            stole_from_chunk0.load(Ordering::SeqCst),
+            "worker 1 harus mencuri ekor chunk 0 yang lambat"
+        );
+        assert_eq!(bucket_last.iter().sum::<u64>(), TOTAL as u64);
+        let output = dir.join("steal.bin");
+        assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        assert!(!super::chunk_layout_path(&output).exists());
+        for i in 0..4 {
+            assert!(!super::part_file_path(&output, i).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batched_aes_decrypt_matches_streaming_decryptor() {
+        let key: [u8; crate::aes::KEY_SIZE] = KEY_SATU.try_into().expect("16 byte");
+        let iv = crate::stream::sequence_iv(0);
+        let cipher = SegmentCipher { key, iv };
+
+        // Uji multi-batch melewati DECRYPT_BATCH_SIZE dengan ekor tak rata.
+        let large: Vec<u8> = (0..(super::DECRYPT_BATCH_SIZE * 2 + 37))
+            .map(|i| ((i * 19 + 5) % 256) as u8)
+            .collect();
+        let mut ref_dec = SegmentDecryptor::new(cipher);
+        let mut ref_out = Vec::new();
+        ref_dec.push(&large, &mut ref_out);
+
+        let mut batched_out = Vec::new();
+        let mut dec = SegmentDecryptor::new(cipher);
+        let mut pbuf = Vec::new();
+        for piece in large.chunks(super::DECRYPT_BATCH_SIZE) {
+            let (next_dec, _, next_pbuf) =
+                super::decrypt_batch(dec, piece.to_vec(), pbuf, false)
+                    .await
+                    .expect("batch decrypt berhasil");
+            batched_out.extend_from_slice(&next_pbuf);
+            dec = next_dec;
+            pbuf = next_pbuf;
+        }
+        assert_eq!(batched_out, ref_out);
+
+        // Uji finish PKCS#7 pada fixture E0_CT yang terpecah dua.
+        let fixture = hex(E0_CT);
+        let (dec, _, mut out1) = super::decrypt_batch(
+            SegmentDecryptor::new(cipher),
+            fixture[..50].to_vec(),
+            Vec::new(),
+            false,
+        )
+        .await
+        .expect("batch pertama");
+        let (_, _, out2) =
+            super::decrypt_batch(dec, fixture[50..].to_vec(), Vec::new(), true)
+                .await
+                .expect("batch terakhir");
+        out1.extend_from_slice(&out2);
+        let expected: Vec<u8> = (0..100u32)
+            .map(|index| ((index * 7 + 3) % 256) as u8)
+            .collect();
+        assert_eq!(out1, expected);
     }
 }

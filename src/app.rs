@@ -223,18 +223,23 @@ impl DownloadTask {
     pub fn recalculate_speed(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_time).as_secs_f64();
-        if elapsed >= 0.4 {
+        if elapsed >= 0.25 {
             let delta = self.downloaded.saturating_sub(self.last_total);
             let instant = delta as f64 / elapsed;
-            // EMA (alpha = 0.35) meredam lonjakan/jatuh sesaat dari paket
-            // bursty sehingga angka speed & ETA terbaca stabil. Bila koneksi
-            // macet (delta == 0), speed tetap meluruh cepat hingga 0.
+            // EMA adaptif: alpha tinggi (0.60) saat ramp-up agar angka cepat
+            // naik mengikuti kecepatan nyata, lalu alpha 0.35 saat stabil
+            // untuk meredam fluktuasi paket bursty.
             if self.speed_bps <= 1.0 {
                 self.speed_bps = instant;
-            } else if delta == 0 && self.speed_bps < 1024.0 {
+            } else if delta == 0 && self.speed_bps < 1_000.0 {
                 self.speed_bps = 0.0;
             } else {
-                self.speed_bps = self.speed_bps * 0.65 + instant * 0.35;
+                let alpha = if instant > self.speed_bps * 1.5 {
+                    0.60
+                } else {
+                    0.35
+                };
+                self.speed_bps = self.speed_bps * (1.0 - alpha) + instant * alpha;
             }
             self.last_total = self.downloaded;
             self.last_time = now;
@@ -389,11 +394,17 @@ impl App {
         let limiter = Arc::new(RateLimiter::new(config.bandwidth_limit_bps()));
         // Catat limit yang BENAR-BENAR berlaku (hasil konversi satuan config),
         // bukan sekadar mengulang isi config: kalau user menulis 8 di
-        // `bandwidth_limit_mbps`, di log terlihat "8.0 MB/s".
+        // `bandwidth_limit_mbps`, di log terlihat "1.0 MB/s" (8 Mbps).
         if !limiter.is_unlimited() {
             diag::log(format!(
                 "🚦 Bandwidth global dibatasi {}",
                 format_speed(limiter.limit_bps() as f64)
+            ));
+        }
+        if config.num_chunks < 8 {
+            diag::log(format!(
+                "💡 config.toml memakai num_chunks = {} (default baru 8; naikkan ke 8–32 agar lebih cepat)",
+                config.num_chunks
             ));
         }
 
@@ -1931,6 +1942,13 @@ fn remove_part_files(output_path: &Path) {
         let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
     }
 
+    // Hapus sidecar layout segmen dinamis (hasil work stealing) jika ada.
+    let layout = crate::download::chunk_layout_path(output_path);
+    let mut layout_tmp = layout.as_os_str().to_os_string();
+    layout_tmp.push(".tmp");
+    let _ = std::fs::remove_file(&layout);
+    let _ = std::fs::remove_file(PathBuf::from(layout_tmp));
+
     // Unduhan stream tidak meninggalkan `.part.N` melainkan direktori kerja
     // berisi satu berkas per segmen. Tanpa baris ini, menghapus unduhan stream
     // yang belum selesai meninggalkan ratusan berkas tersembunyi di folder
@@ -2010,11 +2028,13 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
+/// Format kecepatan dalam satuan desimal SI (`1 MB/s = 1_000_000 B/s = 8 Mbps`)
+/// agar selaras dengan `Config::bandwidth_limit_bps()` dan angka ISP/speedtest.
 pub fn format_speed(bps: f64) -> String {
-    if bps >= 1_048_576.0 {
-        format!("{:.1} MB/s", bps / 1_048_576.0)
-    } else if bps >= 1_024.0 {
-        format!("{:.1} KB/s", bps / 1_024.0)
+    if bps >= 1_000_000.0 {
+        format!("{:.1} MB/s", bps / 1_000_000.0)
+    } else if bps >= 1_000.0 {
+        format!("{:.1} KB/s", bps / 1_000.0)
     } else if bps > 0.0 {
         format!("{:.0} B/s", bps)
     } else {
@@ -2194,12 +2214,17 @@ mod tests {
         fs::write(work.join("seg-00000"), b"AAAA").unwrap();
         fs::write(work.join("seg-00001.part"), b"BB").unwrap();
         fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
+        let layout = crate::download::chunk_layout_path(&target);
+        fs::write(&layout, "0:0:9\n").unwrap();
+        fs::write(format!("{}.tmp", layout.display()), "0:0:9\n").unwrap();
         fs::write(dir.join("lain.ts"), b"y").unwrap();
 
         remove_part_files(&target);
 
         assert!(!work.exists(), "direktori segmen harus hilang");
         assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
+        assert!(!layout.exists(), "sidecar layout chunk harus hilang");
+        assert!(!Path::new(&format!("{}.tmp", layout.display())).exists());
         assert!(dir.join("lain.ts").exists(), "berkas lain tidak boleh ikut");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2212,8 +2237,10 @@ mod tests {
         assert_eq!(format_bytes(3 * 1_073_741_824), "3.00 GB");
         assert_eq!(format_speed(0.0), "--");
         assert_eq!(format_speed(512.0), "512 B/s");
-        assert_eq!(format_speed(2_048.0), "2.0 KB/s");
-        assert_eq!(format_speed(3_145_728.0), "3.0 MB/s");
+        assert_eq!(format_speed(2_000.0), "2.0 KB/s");
+        assert_eq!(format_speed(125_000.0), "125.0 KB/s");
+        assert_eq!(format_speed(1_000_000.0), "1.0 MB/s");
+        assert_eq!(format_speed(3_000_000.0), "3.0 MB/s");
     }
 
     // ── Kursor dialog URL (temuan #15) ──

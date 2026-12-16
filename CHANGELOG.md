@@ -9,6 +9,43 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.21.0] - 2026-12-16
+
+### Added
+
+- **Segmentasi dinamis (work stealing) untuk unduhan multi-chunk.** Worker yang
+  lebih dulu menuntaskan rangenya kini otomatis membelah dua sisa terbesar dari
+  segmen yang masih aktif (minimal sisa 1 MiB agar tidak memicu overhead HTTP
+  berlebih, dengan batas aman 128 segmen). Tata letak segmen disimpan atomik di
+  berkas sidecar `<nama>.dlm-chunks` agar resume setelah berhenti/restart tetap
+  menyambung akurat dan dibersihkan otomatis saat merge atau hapus tugas.
+  Proyeksi progress tetap dipetakan ke bucket `num_chunks` awal sehingga format
+  event, tampilan bar `C0..CN`, dan skema database tidak berubah.
+- **Progress live di tengah segmen HLS.** Selama segmen HLS sedang diunduh,
+  penghitung byte in-flight (`AtomicU64` + guard RAII) memancarkan pembaruan
+  berkala setiap 150 ms sehingga angka kecepatan dan ETA tidak lagi membeku
+  sampai satu segmen tuntas.
+- **Tampilan Mbps di panel detail & petunjuk konfigurasi lama.** Panel detail
+  menampilkan laju unduhan dalam `(X.X Mbps)` berdampingan dengan satuan
+  `MB/s`, dan log diagnostik memberi petunjuk saat `config.toml` lama masih
+  memakai `num_chunks < 8`.
+
+### Changed
+
+- **Optimasi pipeline HLS.** Menghapus `fsync` per segmen (sinkronisasi penuh
+  tetap dijalankan sekali pada berkas gabungan akhir) dan memindahkan dekripsi
+  AES-128-CBC ke batch `256 KiB` pada blocking threadpool (`spawn_blocking`)
+  agar penerimaan jaringan tidak terhambat komputasi dekripsi software.
+- **Tuning koneksi awal & ambang multi-chunk.** Ambang aktivasi multi-chunk
+  diturunkan dari 1 MiB menjadi 256 KiB (`MULTI_CHUNK_MIN_SIZE`). Jeda awal
+  antar-worker dihilangkan untuk `num_chunks <= 8`, dan dipangkas menjadi
+  `(index * 10).min(150) ms` untuk `num_chunks > 8`.
+- **Satuan kecepatan desimal SI & EMA adaptif.** `format_speed` kini memakai
+  basis desimal SI (`1 MB/s = 1_000_000 B/s = 8 Mbps`) selaras dengan
+  `bandwidth_limit_bps` dan angka speedtest/ISP; kolom kecepatan di daftar
+  dilebarkan ke 9 karakter. Perhitungan kecepatan diperbarui setiap 250 ms
+  dengan EMA adaptif (`alpha = 0.60` saat ramp-up, `0.35` saat stabil).
+
 ## [0.20.0] - 2026-11-29
 
 ### Added
