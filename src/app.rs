@@ -111,6 +111,9 @@ pub struct DownloadTask {
     /// probe yang bisa dihitung ulang, melainkan permintaan user, dan task yang
     /// antri lalu dijalankan sesudah restart harus tetap menghormatinya.
     pub max_bandwidth: Option<u64>,
+    /// `User-Agent` browser opsional (hanya terisi bila `forward_browser_user_agent`
+    /// aktif di config). Hanya hidup di memori — tidak dipersisten ke SQLite.
+    pub user_agent: Option<String>,
     pub filename: String,
     pub total_size: u64,
     pub downloaded: u64,
@@ -374,6 +377,7 @@ struct ProbeJob {
     cookie: Option<Cookie>,
     filename_hint: Option<FilenameHint>,
     max_bandwidth: Option<u64>,
+    user_agent: Option<String>,
 }
 
 impl App {
@@ -542,6 +546,7 @@ impl App {
                 // restart hint tidak dibutuhkan lagi.
                 filename_hint: None,
                 max_bandwidth: ceiling_or_none(dt.max_bandwidth),
+                user_agent: None,
                 filename: dt.filename,
                 total_size: dt.total_size,
                 downloaded: dt.downloaded,
@@ -596,7 +601,7 @@ impl App {
     /// supaya pemanggil bisa membiarkan dialog tetap terbuka dan teks yang
     /// sudah diketik tidak hilang.
     fn add_url(&mut self, url: String) -> bool {
-        self.add_url_with_context(url, None, None, None, None, UrlSource::Manual)
+        self.add_url_with_context(url, None, None, None, None, None, UrlSource::Manual)
     }
 
     /// URL yang sudah ada di antrian dan masih berjalan, beserta alasannya.
@@ -631,6 +636,7 @@ impl App {
     /// Batas bitrate justru dipersisten — lihat [`DownloadTask::max_bandwidth`].
     ///
     /// Mengembalikan `true` kalau task benar-benar dibuat.
+    #[allow(clippy::too_many_arguments)]
     fn add_url_with_context(
         &mut self,
         url: String,
@@ -638,6 +644,7 @@ impl App {
         cookie: Option<Cookie>,
         filename_hint: Option<FilenameHint>,
         max_bandwidth: Option<u64>,
+        user_agent: Option<String>,
         source: UrlSource,
     ) -> bool {
         // Validasi terpusat untuk SEMUA sumber URL (dialog, clipboard,
@@ -747,6 +754,14 @@ impl App {
                 referer,
                 filename_hint,
                 max_bandwidth,
+                user_agent: if self.config.forward_browser_user_agent {
+                    if user_agent.is_some() {
+                        diag::log("🕵️ Meneruskan User-Agent browser untuk unduhan ini");
+                    }
+                    user_agent
+                } else {
+                    None
+                },
                 filename: "probing...".to_string(),
                 total_size: 0,
                 downloaded: 0,
@@ -796,6 +811,7 @@ impl App {
             cookie,
             filename_hint,
             max_bandwidth,
+            user_agent,
         } = job;
         let tx = self.event_tx.clone();
         let nc = self.config.num_chunks;
@@ -812,7 +828,11 @@ impl App {
             let hint = filename_hint.as_ref();
             let referer = referer.as_deref();
             let cookie = cookie.as_ref();
-            match dl.probe(&url, referer, cookie, hint, max_bandwidth).await {
+            let ua = user_agent.as_deref();
+            match dl
+                .probe(&url, referer, cookie, hint, max_bandwidth, ua)
+                .await
+            {
                 Ok(info) => {
                     tx.send(DownloadEvent::Probed {
                         task_id,
@@ -857,6 +877,7 @@ impl App {
                 cookie: self.cookies.get(&task_id).cloned(),
                 filename_hint: task.filename_hint.clone(),
                 max_bandwidth: task.max_bandwidth,
+                user_agent: task.user_agent.clone(),
                 task_id,
             };
             self.spawn_probe(job);
@@ -963,6 +984,7 @@ impl App {
             filename_from_url_query: false,
             referer: task.referer.clone(),
             cookie,
+            user_agent: task.user_agent.clone(),
             // Untuk stream: worker memakai ini sebagai penanda bahwa URL-nya
             // playlist, dan membaca ulang daftar segmennya sendiri.
             manifest: task.manifest.clone(),
@@ -1117,6 +1139,7 @@ impl App {
                             None,
                             None,
                             None,
+                            None,
                             UrlSource::Clipboard,
                         ) && self.config.notifications
                         {
@@ -1137,6 +1160,7 @@ impl App {
                     request.cookie,
                     request.filename_hint,
                     request.max_bandwidth,
+                    request.user_agent,
                     UrlSource::Browser,
                 ) && self.config.notifications
                 {
@@ -1942,7 +1966,13 @@ fn remove_part_files(output_path: &Path) {
         let _ = std::fs::remove_file(crate::download::part_file_path(output_path, index));
     }
 
-    // Hapus sidecar layout segmen dinamis (hasil work stealing) jika ada.
+    // Hapus berkas pwrite tunggal dan sidecar state segmen dinamis jika ada.
+    let unified = crate::download::unified_part_path(output_path);
+    let mut unified_migrate = unified.as_os_str().to_os_string();
+    unified_migrate.push(".migrate");
+    let _ = std::fs::remove_file(&unified);
+    let _ = std::fs::remove_file(PathBuf::from(unified_migrate));
+
     let layout = crate::download::chunk_layout_path(output_path);
     let mut layout_tmp = layout.as_os_str().to_os_string();
     layout_tmp.push(".tmp");
@@ -2133,6 +2163,7 @@ mod tests {
             referer: None,
             filename_hint: None,
             max_bandwidth: None,
+            user_agent: None,
             filename: "index.ts".into(),
             total_size: 0,
             downloaded: 0,
@@ -2214,15 +2245,20 @@ mod tests {
         fs::write(work.join("seg-00000"), b"AAAA").unwrap();
         fs::write(work.join("seg-00001.part"), b"BB").unwrap();
         fs::write(format!("{}.part.0", target.display()), b"x").unwrap();
+        let unified = crate::download::unified_part_path(&target);
+        fs::write(&unified, b"pwrite").unwrap();
+        fs::write(format!("{}.migrate", unified.display()), b"mig").unwrap();
         let layout = crate::download::chunk_layout_path(&target);
-        fs::write(&layout, "0:0:9\n").unwrap();
-        fs::write(format!("{}.tmp", layout.display()), "0:0:9\n").unwrap();
+        fs::write(&layout, "dlm-pwrite-v1 10\n0:0:9:0\n").unwrap();
+        fs::write(format!("{}.tmp", layout.display()), "dlm-pwrite-v1 10\n").unwrap();
         fs::write(dir.join("lain.ts"), b"y").unwrap();
 
         remove_part_files(&target);
 
         assert!(!work.exists(), "direktori segmen harus hilang");
         assert!(!Path::new(&format!("{}.part.0", target.display())).exists());
+        assert!(!unified.exists(), "berkas pwrite tunggal harus hilang");
+        assert!(!Path::new(&format!("{}.migrate", unified.display())).exists());
         assert!(!layout.exists(), "sidecar layout chunk harus hilang");
         assert!(!Path::new(&format!("{}.tmp", layout.display())).exists());
         assert!(dir.join("lain.ts").exists(), "berkas lain tidak boleh ikut");
@@ -2325,6 +2361,7 @@ mod tests {
                 referer: None,
                 filename_hint: None,
                 max_bandwidth: None,
+                user_agent: None,
                 filename: "f".into(),
                 total_size: 0,
                 downloaded: 0,

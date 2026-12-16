@@ -37,6 +37,12 @@ pub struct Config {
     #[serde(default = "default_user_agent")]
     pub user_agent: String,
 
+    /// Bila true, `User-Agent` yang dikirim ekstensi browser diteruskan ke
+    /// server saat mengunduh tautan dari browser (membantu CDN yang memblokir
+    /// UA non-browser). Default false demi privasi dan kompatibilitas lama.
+    #[serde(default)]
+    pub forward_browser_user_agent: bool,
+
     #[serde(default)]
     pub theme: ThemeConfig,
 
@@ -107,6 +113,7 @@ impl Default for Config {
             clipboard_auto_add: false,
             socket_server: true,
             user_agent: default_user_agent(),
+            forward_browser_user_agent: false,
             theme: ThemeConfig::default(),
             hyprland: HyprlandConfig::default(),
         }
@@ -413,6 +420,13 @@ mod tests {
         // Versi tidak ditulis di sini: assertion ini ikut benar sendiri
         // setiap kali versi di Cargo.toml dinaikkan.
         assert_eq!(c.user_agent, format!("dlm/{}", crate::VERSION));
+    }
+
+    #[test]
+    fn forward_browser_user_agent_defaults_off_and_round_trips() {
+        assert!(!cfg().forward_browser_user_agent);
+        let parsed: Config = toml::from_str("forward_browser_user_agent = true\n").unwrap();
+        assert!(parsed.forward_browser_user_agent);
     }
 
     #[test]

@@ -535,6 +535,7 @@ fn draw_config_info(frame: &mut Frame, app: &App) {
             "  🔌 Socket path: {}",
             crate::server::socket_path().display()
         ),
+        format!("  🕵️  Fwd UA    : {}", cfg.forward_browser_user_agent),
         format!("  🖥️  Hyprland  : {}", cfg.hyprland.enabled),
         String::new(),
         "  [any key] Close".into(),

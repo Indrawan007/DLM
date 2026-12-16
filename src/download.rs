@@ -34,11 +34,44 @@ pub struct FileInfo {
     /// Header `Cookie` untuk situs yang baru melayani berkasnya setelah login.
     /// HANYA hidup di memori — tidak pernah dipersisten ke SQLite.
     pub cookie: Option<Cookie>,
+    /// `User-Agent` browser opsional (hanya terisi bila `forward_browser_user_agent`
+    /// aktif di config). HANYA hidup di memori — tidak pernah dipersisten ke SQLite.
+    pub user_agent: Option<String>,
     /// Ringkasan manifest, kalau URL-nya ternyata playlist HLS/DASH dan bukan
     /// berkas tunggal. `Some` berarti jalur unduh biasa tidak berlaku: body-nya
     /// teks playlist, dan menyimpannya apa adanya memberi user berkas berekstensi
     /// video yang tidak bisa diputar.
     pub manifest: Option<stream::ManifestSummary>,
+}
+
+/// Panjang maksimum header `User-Agent` dari browser yang diterima, dalam byte.
+pub const MAX_USER_AGENT_LEN: usize = 512;
+
+/// Validasi header `User-Agent` kiriman browser.
+///
+/// Menolak karakter kontrol SEBELUM trim (sama seperti `Cookie` dan
+/// `FilenameHint`) agar protokol socket satu baris maupun header HTTP tidak
+/// bisa diinjeksi CR/LF, serta menolak nilai non-ASCII tampak yang ditolak
+/// `reqwest::header::HeaderValue`.
+pub fn clean_user_agent(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_USER_AGENT_LEN {
+        return None;
+    }
+    reqwest::header::HeaderValue::from_str(value).ok()?;
+    Some(value.to_string())
+}
+
+/// Kumpulan header kontekstual per permintaan (referer, cookie origin-bound,
+/// dan `User-Agent` opsional dari browser).
+#[derive(Clone, Copy, Default)]
+struct RequestHeaders<'a> {
+    referer: Option<&'a str>,
+    cookie: Option<&'a Cookie>,
+    user_agent: Option<&'a str>,
 }
 
 /// Panjang maksimum header `Cookie` yang diterima, dalam byte.
@@ -382,6 +415,18 @@ const MAX_DYNAMIC_SEGMENTS: usize = 128;
 /// Ukuran batch ciphertext AES-128 sebelum didekripsi di blocking threadpool.
 const DECRYPT_BATCH_SIZE: usize = 256 * 1024;
 
+/// Jeda minimum antar-penyimpanan periodik sidecar state `<nama>.dlm-chunks`
+/// selama unduhan `pwrite` berjalan. Split, pause, error, dan selesai tetap
+/// menyimpan segera tanpa menunggu interval ini.
+const STATE_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Header format sidecar state `pwrite` (`<nama>.dlm-chunks`).
+const PWRITE_LAYOUT_HEADER: &str = "dlm-pwrite-v1";
+
+/// Nilai default header ramah-CDN yang ikut dikirim pada setiap request.
+const CDN_ACCEPT_HEADER: &str = "*/*";
+const CDN_ACCEPT_LANGUAGE_HEADER: &str = "en-US,en;q=0.9";
+
 /// Batas percobaan ulang berturut-turut TANPA kemajuan untuk satu chunk
 /// (atau single-stream) sebelum kegagalan diteruskan ke atas.
 const MAX_CHUNK_CONSECUTIVE_RETRIES: u32 = 6;
@@ -501,8 +546,18 @@ impl Downloader {
     /// langsung dipakai ulang oleh chunk pertama dan antrian berikutnya tanpa
     /// mengulang handshake TLS maupun memuat ulang root store per task.
     pub fn build_client(user_agent: &str) -> Result<Client> {
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(CDN_ACCEPT_HEADER),
+        );
+        default_headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static(CDN_ACCEPT_LANGUAGE_HEADER),
+        );
         Client::builder()
             .user_agent(user_agent)
+            .default_headers(default_headers)
             .connect_timeout(Duration::from_secs(15))
             // BUKAN `.timeout()` (batas TOTAL satu request): unduhan berkas
             // besar sah berjalan berjam-jam. `read_timeout` 30 detik hanya
@@ -550,10 +605,14 @@ impl Downloader {
         cookie: Option<&Cookie>,
         filename_hint: Option<&FilenameHint>,
         max_bandwidth: Option<u64>,
+        user_agent: Option<&str>,
     ) -> Result<FileInfo> {
-        let mut info = self
-            .probe_headers(url, referer, cookie, max_bandwidth)
-            .await?;
+        let headers = RequestHeaders {
+            referer,
+            cookie,
+            user_agent,
+        };
+        let mut info = self.probe_headers(url, headers, max_bandwidth).await?;
         apply_filename_hint(&mut info, filename_hint);
         Ok(info)
     }
@@ -568,14 +627,13 @@ impl Downloader {
     async fn probe_headers(
         &self,
         url: &str,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
+        headers: RequestHeaders<'_>,
         max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         let (fallback_filename, fallback_from_query) = extract_filename(url);
 
         for attempt in 1..=3 {
-            match with_context_headers(self.client.head(url), url, referer, cookie)
+            match with_context_headers(self.client.head(url), url, headers)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
@@ -585,8 +643,7 @@ impl Downloader {
                         &resp,
                         &fallback_filename,
                         fallback_from_query,
-                        referer,
-                        cookie,
+                        headers,
                     );
                     // Manifest HLS/DASH dikenali SEBELUM logika nama berkas dan
                     // Range di bawah: body-nya teks playlist, jadi memperlakukan
@@ -598,7 +655,7 @@ impl Downloader {
                         let target = head_info.url.clone();
                         drop(resp);
                         return self
-                            .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                            .probe_manifest(&target, headers, kind, max_bandwidth)
                             .await;
                     }
                     let filename_is_authoritative = head_info.filename_from_content_disposition
@@ -620,8 +677,7 @@ impl Downloader {
                             url,
                             &fallback_filename,
                             fallback_from_query,
-                            referer,
-                            cookie,
+                            headers,
                             max_bandwidth,
                         )
                         .await
@@ -647,8 +703,7 @@ impl Downloader {
                             url,
                             &fallback_filename,
                             fallback_from_query,
-                            referer,
-                            cookie,
+                            headers,
                             max_bandwidth,
                         )
                         .await
@@ -662,8 +717,7 @@ impl Downloader {
                             url,
                             &fallback_filename,
                             fallback_from_query,
-                            referer,
-                            cookie,
+                            headers,
                             max_bandwidth,
                         )
                         .await
@@ -678,8 +732,7 @@ impl Downloader {
         url: &str,
         fallback_filename: &str,
         fallback_from_query: bool,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
+        headers: RequestHeaders<'_>,
         max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
         // Minta 1 byte pertama saja. Kita cuma butuh header (Content-Disposition,
@@ -689,8 +742,7 @@ impl Downloader {
         let resp = with_context_headers(
             self.client.get(url).header("Range", "bytes=0-0"),
             url,
-            referer,
-            cookie,
+            headers,
         )
         .timeout(std::time::Duration::from_secs(30))
         .send()
@@ -715,8 +767,7 @@ impl Downloader {
                         &resp,
                         fallback_filename,
                         fallback_from_query,
-                        referer,
-                        cookie,
+                        headers,
                     );
                     info.total_size = 0;
                     info.accept_ranges = false;
@@ -733,13 +784,8 @@ impl Downloader {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        let mut info = file_info_from_response(
-            &resp,
-            fallback_filename,
-            fallback_from_query,
-            referer,
-            cookie,
-        );
+        let mut info =
+            file_info_from_response(&resp, fallback_filename, fallback_from_query, headers);
         if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             // Content-Length di sini ukuran 1 byte range, bukan ukuran file.
             // Ukuran sebenarnya diambil dari header Content-Range ("bytes 0-0/N").
@@ -754,7 +800,7 @@ impl Downloader {
             let target = info.url.clone();
             drop(resp);
             return self
-                .probe_manifest(&target, referer, cookie, kind, max_bandwidth)
+                .probe_manifest(&target, headers, kind, max_bandwidth)
                 .await;
         }
         drop(resp);
@@ -770,8 +816,7 @@ impl Downloader {
     async fn probe_manifest(
         &self,
         url: &str,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
+        headers: RequestHeaders<'_>,
         kind: stream::Kind,
         max_bandwidth: Option<u64>,
     ) -> Result<FileInfo> {
@@ -786,15 +831,14 @@ impl Downloader {
                 crate::ui::truncate(url, 72)
             );
         }
-        let (body, manifest_url) = self.fetch_text(url, referer, cookie).await?;
+        let (body, manifest_url) = self.fetch_text(url, headers).await?;
         match stream::parse_playlist(&body, &manifest_url)? {
             stream::Playlist::Media(media) => Ok(stream_file_info(
                 &manifest_url,
                 &manifest_url,
                 &media,
                 false,
-                referer,
-                cookie,
+                headers,
             )),
             stream::Playlist::Master(master) => {
                 let external_audio = master.external_audio;
@@ -821,7 +865,7 @@ impl Downloader {
                     "🎬 HLS master{ceiling}: {}",
                     crate::ui::truncate(&master.describe(Some(variant)), 240)
                 ));
-                let (body, media_url) = self.fetch_text(&variant_url, referer, cookie).await?;
+                let (body, media_url) = self.fetch_text(&variant_url, headers).await?;
                 match stream::parse_playlist(&body, &media_url)? {
                     stream::Playlist::Media(media) => {
                         let mut info = stream_file_info(
@@ -829,8 +873,7 @@ impl Downloader {
                             &media_url,
                             &media,
                             external_audio,
-                            referer,
-                            cookie,
+                            headers,
                         );
                         if let Some(summary) = &mut info.manifest {
                             summary.quality = Some(quality);
@@ -851,13 +894,8 @@ impl Downloader {
     /// Batasnya dijaga SELAMA membaca, bukan sesudahnya — alasan yang sama
     /// dengan `BufReader::take` di `src/server.rs`: satu URL nakal tidak boleh
     /// memaksa alokasi tak terbatas.
-    async fn fetch_text(
-        &self,
-        url: &str,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
-    ) -> Result<(String, String)> {
-        let resp = with_context_headers(self.client.get(url), url, referer, cookie)
+    async fn fetch_text(&self, url: &str, headers: RequestHeaders<'_>) -> Result<(String, String)> {
+        let resp = with_context_headers(self.client.get(url), url, headers)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
@@ -1056,8 +1094,11 @@ impl Downloader {
             let request = with_context_headers(
                 self.client.get(&info.url),
                 &info.url,
-                info.referer.as_deref(),
-                info.cookie.as_ref(),
+                RequestHeaders {
+                    referer: info.referer.as_deref(),
+                    cookie: info.cookie.as_ref(),
+                    user_agent: info.user_agent.as_deref(),
+                },
             );
             let send_fut = if requested_range {
                 request
@@ -1306,9 +1347,12 @@ impl Downloader {
         // sengaja tidak memuat daftar segmen: URL segmen bisa berubah (live),
         // dan unduhan yang dilanjutkan berjam-jam kemudian butuh daftar yang
         // masih berlaku, bukan hasil parse yang sudah basi.
-        let referer = info.referer.as_deref();
-        let cookie = info.cookie.as_ref();
-        let (body, playlist_url) = self.fetch_text(&info.url, referer, cookie).await?;
+        let headers = RequestHeaders {
+            referer: info.referer.as_deref(),
+            cookie: info.cookie.as_ref(),
+            user_agent: info.user_agent.as_deref(),
+        };
+        let (body, playlist_url) = self.fetch_text(&info.url, headers).await?;
         let media = match stream::parse_playlist(&body, &playlist_url)? {
             stream::Playlist::Media(media) => media,
             stream::Playlist::Master(_) => anyhow::bail!(
@@ -1471,7 +1515,7 @@ impl Downloader {
             let key = match known {
                 Some(index) => cache[index].1,
                 None => {
-                    let fetched = self.fetch_key(&uri, referer, cookie, &cancel).await?;
+                    let fetched = self.fetch_key(&uri, headers, &cancel).await?;
                     cache.push((uri.clone(), fetched));
                     fetched
                 }
@@ -1681,8 +1725,11 @@ impl Downloader {
         let mut request = with_context_headers(
             self.client.get(url),
             url,
-            info.referer.as_deref(),
-            info.cookie.as_ref(),
+            RequestHeaders {
+                referer: info.referer.as_deref(),
+                cookie: info.cookie.as_ref(),
+                user_agent: info.user_agent.as_deref(),
+            },
         );
         if let Some(range) = byte_range {
             request = request.header("Range", range.header_value());
@@ -1843,13 +1890,12 @@ impl Downloader {
     async fn fetch_key(
         &self,
         url: &str,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
+        headers: RequestHeaders<'_>,
         cancel: &CancellationToken,
     ) -> Result<[u8; aes::KEY_SIZE]> {
         let mut attempt = 0u32;
         loop {
-            match self.fetch_key_once(url, referer, cookie).await {
+            match self.fetch_key_once(url, headers).await {
                 Ok(key) => return Ok(key),
                 Err(error) => {
                     if cancel.is_cancelled() {
@@ -1885,10 +1931,9 @@ impl Downloader {
     async fn fetch_key_once(
         &self,
         url: &str,
-        referer: Option<&str>,
-        cookie: Option<&Cookie>,
+        headers: RequestHeaders<'_>,
     ) -> Result<[u8; aes::KEY_SIZE]> {
-        let resp = with_context_headers(self.client.get(url), url, referer, cookie)
+        let resp = with_context_headers(self.client.get(url), url, headers)
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
@@ -1993,34 +2038,38 @@ impl Downloader {
         max_segments: usize,
     ) -> Result<()> {
         let total_size = info.total_size;
-        let has_saved_layout = load_chunk_layout(output_path, total_size).await;
-        let initial_chunks = has_saved_layout
-            .clone()
-            .unwrap_or_else(|| chunk_plan(total_size, num_chunks));
-        let mut coordinator = WorkCoordinator::new(
-            initial_chunks.clone(),
-            total_size,
-            num_chunks,
-            min_split_half,
-            max_segments,
-        );
-        if has_saved_layout.is_some() {
-            coordinator.layout_dirty = true;
-        }
-        // Seed progress dari part file yang sudah ada di disk (termasuk hasil
-        // work stealing dari sesi sebelumnya bila ada `.dlm-chunks`).
-        for chunk in &initial_chunks {
-            let part_path = part_file_path(output_path, chunk.index);
-            let existing = file_size(&part_path).await;
-            if existing > chunk.size {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                coordinator.set_claimed(chunk.index, 0);
-            } else if existing == chunk.size {
-                coordinator.mark_done(chunk.index);
-            } else if existing > 0 {
-                coordinator.set_claimed(chunk.index, existing);
+        let part_path = unified_part_path(output_path);
+        // Bila ada unduhan v0.21.0 yang berhenti di tengah jalan (`.part.N`),
+        // migrasikan sekali ke `.dlm-part` + sidecar `dlm-pwrite-v1`.
+        migrate_legacy_parts_if_present(output_path, total_size, num_chunks).await;
+
+        let saved_state = if file_size(&part_path).await == total_size {
+            load_pwrite_layout(output_path, total_size).await
+        } else {
+            None
+        };
+        let resumed = saved_state.is_some();
+        let offset_file = open_or_create_pwrite_file(&part_path, total_size, resumed).await?;
+        let coordinator = match saved_state {
+            Some(saved) => WorkCoordinator::from_saved(
+                saved,
+                total_size,
+                num_chunks,
+                min_split_half,
+                max_segments,
+            ),
+            None => {
+                // Jangan sampai sidecar lama yang tidak cocok ikut terpakai.
+                let _ = tokio::fs::remove_file(chunk_layout_path(output_path)).await;
+                WorkCoordinator::new(
+                    chunk_plan(total_size, num_chunks),
+                    total_size,
+                    num_chunks,
+                    min_split_half,
+                    max_segments,
+                )
             }
-        }
+        };
         let coordinator = Arc::new(Mutex::new(coordinator));
         let layout_lock = Arc::new(Mutex::new(()));
         // Token anak: pembatalan user pada `cancel` otomatis membatalkan semua
@@ -2038,12 +2087,19 @@ impl Downloader {
             limiter: Arc::clone(&self.limiter),
             referer: info.referer.clone(),
             cookie: info.cookie.clone(),
+            user_agent: info.user_agent.clone(),
             coordinator: Arc::clone(&coordinator),
             layout_lock: Arc::clone(&layout_lock),
             output_path: output_path.to_path_buf(),
+            total_size,
+            offset_file: Arc::clone(&offset_file),
         };
-        if has_saved_layout.is_some() {
+        if resumed {
             emit_bucket_progress(&shared, true).await;
+        } else {
+            // Simpan layout awal agar crash sesaat sesudah chunk pertama menulis
+            // tetap punya peta range yang sah.
+            persist_layout(&shared, true).await;
         }
 
         let mut join_set: JoinSet<(usize, Result<()>)> = JoinSet::new();
@@ -2090,8 +2146,8 @@ impl Downloader {
             }
         }
 
-        // Pastikan layout terbaru tersimpan bila ada split sebelum jeda/gagal.
-        persist_layout(&shared).await;
+        // Pastikan state terbaru tersimpan ke sidecar bila ada split/jeda/gagal.
+        persist_layout(&shared, true).await;
 
         if cancel.is_cancelled() {
             tx.send(DownloadEvent::Paused {
@@ -2106,13 +2162,19 @@ impl Downloader {
             return Err(err);
         }
 
-        let final_chunks = coordinator.lock().await.sorted_chunks();
+        if !coordinator
+            .lock()
+            .await
+            .all_segments_flushed_and_done(total_size)
+        {
+            anyhow::bail!("Unduhan belum lengkap sebelum finalisasi — rename dibatalkan");
+        }
         tx.send(DownloadEvent::Merging {
             task_id: task_id.to_string(),
         })
         .await
         .ok();
-        merge_chunks(output_path, &final_chunks).await?;
+        finalize_pwrite_file(output_path, &part_path, total_size, offset_file).await?;
         tx.send(DownloadEvent::Completed {
             task_id: task_id.to_string(),
         })
@@ -2133,14 +2195,26 @@ enum SegState {
     Done,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedSegment {
+    part_id: usize,
+    start: u64,
+    end: u64,
+    flushed: u64,
+}
+
 #[derive(Debug, Clone)]
 struct DynamicSegment {
     part_id: usize,
     start: u64,
     end: u64,
-    /// Byte yang sudah diklaim untuk ditulis ke `.part.<part_id>`.
-    /// Selalu memenuhi `0 <= claimed <= end - start + 1`.
+    /// Byte yang sudah direservasi oleh worker pemilik agar work stealing tidak
+    /// memotong di bawah byte yang sedang berada di buffer memori.
+    /// Selalu memenuhi `0 <= flushed <= claimed <= end - start + 1`.
     claimed: u64,
+    /// Byte yang sudah benar-benar tertulis lewat `pwrite` ke `.dlm-part`.
+    /// Hanya nilai ini yang dipersisten ke sidecar untuk resume yang aman.
+    flushed: u64,
     state: SegState,
 }
 
@@ -2161,16 +2235,25 @@ impl DynamicSegment {
             size: self.len(),
         }
     }
+
+    fn to_saved(&self) -> SavedSegment {
+        SavedSegment {
+            part_id: self.part_id,
+            start: self.start,
+            end: self.end,
+            flushed: self.flushed.min(self.len()),
+        }
+    }
 }
 
-/// Koordinator range dinamis untuk work stealing bergaya IDM/aria2.
+/// Koordinator range dinamis untuk work stealing dan penulisan langsung (`pwrite`).
 ///
 /// Seluruh segmen dipartisi rapat di `[0, total_size - 1]` tanpa celah maupun
 /// tumpang tindih. Saat worker kehabisan tugas, sisa segmen aktif terbesar
 /// (bila >= `2 * min_split_half`) dibelah tepat di atas byte yang sudah
-/// diklaim pemiliknya, sehingga kedua worker tidak pernah menulis byte yang
-/// sama. Progres dilaporkan lewat proyeksi interval ke bucket awal
-/// (`0..num_chunks`) agar jumlah `chunk_progress` di `App` selalu tepat.
+/// diklaim pemiliknya, sehingga kedua worker tidak pernah menulis offset yang
+/// sama di `.dlm-part`. Progres dilaporkan lewat proyeksi interval ke bucket
+/// awal (`0..num_chunks`) agar jumlah `chunk_progress` di `App` selalu tepat.
 struct WorkCoordinator {
     min_split_half: u64,
     max_segments: usize,
@@ -2179,7 +2262,8 @@ struct WorkCoordinator {
     buckets: Vec<ChunkInfo>,
     last_sent: Vec<u64>,
     last_report: Instant,
-    layout_dirty: bool,
+    last_persist: Instant,
+    state_dirty: bool,
 }
 
 impl WorkCoordinator {
@@ -2190,20 +2274,49 @@ impl WorkCoordinator {
         min_split_half: u64,
         max_segments: usize,
     ) -> Self {
-        let next_part_id = initial_chunks
-            .iter()
-            .map(|c| c.index)
-            .max()
-            .map(|m| m.saturating_add(1))
-            .unwrap_or(0);
-        let segments = initial_chunks
+        let saved = initial_chunks
             .into_iter()
-            .map(|c| DynamicSegment {
+            .map(|c| SavedSegment {
                 part_id: c.index,
                 start: c.start,
                 end: c.end,
-                claimed: 0,
-                state: SegState::Pending,
+                flushed: 0,
+            })
+            .collect();
+        Self::from_saved(saved, total_size, num_buckets, min_split_half, max_segments)
+    }
+
+    fn from_saved(
+        saved_segments: Vec<SavedSegment>,
+        total_size: u64,
+        num_buckets: usize,
+        min_split_half: u64,
+        max_segments: usize,
+    ) -> Self {
+        let next_part_id = saved_segments
+            .iter()
+            .map(|c| c.part_id)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0);
+        let segments = saved_segments
+            .into_iter()
+            .map(|s| {
+                let len = s.end.saturating_sub(s.start).saturating_add(1);
+                let flushed = s.flushed.min(len);
+                let state = if flushed == len {
+                    SegState::Done
+                } else {
+                    SegState::Pending
+                };
+                DynamicSegment {
+                    part_id: s.part_id,
+                    start: s.start,
+                    end: s.end,
+                    claimed: flushed,
+                    flushed,
+                    state,
+                }
             })
             .collect();
         let buckets = chunk_plan(total_size, num_buckets);
@@ -2216,7 +2329,8 @@ impl WorkCoordinator {
             buckets,
             last_sent,
             last_report: Instant::now(),
-            layout_dirty: false,
+            last_persist: Instant::now(),
+            state_dirty: true,
         }
     }
 
@@ -2263,17 +2377,26 @@ impl WorkCoordinator {
             start: new_start,
             end: new_end,
             claimed: 0,
+            flushed: 0,
             state: SegState::Active,
         };
         let info = new_seg.to_chunk_info();
         self.segments.push(new_seg);
-        self.layout_dirty = true;
+        self.state_dirty = true;
         Some((info, true))
     }
 
-    fn segment_bounds(&self, part_id: usize) -> Option<(u64, u64, u64)> {
+    fn segment_bounds(&self, part_id: usize) -> Option<(u64, u64, u64, u64)> {
         let seg = self.segments.iter().find(|s| s.part_id == part_id)?;
-        Some((seg.start, seg.end, seg.len()))
+        Some((seg.start, seg.end, seg.len(), seg.flushed))
+    }
+
+    fn segment_flushed(&self, part_id: usize) -> u64 {
+        self.segments
+            .iter()
+            .find(|s| s.part_id == part_id)
+            .map(|s| s.flushed)
+            .unwrap_or(0)
     }
 
     fn claim_bytes(&mut self, part_id: usize, available: u64) -> (u64, bool) {
@@ -2287,20 +2410,64 @@ impl WorkCoordinator {
         (take, finished)
     }
 
-    fn set_claimed(&mut self, part_id: usize, on_disk: u64) -> (u64, u64) {
+    fn set_flushed(&mut self, part_id: usize, flushed: u64) -> (u64, u64) {
         let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
             return (0, 0);
         };
         let len = seg.len();
-        seg.claimed = on_disk.min(len);
+        let clamped = flushed.min(len);
+        if clamped != seg.flushed {
+            seg.flushed = clamped;
+            self.state_dirty = true;
+        }
+        seg.claimed = seg.claimed.max(seg.flushed);
         (seg.end, len)
+    }
+
+    fn rollback_claimed_to_flushed(&mut self, part_id: usize) -> (u64, u64) {
+        let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) else {
+            return (0, 0);
+        };
+        let len = seg.len();
+        seg.claimed = seg.flushed.min(len);
+        (seg.flushed, len)
     }
 
     fn mark_done(&mut self, part_id: usize) {
         if let Some(seg) = self.segments.iter_mut().find(|s| s.part_id == part_id) {
-            seg.claimed = seg.len();
+            let len = seg.len();
+            seg.claimed = len;
+            seg.flushed = len;
             seg.state = SegState::Done;
+            self.state_dirty = true;
         }
+    }
+
+    fn all_segments_flushed_and_done(&self, total_size: u64) -> bool {
+        let sorted = self.sorted_saved();
+        if sorted.is_empty() {
+            return false;
+        }
+        let mut cursor = 0u64;
+        for seg in &sorted {
+            let len = seg.end.saturating_sub(seg.start).saturating_add(1);
+            if seg.start != cursor || seg.flushed != len {
+                return false;
+            }
+            cursor = seg.end.saturating_add(1);
+        }
+        cursor == total_size
+            && self
+                .segments
+                .iter()
+                .all(|seg| seg.state == SegState::Done && seg.flushed == seg.len())
+    }
+
+    fn sorted_saved(&self) -> Vec<SavedSegment> {
+        let mut list: Vec<SavedSegment> =
+            self.segments.iter().map(DynamicSegment::to_saved).collect();
+        list.sort_by_key(|c| c.start);
+        list
     }
 
     fn changed_buckets(&mut self, force: bool) -> Vec<(usize, u64)> {
@@ -2334,6 +2501,7 @@ impl WorkCoordinator {
         updates
     }
 
+    #[cfg(test)]
     fn sorted_chunks(&self) -> Vec<ChunkInfo> {
         let mut list: Vec<ChunkInfo> = self
             .segments
@@ -2345,8 +2513,26 @@ impl WorkCoordinator {
     }
 }
 
-/// Path sidecar layout segmen dinamis (`<nama>.dlm-chunks`) untuk resume aman
-/// sesudah work stealing terjadi.
+/// Path berkas unduhan sementara tunggal untuk penulisan offset langsung (`pwrite`).
+///
+/// Seluruh chunk menulis paralel langsung ke offset masing-masing di berkas ini,
+/// sehingga tidak ada berkas `.part.N` terpisah maupun fase penyalinan/merge 2×.
+/// Saat seluruh segmen lengkap, berkas ini di-`fsync` lalu di-`rename` atomik
+/// menjadi `output_path`.
+pub fn unified_part_path(output_path: &Path) -> PathBuf {
+    let mut s = output_path.as_os_str().to_os_string();
+    s.push(".dlm-part");
+    PathBuf::from(s)
+}
+
+fn unified_part_migrate_path(output_path: &Path) -> PathBuf {
+    let mut s = unified_part_path(output_path).into_os_string();
+    s.push(".migrate");
+    PathBuf::from(s)
+}
+
+/// Path sidecar state segmen dinamis (`<nama>.dlm-chunks`) untuk resume aman
+/// dengan penulisan offset langsung (`pwrite`) dan work stealing.
 pub fn chunk_layout_path(output_path: &Path) -> PathBuf {
     let mut s = output_path.as_os_str().to_os_string();
     s.push(".dlm-chunks");
@@ -2359,16 +2545,74 @@ fn chunk_layout_tmp_path(output_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn serialize_chunk_layout(chunks: &[ChunkInfo]) -> String {
+fn serialize_pwrite_layout(total_size: u64, segments: &[SavedSegment]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    for c in chunks {
-        let _ = writeln!(out, "{}:{}:{}", c.index, c.start, c.end);
+    let _ = writeln!(out, "{PWRITE_LAYOUT_HEADER} {total_size}");
+    for seg in segments {
+        let _ = writeln!(
+            out,
+            "{}:{}:{}:{}",
+            seg.part_id, seg.start, seg.end, seg.flushed
+        );
     }
     out
 }
 
-fn parse_chunk_layout(text: &str, total_size: u64) -> Option<Vec<ChunkInfo>> {
+fn parse_pwrite_layout(text: &str, total_size: u64) -> Option<Vec<SavedSegment>> {
+    if total_size == 0 {
+        return None;
+    }
+    let mut lines = text.lines();
+    let header = lines.next()?.trim();
+    let expected_header = format!("{PWRITE_LAYOUT_HEADER} {total_size}");
+    if header != expected_header {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let part_id: usize = parts.next()?.parse().ok()?;
+        let start: u64 = parts.next()?.parse().ok()?;
+        let end: u64 = parts.next()?.parse().ok()?;
+        let flushed: u64 = parts.next()?.parse().ok()?;
+        let len = end.saturating_sub(start).saturating_add(1);
+        if parts.next().is_some()
+            || start > end
+            || end >= total_size
+            || flushed > len
+            || !seen_ids.insert(part_id)
+        {
+            return None;
+        }
+        segments.push(SavedSegment {
+            part_id,
+            start,
+            end,
+            flushed,
+        });
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    segments.sort_by_key(|s| s.start);
+    if segments[0].start != 0 || segments[segments.len() - 1].end != total_size - 1 {
+        return None;
+    }
+    for pair in segments.windows(2) {
+        if pair[0].end.saturating_add(1) != pair[1].start {
+            return None;
+        }
+    }
+    Some(segments)
+}
+
+fn parse_legacy_chunk_layout(text: &str, total_size: u64) -> Option<Vec<ChunkInfo>> {
     if total_size == 0 {
         return None;
     }
@@ -2408,39 +2652,240 @@ fn parse_chunk_layout(text: &str, total_size: u64) -> Option<Vec<ChunkInfo>> {
     Some(chunks)
 }
 
-async fn save_chunk_layout(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
+async fn save_pwrite_layout(
+    output_path: &Path,
+    total_size: u64,
+    segments: &[SavedSegment],
+) -> Result<()> {
     let path = chunk_layout_path(output_path);
     let tmp = chunk_layout_tmp_path(output_path);
-    let text = serialize_chunk_layout(chunks);
+    let text = serialize_pwrite_layout(total_size, segments);
     tokio::fs::write(&tmp, text).await?;
     tokio::fs::rename(&tmp, &path).await?;
     Ok(())
 }
 
-async fn load_chunk_layout(output_path: &Path, total_size: u64) -> Option<Vec<ChunkInfo>> {
+async fn load_pwrite_layout(output_path: &Path, total_size: u64) -> Option<Vec<SavedSegment>> {
     let path = chunk_layout_path(output_path);
     let text = tokio::fs::read_to_string(&path).await.ok()?;
-    let parsed = parse_chunk_layout(&text, total_size);
+    let parsed = parse_pwrite_layout(&text, total_size);
     if parsed.is_none() {
         crate::diag::log(format!(
-            "⚠ Layout chunk {} tidak valid, diabaikan",
+            "⚠ State chunk {} tidak valid, diabaikan",
             path.display()
         ));
     }
     parsed
 }
 
-async fn persist_layout(shared: &ChunkShared) {
+async fn persist_layout(shared: &ChunkShared, force: bool) {
     let _guard = shared.layout_lock.lock().await;
     let snapshot = {
-        let coord = shared.coordinator.lock().await;
-        if !coord.layout_dirty {
+        let mut coord = shared.coordinator.lock().await;
+        if !coord.state_dirty {
             return;
         }
-        coord.sorted_chunks()
+        if !force && coord.last_persist.elapsed() < STATE_PERSIST_INTERVAL {
+            return;
+        }
+        coord.state_dirty = false;
+        coord.last_persist = Instant::now();
+        coord.sorted_saved()
     };
-    if let Err(err) = save_chunk_layout(&shared.output_path, &snapshot).await {
-        crate::diag::log(format!("⚠ Gagal menyimpan layout chunk: {err}"));
+    if let Err(err) = save_pwrite_layout(&shared.output_path, shared.total_size, &snapshot).await {
+        shared.coordinator.lock().await.state_dirty = true;
+        crate::diag::log(format!("⚠ Gagal menyimpan state chunk: {err}"));
+    }
+}
+
+/// Buka atau buat berkas `.dlm-part` untuk penulisan paralel ber-offset.
+///
+/// Pada unduhan baru, ukuran berkas disetel langsung ke `total_size` lewat
+/// `set_len` (sparse di Linux/ext4/btrfs/tmpfs, sehingga instan dan hemat ruang
+/// sampai byte benar-benar ditulis).
+async fn open_or_create_pwrite_file(
+    part_path: &Path,
+    total_size: u64,
+    resumed: bool,
+) -> Result<Arc<std::fs::File>> {
+    let path = part_path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(!resumed)
+            .open(&path)
+            .with_context(|| format!("Gagal membuka {}", path.display()))?;
+        if !resumed || file.metadata()?.len() != total_size {
+            file.set_len(total_size)
+                .with_context(|| format!("Gagal menyiapkan ukuran {}", path.display()))?;
+        }
+        Ok(file)
+    })
+    .await
+    .context("Task pembukaan berkas pwrite gagal")??;
+    Ok(Arc::new(file))
+}
+
+#[cfg(unix)]
+fn pwrite_all_blocking(file: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, offset)
+}
+
+#[cfg(not(unix))]
+fn pwrite_all_blocking(file: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut handle = file.try_clone()?;
+    handle.seek(SeekFrom::Start(offset))?;
+    handle.write_all(data)
+}
+
+/// Tulis `buf` ke offset tertentu pada `.dlm-part` melalui blocking threadpool,
+/// lalu kembalikan `buf` kosong agar dapat dipakai ulang tanpa alokasi baru.
+async fn pwrite_chunk_buf(
+    file: Arc<std::fs::File>,
+    offset: u64,
+    mut buf: Vec<u8>,
+) -> Result<(usize, Vec<u8>)> {
+    let len = buf.len();
+    if len == 0 {
+        return Ok((0, buf));
+    }
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        pwrite_all_blocking(&file, offset, &buf)?;
+        buf.clear();
+        Ok(buf)
+    })
+    .await
+    .context("Task penulisan offset gagal")?
+    .map(|reused| (len, reused))
+}
+
+/// Sinkronkan `.dlm-part`, rename atomik ke `output_path` tanpa penyalinan,
+/// lalu bersihkan berkas sidecar state.
+async fn finalize_pwrite_file(
+    output_path: &Path,
+    part_path: &Path,
+    total_size: u64,
+    file: Arc<std::fs::File>,
+) -> Result<()> {
+    let out = output_path.to_path_buf();
+    let part = part_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let actual_len = file.metadata()?.len();
+        if actual_len != total_size {
+            anyhow::bail!(
+                "Berkas sementara ukurannya {actual_len} byte, seharusnya {total_size} — finalisasi dibatalkan"
+            );
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, &out)?;
+        sync_dir_blocking(&out);
+        Ok(())
+    })
+    .await
+    .context("Task finalisasi berkas gagal")??;
+
+    tokio::fs::remove_file(chunk_layout_path(output_path))
+        .await
+        .ok();
+    tokio::fs::remove_file(chunk_layout_tmp_path(output_path))
+        .await
+        .ok();
+    Ok(())
+}
+
+/// Migrasikan sisa unduhan multi-chunk format lama (`.part.N` dari v0.21.0 atau
+/// lebih awal) ke satu berkas `.dlm-part` + sidecar `dlm-pwrite-v1` sekali saja.
+async fn migrate_legacy_parts_if_present(output_path: &Path, total_size: u64, num_chunks: usize) {
+    let part_path = unified_part_path(output_path);
+    if part_path.exists() || total_size == 0 || !part_file_path(output_path, 0).exists() {
+        return;
+    }
+    let layout_text = tokio::fs::read_to_string(chunk_layout_path(output_path))
+        .await
+        .ok();
+    let legacy_chunks = layout_text
+        .as_deref()
+        .and_then(|text| parse_legacy_chunk_layout(text, total_size))
+        .unwrap_or_else(|| chunk_plan(total_size, num_chunks));
+
+    let out_owned = output_path.to_path_buf();
+    let chunks_owned = legacy_chunks.clone();
+    let migrated = tokio::task::spawn_blocking(move || -> Result<Vec<SavedSegment>> {
+        let migrate_tmp = unified_part_migrate_path(&out_owned);
+        let result = (|| -> Result<Vec<SavedSegment>> {
+            let dest = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&migrate_tmp)?;
+            dest.set_len(total_size)?;
+            let mut saved = Vec::with_capacity(chunks_owned.len());
+            let mut copy_buf = vec![0u8; 256 * 1024];
+            for chunk in &chunks_owned {
+                let p = part_file_path(&out_owned, chunk.index);
+                let mut flushed = 0u64;
+                if let Ok(mut src) = std::fs::File::open(&p) {
+                    let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
+                    if src_len > 0 && src_len <= chunk.size {
+                        let mut offset = chunk.start;
+                        loop {
+                            let n = std::io::Read::read(&mut src, &mut copy_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            pwrite_all_blocking(&dest, offset, &copy_buf[..n])?;
+                            offset += n as u64;
+                            flushed += n as u64;
+                        }
+                    }
+                }
+                saved.push(SavedSegment {
+                    part_id: chunk.index,
+                    start: chunk.start,
+                    end: chunk.end,
+                    flushed,
+                });
+            }
+            dest.sync_all()?;
+            drop(dest);
+            std::fs::rename(&migrate_tmp, unified_part_path(&out_owned))?;
+            sync_dir_blocking(&out_owned);
+            Ok(saved)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&migrate_tmp);
+        }
+        result
+    })
+    .await;
+
+    match migrated {
+        Ok(Ok(saved)) => {
+            if save_pwrite_layout(output_path, total_size, &saved)
+                .await
+                .is_ok()
+            {
+                for chunk in &legacy_chunks {
+                    let _ = tokio::fs::remove_file(part_file_path(output_path, chunk.index)).await;
+                }
+                crate::diag::log(format!(
+                    "↻ Migrasi {} berkas .part.N lama ke pwrite tunggal selesai",
+                    legacy_chunks.len()
+                ));
+            }
+        }
+        Ok(Err(err)) => {
+            crate::diag::log(format!("⚠ Migrasi .part.N lama gagal: {err}"));
+        }
+        Err(err) => {
+            crate::diag::log(format!("⚠ Task migrasi .part.N lama gagal: {err}"));
+        }
     }
 }
 
@@ -2489,17 +2934,15 @@ async fn run_chunk_worker(
         };
         current_part_id = chunk.index;
         if did_split {
-            // Simpan layout SEBELUM part file baru dibuat supaya resume sesudah
-            // crash/pause tidak pernah menemukan `.part.N` tanpa batas range.
-            persist_layout(&shared).await;
+            // Simpan state SEBELUM worker baru mulai menulis offset baru supaya
+            // resume sesudah crash/pause selalu mengetahui batas segmen terbaru.
+            persist_layout(&shared, true).await;
             crate::diag::log(format!(
                 "⚡ Work stealing: worker {worker_index} membantu chunk {} ({}..={})",
                 chunk.index, chunk.start, chunk.end
             ));
         }
-        let part_path = part_file_path(&shared.output_path, chunk.index);
-        if let Err(err) = download_one_chunk(&client, &url, chunk.index, &part_path, &shared).await
-        {
+        if let Err(err) = download_one_chunk(&client, &url, chunk.index, &shared).await {
             return (chunk.index, Err(err));
         }
         emit_bucket_progress(&shared, false).await;
@@ -2655,7 +3098,8 @@ fn refill_and_spend(tokens: f64, elapsed_secs: f64, limit_bps: u64, bytes: u64) 
     }
 }
 
-/// Terapkan header kontekstual dari browser: `Referer` dan `Cookie`.
+/// Terapkan header kontekstual dari browser: `Referer`, `Cookie`, dan
+/// `User-Agent` opsional.
 ///
 /// Link yang dikirim ekstensi browser sering dilindungi hotlink protection:
 /// tanpa `Referer` halaman asal, server membalas 403 walau URL-nya valid.
@@ -2664,24 +3108,27 @@ fn refill_and_spend(tokens: f64, elapsed_secs: f64, limit_bps: u64, bytes: u64) 
 fn with_context_headers(
     request: reqwest::RequestBuilder,
     url: &str,
-    referer: Option<&str>,
-    cookie: Option<&Cookie>,
+    headers: RequestHeaders<'_>,
 ) -> reqwest::RequestBuilder {
-    let request = match referer {
+    let request = match headers.referer {
         Some(value) if !value.trim().is_empty() => request.header("Referer", value),
+        _ => request,
+    };
+    let request = match headers.user_agent {
+        Some(value) if !value.trim().is_empty() => request.header("User-Agent", value),
         _ => request,
     };
     // Cookie HANYA untuk origin asalnya. `url` di sini adalah URL yang
     // benar-benar diminta (untuk chunk: URL final hasil redirect), jadi kalau
     // unduhan berbelok ke host lain, sesi login user tidak ikut terkirim.
-    match cookie {
+    match headers.cookie {
         Some(value) if value.applies_to(url) => request.header("Cookie", value.header_value()),
         _ => request,
     }
 }
 
 // ═══════════════════════════════════════════
-//  CHUNK WORKER
+//  CHUNK WORKER (DIRECT OFFSET PWRITE)
 // ═══════════════════════════════════════════
 
 /// Konteks yang dipakai bersama oleh semua worker chunk.
@@ -2696,23 +3143,25 @@ struct ChunkShared {
     limiter: Arc<RateLimiter>,
     referer: Option<String>,
     cookie: Option<Cookie>,
+    user_agent: Option<String>,
     coordinator: Arc<Mutex<WorkCoordinator>>,
     layout_lock: Arc<Mutex<()>>,
     output_path: PathBuf,
+    total_size: u64,
+    offset_file: Arc<std::fs::File>,
 }
 
-/// Unduh satu chunk sampai utuh, dengan retry mandiri untuk kegagalan
-/// sementara.
+/// Unduh satu chunk sampai utuh dengan penulisan offset langsung (`pwrite`)
+/// dan retry mandiri untuk kegagalan sementara.
 ///
 /// Satu blip jaringan pada satu chunk tidak lagi membunuh chunk-chunk lain
-/// yang sehat: chunk ini langsung meng-flush buffer ke `.part.<index>`,
-/// menunggu backoff ber-jitter (atau `Retry-After` dari server), lalu
-/// melanjutkan dari byte terakhir sementara koneksi lain tetap jalan penuh.
+/// yang sehat: chunk ini langsung mem-`pwrite` buffer ke `.dlm-part`,
+/// menyimpan offset yang sudah aman ke sidecar, menunggu backoff ber-jitter
+/// (atau `Retry-After`), lalu menyambung dari byte terakhir.
 async fn download_one_chunk(
     client: &Client,
     url: &str,
     part_id: usize,
-    part_path: &Path,
     shared: &ChunkShared,
 ) -> Result<()> {
     let mut consecutive_failures = 0u32;
@@ -2722,8 +3171,8 @@ async fn download_one_chunk(
         if shared.cancel.is_cancelled() {
             return Ok(());
         }
-        let before = file_size(part_path).await;
-        match download_one_chunk_attempt(client, url, part_id, part_path, shared).await {
+        let before = shared.coordinator.lock().await.segment_flushed(part_id);
+        match download_one_chunk_attempt(client, url, part_id, shared).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if shared.cancel.is_cancelled() {
@@ -2732,8 +3181,12 @@ async fn download_one_chunk(
                 if !is_transient_error(&error) {
                     return Err(error);
                 }
-                let after = file_size(part_path).await;
-                shared.coordinator.lock().await.set_claimed(part_id, after);
+                let after = {
+                    let mut coord = shared.coordinator.lock().await;
+                    let (flushed, _) = coord.rollback_claimed_to_flushed(part_id);
+                    flushed
+                };
+                persist_layout(shared, true).await;
                 if after.saturating_sub(before) >= PROGRESS_RESET_BYTES {
                     consecutive_failures = 0;
                 } else {
@@ -2760,11 +3213,41 @@ async fn download_one_chunk(
     }
 }
 
+async fn flush_chunk_buf(
+    shared: &ChunkShared,
+    part_id: usize,
+    start: u64,
+    flushed: &mut u64,
+    buf: Vec<u8>,
+    force_persist: bool,
+) -> Result<(u64, Vec<u8>)> {
+    if buf.is_empty() {
+        let len = shared
+            .coordinator
+            .lock()
+            .await
+            .segment_bounds(part_id)
+            .map(|b| b.2)
+            .unwrap_or(0);
+        return Ok((len, buf));
+    }
+    let write_offset = start.saturating_add(*flushed);
+    let (written, reused) =
+        pwrite_chunk_buf(Arc::clone(&shared.offset_file), write_offset, buf).await?;
+    *flushed = flushed.saturating_add(written as u64);
+    let (_, current_len) = shared
+        .coordinator
+        .lock()
+        .await
+        .set_flushed(part_id, *flushed);
+    persist_layout(shared, force_persist).await;
+    Ok((current_len, reused))
+}
+
 async fn download_one_chunk_attempt(
     client: &Client,
     url: &str,
     part_id: usize,
-    part_path: &Path,
     shared: &ChunkShared,
 ) -> Result<()> {
     let ChunkShared {
@@ -2772,31 +3255,22 @@ async fn download_one_chunk_attempt(
         limiter,
         referer,
         cookie,
+        user_agent,
         ..
     } = shared;
 
-    let mut existing = file_size(part_path).await;
-    let (start, end, seg_size) = {
-        let mut coord = shared.coordinator.lock().await;
-        let Some((start, end, len)) = coord.segment_bounds(part_id) else {
+    let (start, end, _seg_size, existing) = {
+        let coord = shared.coordinator.lock().await;
+        let Some(bounds) = coord.segment_bounds(part_id) else {
             return Ok(());
         };
-        if existing > len {
-            coord.set_claimed(part_id, 0);
-        } else {
-            coord.set_claimed(part_id, existing);
-        }
-        (start, end, len)
+        bounds
     };
-    if existing > seg_size {
-        // Discard incompatible/corrupt partial data before retrying this range.
-        tokio::fs::remove_file(part_path).await?;
-        existing = 0;
-    }
-    let actual_start = start + existing;
+    let actual_start = start.saturating_add(existing);
 
     if actual_start > end {
         shared.coordinator.lock().await.mark_done(part_id);
+        persist_layout(shared, true).await;
         emit_bucket_progress(shared, true).await;
         return Ok(());
     }
@@ -2806,8 +3280,11 @@ async fn download_one_chunk_attempt(
             .get(url)
             .header("Range", format!("bytes={}-{}", actual_start, end)),
         url,
-        referer.as_deref(),
-        cookie.as_ref(),
+        RequestHeaders {
+            referer: referer.as_deref(),
+            cookie: cookie.as_ref(),
+            user_agent: user_agent.as_deref(),
+        },
     )
     .send();
 
@@ -2830,8 +3307,8 @@ async fn download_one_chunk_attempt(
         anyhow::bail!("Chunk {part_id} expected HTTP 206, got {status}");
     }
 
-    // 206 untuk range yang salah = isi chunk bergeser = file hasil merge
-    // korup diam-diam. Tolak sebelum satu byte pun ditulis.
+    // 206 untuk range yang salah = isi chunk bergeser = berkas akhir korup
+    // diam-diam. Tolak sebelum satu byte pun ditulis ke `.dlm-part`.
     if let Some(resp_start) = content_range_start(&resp) {
         if resp_start != actual_start {
             anyhow::bail!(
@@ -2840,24 +3317,21 @@ async fn download_one_chunk_attempt(
         }
     }
 
-    let file = if existing > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(part_path)
-            .await?
-    } else {
-        File::create(part_path).await?
-    };
-    let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, file);
-
     let mut stream = resp.bytes_stream();
     let mut downloaded = existing;
+    let mut flushed = existing;
+    let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_SIZE);
 
     loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                writer.flush().await?;
+                let _ = flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await?;
+                shared
+                    .coordinator
+                    .lock()
+                    .await
+                    .rollback_claimed_to_flushed(part_id);
                 emit_bucket_progress(shared, true).await;
                 return Ok(());
             }
@@ -2870,15 +3344,23 @@ async fn download_one_chunk_attempt(
         let data = match data_result {
             Ok(bytes) => bytes,
             Err(err) => {
-                // Flush byte yang sudah diterima sebelum mengembalikan error
+                // Flush byte yang sudah diterima ke `.dlm-part` sebelum kembali
                 // supaya retry berikutnya langsung menyambung tanpa mengulang.
-                let _ = writer.flush().await;
-                let on_disk = file_size(part_path).await;
+                if let Err(io_err) =
+                    flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await
+                {
+                    shared
+                        .coordinator
+                        .lock()
+                        .await
+                        .rollback_claimed_to_flushed(part_id);
+                    return Err(io_err);
+                }
                 shared
                     .coordinator
                     .lock()
                     .await
-                    .set_claimed(part_id, on_disk);
+                    .rollback_claimed_to_flushed(part_id);
                 return Err(
                     anyhow::Error::new(err).context(format!("Chunk {part_id} stream terputus"))
                 );
@@ -2895,24 +3377,34 @@ async fn download_one_chunk_attempt(
             break;
         }
         let slice = &data[..take as usize];
-        if let Err(err) = writer.write_all(slice).await {
-            let _ = writer.flush().await;
-            let on_disk = file_size(part_path).await;
-            shared
-                .coordinator
-                .lock()
-                .await
-                .set_claimed(part_id, on_disk);
-            return Err(err.into());
+        buf.extend_from_slice(slice);
+        downloaded = downloaded.saturating_add(take);
+
+        if buf.len() >= WRITE_BUF_SIZE || finished {
+            match flush_chunk_buf(shared, part_id, start, &mut flushed, buf, false).await {
+                Ok((_, reused)) => buf = reused,
+                Err(err) => {
+                    shared
+                        .coordinator
+                        .lock()
+                        .await
+                        .rollback_claimed_to_flushed(part_id);
+                    return Err(err);
+                }
+            }
         }
-        downloaded += take;
 
         // ★ Bandwidth limiter global (satu bucket untuk semua chunk & task)
         if !limiter.is_unlimited() {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    writer.flush().await?;
+                    let _ = flush_chunk_buf(shared, part_id, start, &mut flushed, buf, true).await?;
+                    shared
+                        .coordinator
+                        .lock()
+                        .await
+                        .rollback_claimed_to_flushed(part_id);
                     emit_bucket_progress(shared, true).await;
                     return Ok(());
                 }
@@ -2929,106 +3421,42 @@ async fn download_one_chunk_attempt(
         }
     }
 
-    writer.flush().await?;
+    let current_len = match flush_chunk_buf(shared, part_id, start, &mut flushed, buf, false).await
+    {
+        Ok((len, _)) => len,
+        Err(err) => {
+            shared
+                .coordinator
+                .lock()
+                .await
+                .rollback_claimed_to_flushed(part_id);
+            return Err(err);
+        }
+    };
 
     // Periksa terhadap panjang segmen TERKINI di koordinator (bisa lebih kecil
     // bila bagian ekornya sudah dicuri worker lain).
-    let (_, current_len) = shared
-        .coordinator
-        .lock()
-        .await
-        .set_claimed(part_id, downloaded);
-    if downloaded != current_len {
+    if flushed != current_len || downloaded != current_len {
+        shared
+            .coordinator
+            .lock()
+            .await
+            .rollback_claimed_to_flushed(part_id);
+        persist_layout(shared, true).await;
         emit_bucket_progress(shared, true).await;
         return Err(transient(format!(
-            "Chunk {part_id} tidak lengkap: {downloaded} dari {current_len} byte"
+            "Chunk {part_id} tidak lengkap: {flushed} dari {current_len} byte"
         )));
     }
     shared.coordinator.lock().await.mark_done(part_id);
+    persist_layout(shared, false).await;
     emit_bucket_progress(shared, true).await;
     Ok(())
 }
 
 // ═══════════════════════════════════════════
-//  MERGE + HELPERS
+//  PART PATH HELPER
 // ═══════════════════════════════════════════
-
-async fn merge_chunks(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
-    // Verifikasi SEMUA part utuh sebelum menyentuh apa pun.
-    for chunk in chunks {
-        let part_path = part_file_path(output_path, chunk.index);
-        let size = file_size(&part_path).await;
-        if size != chunk.size {
-            anyhow::bail!(
-                "Part {} ukurannya {} byte, seharusnya {} — merge dibatalkan",
-                chunk.index,
-                size,
-                chunk.size
-            );
-        }
-    }
-
-    // Gabung ke file SEMENTARA di thread blocking memakai `std::io::copy`
-    // antar `std::fs::File`: di Linux, stdlib otomatis memakai syscall
-    // `copy_file_range(2)` (in-kernel zero-copy / reflink) alih-alih menyalin
-    // per 8 KiB lewat threadpool Tokio — puluhan kali lebih cepat untuk berkas
-    // multi-GB, sambil mempertahankan jaminan atomis `.merge-tmp` + fsync +
-    // rename yang sama.
-    let output_owned = output_path.to_path_buf();
-    let chunks_owned: Vec<ChunkInfo> = chunks.to_vec();
-    tokio::task::spawn_blocking(move || merge_chunks_blocking(&output_owned, &chunks_owned))
-        .await
-        .context("Task penggabungan chunk gagal")??;
-
-    for chunk in chunks {
-        let part_path = part_file_path(output_path, chunk.index);
-        tokio::fs::remove_file(&part_path).await.ok();
-    }
-    tokio::fs::remove_file(chunk_layout_path(output_path))
-        .await
-        .ok();
-    tokio::fs::remove_file(chunk_layout_tmp_path(output_path))
-        .await
-        .ok();
-    Ok(())
-}
-
-fn merge_chunks_blocking(output_path: &Path, chunks: &[ChunkInfo]) -> Result<()> {
-    let tmp_path = {
-        let mut s = output_path.as_os_str().to_os_string();
-        s.push(".merge-tmp");
-        PathBuf::from(s)
-    };
-    let result = (|| -> Result<()> {
-        let mut output = std::fs::File::create(&tmp_path)?;
-        for chunk in chunks {
-            let part_path = part_file_path(output_path, chunk.index);
-            let mut part_file = std::fs::File::open(&part_path)?;
-            let copied = std::io::copy(&mut part_file, &mut output)?;
-            if copied != chunk.size {
-                anyhow::bail!(
-                    "Part {} tersalin {} dari {} byte — merge dibatalkan",
-                    chunk.index,
-                    copied,
-                    chunk.size
-                );
-            }
-        }
-        // fsync file + direktori sebelum part dihapus. Tanpa ini, mati listrik
-        // sesaat setelah rename bisa meninggalkan file final 0 byte DAN part
-        // file yang sudah terhapus — unduhan harus diulang dari nol.
-        std::io::Write::flush(&mut output)?;
-        output.sync_all()?;
-        drop(output);
-        std::fs::rename(&tmp_path, output_path)?;
-        sync_dir_blocking(output_path);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
-}
 
 pub fn part_file_path(output_path: &Path, index: usize) -> PathBuf {
     let mut s = output_path.as_os_str().to_os_string();
@@ -3605,8 +4033,7 @@ fn file_info_from_response(
     response: &reqwest::Response,
     fallback_filename: &str,
     fallback_from_query: bool,
-    referer: Option<&str>,
-    cookie: Option<&Cookie>,
+    headers: RequestHeaders<'_>,
 ) -> FileInfo {
     let header_filename = response
         .headers()
@@ -3625,7 +4052,10 @@ fn file_info_from_response(
     // Catat sekali di sini (bukan per chunk) — unduhan yang butuh login
     // biasanya berakhir 403 di titik ini, dan tanpa catatan tersebut
     // penyebabnya tidak terlihat dari TUI.
-    if let Some(cookie) = cookie.filter(|value| !value.applies_to(&resolved_url)) {
+    if let Some(cookie) = headers
+        .cookie
+        .filter(|value| !value.applies_to(&resolved_url))
+    {
         crate::diag::log(format!(
             "🔒 Cookie origin {} TIDAK dikirim ke {} (berbeda setelah redirect)",
             cookie.origin(),
@@ -3643,11 +4073,13 @@ fn file_info_from_response(
             check_accept_ranges(response),
             response.status() == reqwest::StatusCode::PARTIAL_CONTENT,
         ),
-        referer: referer
+        referer: headers
+            .referer
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
-        cookie: cookie.cloned(),
+        cookie: headers.cookie.cloned(),
+        user_agent: headers.user_agent.and_then(clean_user_agent),
         manifest: None,
     }
 }
@@ -3676,8 +4108,7 @@ fn stream_file_info(
     media_url: &str,
     media: &stream::MediaPlaylist,
     external_audio: bool,
-    referer: Option<&str>,
-    cookie: Option<&Cookie>,
+    headers: RequestHeaders<'_>,
 ) -> FileInfo {
     let (fallback, from_query) = extract_filename(manifest_url);
     // Nama turunan manifest berakhiran `.m3u8`, padahal yang diunduh adalah
@@ -3697,11 +4128,13 @@ fn stream_file_info(
         filename_from_url_query: from_query,
         total_size: 0,
         accept_ranges: false,
-        referer: referer
+        referer: headers
+            .referer
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
-        cookie: cookie.cloned(),
+        cookie: headers.cookie.cloned(),
+        user_agent: headers.user_agent.and_then(clean_user_agent),
         manifest: Some(summary),
     }
 }
@@ -3918,6 +4351,7 @@ mod tests {
             accept_ranges: true,
             referer: Some("https://situs.test/halaman".into()),
             cookie: Cookie::for_url("sessionid=RAHASIA-USER", "https://cdn.test/f.zip"),
+            user_agent: None,
             manifest: None,
         };
         let rendered = format!("{info:?}");
@@ -4259,6 +4693,7 @@ mod tests {
             accept_ranges: true,
             referer: Some("https://situs.test/halaman".into()),
             cookie: None,
+            user_agent: None,
             manifest: None,
         }
     }
@@ -4439,8 +4874,10 @@ mod tests {
             url,
             &media_playlist(2, false),
             false,
-            Some("https://situs.test/nonton"),
-            None,
+            super::RequestHeaders {
+                referer: Some("https://situs.test/nonton"),
+                ..Default::default()
+            },
         );
         assert_eq!(info.filename, "index.ts");
         assert_eq!(info.url, url, "playlist yang diunduh tetap tercatat");
@@ -4474,8 +4911,7 @@ mod tests {
             "https://cdn.test/vod/1080p.m3u8",
             &media_playlist(3, true),
             false,
-            None,
-            None,
+            super::RequestHeaders::default(),
         );
         assert_eq!(info.filename, "master.mp4");
         assert_eq!(info.manifest.expect("manifest").container, "mp4");
@@ -4485,8 +4921,13 @@ mod tests {
     fn the_hint_from_the_page_can_rename_a_stream_too() {
         // Halaman tahu judul videonya; manifest hanya tahu nama berkas CDN.
         let url = "https://cdn.test/vod/a1b2c3d4.m3u8";
-        let mut info =
-            super::stream_file_info(url, url, &media_playlist(1, false), false, None, None);
+        let mut info = super::stream_file_info(
+            url,
+            url,
+            &media_playlist(1, false),
+            false,
+            super::RequestHeaders::default(),
+        );
         let hint = FilenameHint::parse("Judul Video").expect("hint sah");
         apply_filename_hint(&mut info, Some(&hint));
         assert_eq!(info.filename, "Judul Video.ts");
@@ -4898,7 +5339,7 @@ vod.m3u8
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
         downloader
-            .probe(url, Some("https://situs.test/nonton"), None, None, None)
+            .probe(url, Some("https://situs.test/nonton"), None, None, None, None)
             .await
             .expect("probe playlist berhasil")
     }
@@ -4918,6 +5359,7 @@ vod.m3u8
                 None,
                 None,
                 max_bandwidth,
+                None,
             )
             .await
             .expect("probe playlist berhasil")
@@ -5585,7 +6027,14 @@ frag1.m4s
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
         let error = downloader
-            .probe(&format!("{base}/vod/huge.m3u8"), None, None, None, None)
+            .probe(
+                &format!("{base}/vod/huge.m3u8"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .expect_err("manifest raksasa ditolak");
         assert!(error.to_string().contains("melebihi batas"), "{error}");
@@ -6364,6 +6813,7 @@ s0.ts
             accept_ranges: true,
             referer: None,
             cookie: None,
+            user_agent: None,
             manifest: None,
         };
         let dir = work_dir_for_test("chunked-retry");
@@ -6373,7 +6823,9 @@ s0.ts
 
         let output = dir.join("big.bin");
         assert_eq!(std::fs::read(&output).unwrap(), *payload);
-        // Semua part file sudah dibersihkan setelah merge atomis.
+        // Tidak ada file sementara tersisa setelah finalisasi pwrite atomis.
+        assert!(!super::unified_part_path(&output).exists());
+        assert!(!super::chunk_layout_path(&output).exists());
         for i in 0..4 {
             assert!(!super::part_file_path(&output, i).exists());
         }
@@ -6461,6 +6913,7 @@ s0.ts
             accept_ranges: true,
             referer: None,
             cookie: None,
+            user_agent: None,
             manifest: None,
         };
         let dir = work_dir_for_test("chunked-403");
@@ -6546,18 +6999,58 @@ s0.ts
                 size: 500,
             },
         ];
-        let text = super::serialize_chunk_layout(&chunks);
-        let parsed = super::parse_chunk_layout(&text, 1_000).expect("layout sah");
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[1].index, 2);
-        assert_eq!(parsed[1].size, 200);
+        let saved = vec![
+            super::SavedSegment {
+                part_id: chunks[0].index,
+                start: chunks[0].start,
+                end: chunks[0].end,
+                flushed: 120,
+            },
+            super::SavedSegment {
+                part_id: chunks[1].index,
+                start: chunks[1].start,
+                end: chunks[1].end,
+                flushed: 200,
+            },
+            super::SavedSegment {
+                part_id: chunks[2].index,
+                start: chunks[2].start,
+                end: chunks[2].end,
+                flushed: 0,
+            },
+        ];
+        let text = super::serialize_pwrite_layout(1_000, &saved);
+        let parsed = super::parse_pwrite_layout(&text, 1_000).expect("state pwrite sah");
+        assert_eq!(parsed, saved);
 
-        // Celah, tumpang tindih, id duplikat, atau ukuran salah harus ditolak.
-        assert!(super::parse_chunk_layout("0:0:299\n1:301:999\n", 1_000).is_none());
-        assert!(super::parse_chunk_layout("0:0:500\n1:500:999\n", 1_000).is_none());
-        assert!(super::parse_chunk_layout("0:0:499\n0:500:999\n", 1_000).is_none());
-        assert!(super::parse_chunk_layout("0:0:499\n1:500:998\n", 1_000).is_none());
-        assert!(super::parse_chunk_layout("", 1_000).is_none());
+        // Header salah, ukuran beda, flushed > len, celah, overlap, id duplikat ditolak.
+        assert!(super::parse_pwrite_layout(&text, 999).is_none());
+        assert!(super::parse_pwrite_layout(
+            "dlm-pwrite-v1 1000\n0:0:299:301\n1:300:999:0\n",
+            1_000
+        )
+        .is_none());
+        assert!(
+            super::parse_pwrite_layout("dlm-pwrite-v1 1000\n0:0:299:0\n1:301:999:0\n", 1_000)
+                .is_none()
+        );
+        assert!(
+            super::parse_pwrite_layout("dlm-pwrite-v1 1000\n0:0:500:0\n1:500:999:0\n", 1_000)
+                .is_none()
+        );
+        assert!(
+            super::parse_pwrite_layout("dlm-pwrite-v1 1000\n0:0:499:0\n0:500:999:0\n", 1_000)
+                .is_none()
+        );
+        assert!(super::parse_pwrite_layout("0:0:499\n1:500:999\n", 1_000).is_none());
+        assert!(super::parse_pwrite_layout("", 1_000).is_none());
+
+        // Parser legacy 3-kolom untuk migrasi v0.21.0 tetap berfungsi ketat.
+        let legacy = super::parse_legacy_chunk_layout("0:0:299\n2:300:499\n1:500:999\n", 1_000)
+            .expect("layout legacy sah");
+        assert_eq!(legacy.len(), 3);
+        assert_eq!(legacy[1].index, 2);
+        assert!(super::parse_legacy_chunk_layout("0:0:299\n1:301:999\n", 1_000).is_none());
     }
 
     #[tokio::test]
@@ -6639,6 +7132,7 @@ s0.ts
             accept_ranges: true,
             referer: None,
             cookie: None,
+            user_agent: None,
             manifest: None,
         };
         let dir = work_dir_for_test("work-stealing");
@@ -6684,6 +7178,7 @@ s0.ts
         assert_eq!(bucket_last.iter().sum::<u64>(), TOTAL as u64);
         let output = dir.join("steal.bin");
         assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        assert!(!super::unified_part_path(&output).exists());
         assert!(!super::chunk_layout_path(&output).exists());
         for i in 0..4 {
             assert!(!super::part_file_path(&output, i).exists());
@@ -6736,5 +7231,104 @@ s0.ts
             .map(|index| ((index * 7 + 3) % 256) as u8)
             .collect();
         assert_eq!(out1, expected);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_part_files_into_unified_pwrite_file() {
+        let dir = work_dir_for_test("legacy-migrate");
+        let output = dir.join("video.bin");
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(super::part_file_path(&output, 0), &payload[..200]).unwrap();
+        std::fs::write(super::part_file_path(&output, 1), &payload[500..650]).unwrap();
+
+        super::migrate_legacy_parts_if_present(&output, 1_000, 2).await;
+
+        assert!(super::unified_part_path(&output).exists());
+        assert!(!super::part_file_path(&output, 0).exists());
+        assert!(!super::part_file_path(&output, 1).exists());
+        let saved = super::load_pwrite_layout(&output, 1_000)
+            .await
+            .expect("state hasil migrasi sah");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].flushed, 200);
+        assert_eq!(saved[1].flushed, 150);
+        let raw = std::fs::read(super::unified_part_path(&output)).unwrap();
+        assert_eq!(raw.len(), 1_000);
+        assert_eq!(&raw[..200], &payload[..200]);
+        assert_eq!(&raw[500..650], &payload[500..650]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_user_agent_rejects_control_chars_and_oversized() {
+        let ok = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
+        assert_eq!(super::clean_user_agent(ok).as_deref(), Some(ok));
+        assert!(super::clean_user_agent("").is_none());
+        assert!(super::clean_user_agent("   ").is_none());
+        assert!(super::clean_user_agent("Mozilla/5.0\r\nEvil: 1").is_none());
+        assert!(super::clean_user_agent("Mozilla/5.0\n").is_none());
+        assert!(super::clean_user_agent(&"A".repeat(super::MAX_USER_AGENT_LEN + 1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn cdn_headers_and_optional_browser_user_agent_are_sent() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ua.bin", listener.local_addr().unwrap());
+        let seen_srv = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen_req = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut ua = String::new();
+                    let mut accept = String::new();
+                    let mut lang = String::new();
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("user-agent") {
+                                ua = v.trim().to_string();
+                            } else if k.eq_ignore_ascii_case("accept") {
+                                accept = v.trim().to_string();
+                            } else if k.eq_ignore_ascii_case("accept-language") {
+                                lang = v.trim().to_string();
+                            }
+                        }
+                    }
+                    seen_req.lock().unwrap().push((ua, accept, lang));
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"ua.bin\"\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\ntest";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let limiter = Arc::new(RateLimiter::new(0));
+        let dl = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
+        let info_default = dl.probe(&url, None, None, None, None, None).await.unwrap();
+        assert!(info_default.user_agent.is_none());
+
+        let browser_ua = "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/135.0";
+        let info_fwd = dl
+            .probe(&url, None, None, None, None, Some(browser_ua))
+            .await
+            .unwrap();
+        assert_eq!(info_fwd.user_agent.as_deref(), Some(browser_ua));
+
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].0, "dlm-uji");
+        assert_eq!(captured[0].1, super::CDN_ACCEPT_HEADER);
+        assert_eq!(captured[0].2, super::CDN_ACCEPT_LANGUAGE_HEADER);
+        assert_eq!(captured[1].0, browser_ua);
+        assert_eq!(captured[1].1, super::CDN_ACCEPT_HEADER);
+        assert_eq!(captured[1].2, super::CDN_ACCEPT_LANGUAGE_HEADER);
     }
 }

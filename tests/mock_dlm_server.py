@@ -9,6 +9,7 @@ MAX_REFERER = 8192   # src/server.rs  MAX_REFERER
 MAX_COOKIE = 32768   # src/download.rs MAX_COOKIE_LEN
 MAX_HINT = 256       # src/download.rs MAX_HINT_LEN
 MAX_BANDWIDTH = 2_000_000_000   # src/server.rs MAX_BANDWIDTH_LIMIT
+MAX_USER_AGENT = 512            # src/download.rs MAX_USER_AGENT_LEN
 
 path = sys.argv[1]
 try: os.unlink(path)
@@ -67,6 +68,18 @@ def clean_max_bandwidth(value):
     return value
 
 
+def clean_user_agent(value):
+    """Meniru `clean_user_agent` di src/download.rs."""
+    if not isinstance(value, str):
+        return None
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value):
+        return None
+    value = value.strip()
+    if not value or len(value.encode("utf-8")) > MAX_USER_AGENT:
+        return None
+    return value
+
+
 def parse_request(s):
     """Sama dengan `parse_request` di src/server.rs.
 
@@ -83,14 +96,14 @@ def parse_request(s):
     """
     s = s.strip()
     if not s:
-        return None, None, None, None, None
+        return None, None, None, None, None, None
     if s.startswith("{"):
         try:
             data = json.loads(s)
         except ValueError:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         if not isinstance(data, dict):
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         url = data.get("url")
         url = url if isinstance(url, str) else None
         referer = data.get("referer")
@@ -106,10 +119,11 @@ def parse_request(s):
             clean_cookie(data.get("cookie")),
             clean_filename_hint(data.get("filename_hint")),
             clean_max_bandwidth(data.get("max_bandwidth")),
+            clean_user_agent(data.get("user_agent")),
         )
     if s.startswith(("http://", "https://")):
-        return s, None, None, None, None
-    return None, None, None, None, None
+        return s, None, None, None, None, None
+    return None, None, None, None, None, None
 
 
 def handle(c):
@@ -121,7 +135,7 @@ def handle(c):
         if len(line) > MAX_LINE:
             reply = {"status": "error", "msg": "url too long"}
         else:
-            url, referer, cookie, hint, ceiling = parse_request(line.decode())
+            url, referer, cookie, hint, ceiling, user_agent = parse_request(line.decode())
             if url and url.startswith(("http://", "https://")):
                 if len(url) > MAX_URL:
                     reply = {"status": "error", "msg": "url too long"}
@@ -146,6 +160,8 @@ def handle(c):
                     # di native host.
                     if ceiling:
                         reply["max_bandwidth"] = ceiling
+                    if user_agent:
+                        reply["user_agent"] = user_agent
             elif url:
                 reply = {"status": "error", "msg": "invalid url"}
             else:

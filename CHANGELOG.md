@@ -9,6 +9,45 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [0.22.0] - 2026-12-16
+
+### Added
+
+- **Header HTTP ramah-CDN & opsi penerusan `User-Agent` browser.** Klien HTTP
+  kini mengirim header bawaan `Accept: */*` dan `Accept-Language: en-US,en;q=0.9`
+  (tanpa memaksa `Accept-Encoding: gzip` agar isi biner/Content-Range tetap
+  akurat). Ditambahkan opsi konfigurasi `forward_browser_user_agent` (default
+  `false`, ditampilkan di layar Info Config sebagai `Fwd UA`) beserta jalur
+  `user_agent` opsional end-to-end dari ekstensi browser (`background.js`) ->
+  `dlm-host.py` -> `server.rs` -> `app.rs` -> `download.rs`. Nilai dibatasi
+  maksimal 512 byte UTF-8, menolak karakter kontrol sebelum `trim()`, hanya
+  hidup di memori (tidak disimpan ke SQLite), dan dipakai hanya bila opsi
+  config diaktifkan.
+- **Migrasi otomatis `.part.N` lama ke berkas tunggal `pwrite`.** Saat
+  melanjutkan unduhan multi-chunk dari format v0.21.0 atau lebih awal,
+  `migrate_legacy_parts_if_present` menyalin part lama sekali saja ke
+  `<nama>.dlm-part` (melalui berkas sementara `.dlm-part.migrate`) dan menulis
+  sidecar state `dlm-pwrite-v1` sebelum menghapus `.part.N`.
+
+### Changed
+
+- **Penulisan offset langsung (`pwrite`) menggantikan fase `.part.N` + merge.**
+  Seluruh worker chunk kini menulis paralel langsung ke offset masing-masing
+  pada satu berkas sementara `<nama>.dlm-part` yang disiapkan via `set_len`
+  (`write_all_at` di Unix, fallback portable non-Unix), memakai buffer 256 KiB
+  reusable per worker melalui `spawn_blocking`. Hal ini memangkas I/O disk
+  pasca-unduh dari 2× menjadi 1× dan menghilangkan jeda penyalinan/merge untuk
+  berkas multi-GB.
+- **Format sidecar `<nama>.dlm-chunks` versi `dlm-pwrite-v1`.** Sidecar kini
+  mencatat header ukuran total dan offset `flushed` per segmen (terpisah dari
+  `claimed` sehingga kegagalan `pwrite` tidak pernah melompati byte) dengan
+  throttle penulisan 1 detik (dan dipaksa pada inisialisasi, split, retry,
+  jeda, serta pembatalan). Finalisasi memverifikasi seluruh segmen lengkap dan
+  kontigu, menjalankan `sync_all`, me-`rename` atomik ke berkas akhir, lalu
+  menghapus sidecar.
+- **Pembersihan sisa file unduhan diperluas.** `remove_part_files` kini turut
+  menghapus `<nama>.dlm-part` dan `<nama>.dlm-part.migrate` saat tugas dihapus.
+
 ## [0.21.0] - 2026-12-16
 
 ### Added
