@@ -756,8 +756,8 @@ mod tests {
         std::env::temp_dir().join(format!("dlm-server-{tag}-{}.sock", std::process::id()))
     }
 
-    #[test]
-    fn binding_socket_does_not_change_parent_permissions() {
+    #[tokio::test]
+    async fn binding_socket_does_not_change_parent_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
