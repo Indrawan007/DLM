@@ -479,30 +479,27 @@ impl App {
         // `workspace` dan `float_window` dulunya hanya hiasan config: aturan
         // yang dikirim selalu float + size + center, dan workspace tidak
         // pernah di-set sama sekali. Sekarang keduanya benar-benar diterapkan.
-        let mut commands: Vec<String> = Vec::new();
+        let mut rules: Vec<String> = Vec::new();
         if cfg.float_window {
-            commands.push(format!("hyprctl keyword windowrulev2 float,{class}"));
+            rules.push(format!("float,{class}"));
         }
         if !cfg.workspace.trim().is_empty() {
-            commands.push(format!(
-                "hyprctl keyword windowrulev2 workspace {},{class}",
-                cfg.workspace.trim()
-            ));
+            rules.push(format!("workspace {},{class}", cfg.workspace.trim()));
         }
         if !cfg.window_size.trim().is_empty() {
-            commands.push(format!(
-                "hyprctl keyword windowrulev2 size {},{class}",
-                cfg.window_size.trim()
-            ));
+            rules.push(format!("size {},{class}", cfg.window_size.trim()));
         }
         if cfg.float_window {
-            commands.push(format!("hyprctl keyword windowrulev2 center,{class}"));
+            rules.push(format!("center,{class}"));
         }
 
-        for cmd in commands {
-            match std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&cmd)
+        for rule in rules {
+            // Jalankan hyprctl langsung, bukan lewat `sh -c`: workspace dan
+            // ukuran berasal dari config user, sehingga interpolasi ke shell
+            // bisa mengubah nilai config menjadi eksekusi perintah. Satu rule
+            // dikirim sebagai satu argumen agar spasi pada ukuran tetap utuh.
+            match std::process::Command::new("hyprctl")
+                .args(["keyword", "windowrulev2", &rule])
                 .output()
             {
                 Ok(output) => {
@@ -520,7 +517,7 @@ impl App {
                             .iter()
                             .any(|word| combined.contains(word));
                     if failed {
-                        diag::log(format!("Hyprland menolak aturan: {cmd}"));
+                        diag::log(format!("Hyprland menolak aturan: {rule}"));
                     }
                 }
                 // hyprctl tidak ada (bukan sesi Hyprland) — bukan kesalahan,

@@ -140,12 +140,6 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
                 e
             ));
         }
-        // Pastikan hanya owner yang bisa akses (hindari world-readable di /tmp lama)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
     }
 
     // Socket yang masih bisa dihubungi berarti instance DLM lain sedang
@@ -175,7 +169,28 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     }
     let _ = std::fs::remove_file(path);
 
-    UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))
+    let listener =
+        UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
+
+    // Jangan mengubah permission direktori induk: path khusus dari
+    // DLM_SOCKET_PATH bisa berada di direktori bersama milik aplikasi lain.
+    // Kunci akses pada socket itu sendiri agar hanya user pemilik DLM yang
+    // dapat mengirim permintaan, terlepas dari umask proses.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            drop(listener);
+            let _ = std::fs::remove_file(path);
+            return Err(format!(
+                "⚠ Gagal mengamankan permission socket {}: {}",
+                path.display(),
+                e
+            ));
+        }
+    }
+
+    Ok(listener)
 }
 
 /// Masih adakah proses yang mendengarkan di path ini?
@@ -346,7 +361,7 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request,
+        bind_socket, parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request,
         MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
@@ -739,6 +754,36 @@ mod tests {
 
     fn temp_socket(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("dlm-server-{tag}-{}.sock", std::process::id()))
+    }
+
+    #[test]
+    fn binding_socket_does_not_change_parent_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dlm-server-permissions-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("dlm.sock");
+
+        let listener = bind_socket(&path).expect("socket harus berhasil di-bind");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "permission direktori induk harus tetap seperti semula"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "socket hanya boleh diakses user pemilik"
+        );
+
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[tokio::test]

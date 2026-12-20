@@ -11,6 +11,7 @@ Tanpa dependensi eksternal (hanya Python 3 stdlib, menggantikan socat).
 """
 
 import json
+import math
 import os
 import socket
 import struct
@@ -23,6 +24,14 @@ MAX_HINT = 256             # byte, selaras MAX_HINT_LEN di src/download.rs
 MAX_BANDWIDTH = 2_000_000_000   # bit/detik, selaras MAX_BANDWIDTH_LIMIT di src/server.rs
 MAX_USER_AGENT = 512            # byte, selaras MAX_USER_AGENT_LEN di src/download.rs
 TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
+
+
+def utf8_byte_length(value):
+    """Panjang UTF-8, atau None bila string berisi surrogate yang tak valid."""
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
 
 
 def is_control_character(value):
@@ -145,7 +154,7 @@ def clean_referer(value):
     if is_control_character(value):
         return None
     value = value.strip()
-    if not value or len(value.encode("utf-8")) > MAX_URL:
+    if not value or (utf8_byte_length(value) is None or utf8_byte_length(value) > MAX_URL):
         return None
     if not value.startswith(("http://", "https://")):
         return None
@@ -175,7 +184,7 @@ def clean_cookie(value):
     if is_control_character(value):
         return None
     value = value.strip()
-    if not value or len(value.encode("utf-8")) > MAX_COOKIE:
+    if not value or (utf8_byte_length(value) is None or utf8_byte_length(value) > MAX_COOKIE):
         return None
     return value
 
@@ -209,7 +218,7 @@ def clean_filename_hint(value):
     if is_control_character(value):
         return None
     value = value.strip()
-    if not value or len(value.encode("utf-8")) > MAX_HINT:
+    if not value or (utf8_byte_length(value) is None or utf8_byte_length(value) > MAX_HINT):
         return None
     return value
 
@@ -231,6 +240,8 @@ def clean_max_bandwidth(value):
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     number = int(value)
     if number != value or number <= 0 or number > MAX_BANDWIDTH:
         return None
@@ -244,7 +255,7 @@ def clean_user_agent(value):
     if is_control_character(value):
         return None
     value = value.strip()
-    if not value or len(value.encode("utf-8")) > MAX_USER_AGENT:
+    if not value or (utf8_byte_length(value) is None or utf8_byte_length(value) > MAX_USER_AGENT):
         return None
     return value
 
@@ -375,7 +386,8 @@ def main():
         if (
             not isinstance(url, str)
             or is_control_character(url)
-            or len(url.encode("utf-8")) > MAX_URL
+            or utf8_byte_length(url) is None
+            or utf8_byte_length(url) > MAX_URL
             or not url.startswith(("http://", "https://"))
         ):
             send_message({"status": "error", "msg": "url tidak valid"})
