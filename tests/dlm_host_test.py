@@ -167,6 +167,19 @@ rc, res = run(frame({"url": "https://a.test/v.m3u8", "max_bandwidth": 1500000.0}
 check("pecahan bulat dibulatkan, bukan dibuang", (rc, res),
       (0, [{"status": "ok", "max_bandwidth": 1500000}]))
 
+for bad in (float("inf"), float("-inf"), float("nan")):
+    rc, res = run(frame({"url": "https://a.test/v", "max_bandwidth": bad}), live)
+    check(f"bitrate non-finite {bad!r} dibuang tanpa mematikan host", (rc, res),
+          (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/v", "filename_hint": "\ud800"}), live)
+check("surrogate pada filename_hint dibuang tanpa mematikan host", (rc, res),
+      (0, [{"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/\ud800"}), live)
+check("surrogate pada URL ditolak tanpa mematikan host", (rc, res),
+      (0, [{"status": "error", "msg": "url tidak valid"}]))
+
 rc, res = run(frame({"url": "https://a.test/v", "filename_hint": "../../.bashrc"}), live)
 check("path traversal dipotong jadi nama polos oleh DLM", (rc, res),
       (0, [{"status": "ok", "filename_hint": ".bashrc"}]))
