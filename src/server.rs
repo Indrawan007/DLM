@@ -259,11 +259,7 @@ async fn hand_over(
     }
 }
 
-fn serve_with(
-    listener: UnixListener,
-    tx: mpsc::Sender<Incoming>,
-    patience: std::time::Duration,
-) {
+fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, patience: std::time::Duration) {
     tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {
@@ -1019,6 +1015,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: Some(ua.into()),
+                takeover: false,
             })
         );
         for bad in [

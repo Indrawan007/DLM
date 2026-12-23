@@ -1521,11 +1521,7 @@ impl Downloader {
                 // Versi lama menyimpan header TERAKHIR sebagai `init`.
                 format!("{}-utama", stream::INIT_SEGMENT_NAME)
             };
-            plan.push((
-                name,
-                init.url.as_str(),
-                init.byte_range,
-            ));
+            plan.push((name, init.url.as_str(), init.byte_range));
             // Init segment tidak punya nomor urut sendiri, jadi kalau ia
             // terenkripsi playlist WAJIB menyebut IV (RFC 8216 §4.3.4.4).
             let request = segment_key(init.key.as_ref(), None)?;
@@ -6542,7 +6538,11 @@ vod.m3u8
         // Sisa versi lama: bernama indeks, dan tidak ada yang tahu isinya.
         std::fs::write(work.join("seg-00000"), "USANG").unwrap();
         for (sequence, mut segment) in (10..).zip(before.segments) {
-            let body = if sequence == 10 { "sepuluh." } else { "sebelas." };
+            let body = if sequence == 10 {
+                "sepuluh."
+            } else {
+                "sebelas."
+            };
             segment.url = segment.url.replace("http://uji.test", &base);
             let name = super::live_file_name("seg", sequence, &segment);
             std::fs::write(work.join(name), body).unwrap();
@@ -6567,10 +6567,7 @@ vod.m3u8
         );
         // Siarannya berakhir selagi unduhannya dijeda.
         let ended = format!("{window}#EXT-X-ENDLIST\n");
-        assert_eq!(
-            resume_live("live-usai", &ended).await,
-            "sebelas.dua-belas."
-        );
+        assert_eq!(resume_live("live-usai", &ended).await, "sebelas.dua-belas.");
     }
 
     #[tokio::test]

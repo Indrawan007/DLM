@@ -543,6 +543,9 @@ impl MasterPlaylist {
 }
 
 /// Hasil parse satu manifest.
+// Dibuat sekali per playlist lalu langsung diurai; membungkusnya dengan `Box`
+// tidak menghemat apa pun.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Playlist {
     Master(MasterPlaylist),
@@ -811,7 +814,10 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                     };
                     let start = segments.len();
                     // Tag yang belum dipakai satu segmen pun digantikan.
-                    if maps.last().is_some_and(|(used_from, _)| *used_from == start) {
+                    if maps
+                        .last()
+                        .is_some_and(|(used_from, _)| *used_from == start)
+                    {
                         maps.pop();
                     }
                     // Banyak encoder mengulang tag yang sama sesudah setiap
