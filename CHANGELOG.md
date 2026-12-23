@@ -11,6 +11,13 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
 ## [Unreleased]
 
+## [0.23.5] - 2026-12-23
+
+Nomor 0.23.4 dilewati: sudah dipakai di sebuah branch yang tidak dirilis.
+
+Tutup DLM versi lama sebelum memasang versi ini. Versi lama tidak mengenal kunci
+instance, jadi keduanya masih bisa berebut antrian yang sama.
+
 ### Fixed
 
 - **Dua DLM tidak lagi mengunduh antrian yang sama.** Instance kedua dulu hanya
