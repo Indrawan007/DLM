@@ -8475,7 +8475,10 @@ s0.ts
 
             let error = result.expect_err("ukuran lama tidak berlaku lagi");
             let message = format!("{error:#}");
-            assert!(message.contains(&format!("kini {new_size} byte")), "{message}");
+            assert!(
+                message.contains(&format!("kini {new_size} byte")),
+                "{message}"
+            );
             assert!(!is_transient_error(&error), "mengulang tidak akan menolong");
             assert!(files_in(&dir).is_empty(), "sisa: {:?}", files_in(&dir));
             let _ = std::fs::remove_dir_all(&dir);
