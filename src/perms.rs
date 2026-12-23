@@ -50,7 +50,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("f");
         std::fs::write(&file, b"x").unwrap();
-        for (before, after) in [(0o644, 0o600), (0o755, 0o700), (0o600, 0o600), (0o444, 0o400)] {
+        for (before, after) in [
+            (0o644, 0o600),
+            (0o755, 0o700),
+            (0o600, 0o600),
+            (0o444, 0o400),
+        ] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(before)).unwrap();
             restrict_to_owner(&file).unwrap();
             assert_eq!(mode_of(&file), after, "dari {before:o}");

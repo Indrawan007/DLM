@@ -29,6 +29,8 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 - **`Referer` halaman asal bertahan saat redirect.** Sebelumnya diganti dengan
   URL sebelum redirect: CDN dengan hotlink protection bisa membalas `403`, dan
   token di URL unduhan ikut terkirim ke host tujuan.
+- **`foot` dan `footclient` bisa dipakai sebagai `DLM_TERMINAL`.** Launcher
+  Hyprland kini memberi keduanya `--app-id`, bukan `--class` yang mereka tolak.
 
 ### Security
 

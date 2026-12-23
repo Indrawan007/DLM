@@ -604,9 +604,8 @@ DLM_TERMINAL=alacritty ~/.config/dlm/dlm.sh
 ```
 
 Skripnya menjalankan `<terminal> --class dlm -e dlm`, jadi terminal pengganti
-harus menerima `--class` — kitty, alacritty, dan wezterm bisa. `foot` memakai
-`--app-id`, bukan `--class`; kalau itu terminal Anda, salin `dlm.sh` lalu ganti
-argumennya agar window rule `class:^(dlm)$` tetap cocok.
+harus menerima `--class`, misalnya kitty atau alacritty. Untuk `foot` dan
+`footclient` skripnya otomatis memakai `--app-id`.
 
 Aturan window juga bisa diterapkan oleh aplikasinya sendiri: isi
 `[hyprland] enabled = true` di `~/.config/dlm/config.toml` dan DLM mengirim
