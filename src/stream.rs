@@ -32,11 +32,16 @@ use url::Url;
 
 /// Batas ukuran manifest yang dibaca, dalam byte.
 ///
-/// Playlist HLS yang wajar berukuran kilobyte. Batas ini dijaga SELAMA body
+/// Playlist HLS yang wajar berukuran kilobyte, tapi film panjang dengan token
+/// di setiap URL segmen bisa mencapai beberapa megabyte: `MAX_SEGMENTS` baris
+/// sepanjang 400 byte. Lewat dari ini ditolak, bukan dipotong — playlist yang
+/// terpotong menghasilkan video yang berhenti di tengah tanpa satu pesan pun.
+///
+/// Batas ini dijaga SELAMA body
 /// dibaca, bukan sesudahnya — alasan yang sama dengan `BufReader::take` di
 /// `src/server.rs`: memeriksa panjang setelah seluruhnya masuk memori berarti
 /// satu URL nakal bisa memaksa alokasi tak terbatas.
-pub const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
 /// Batas jumlah kualitas yang dibaca dari satu master playlist.
 pub const MAX_VARIANTS: usize = 24;
@@ -223,6 +228,13 @@ pub struct Segment {
     pub key: Option<KeyMethod>,
 }
 
+impl Segment {
+    /// Menunjuk byte yang sama di server, terlepas dari durasi dan kuncinya.
+    fn same_source(&self, other: &Segment) -> bool {
+        self.url == other.url && self.byte_range == other.byte_range
+    }
+}
+
 /// Rentang byte satu segmen di dalam berkas yang dipakai bersama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -354,7 +366,19 @@ pub struct MediaPlaylist {
     pub ended: bool,
     pub playlist_type: Option<String>,
     /// `#EXT-X-MAP`: init segment fMP4 yang wajib ditulis lebih dulu.
+    ///
+    /// Kalau playlist menyebut lebih dari satu, ini yang melayani durasi
+    /// terpanjang. Pemutar berbasis ffmpeg (mpv, VLC) hanya membaca header
+    /// PERTAMA di berkas, jadi yang di depan harus milik isi utamanya, bukan
+    /// milik iklan pembuka.
     pub init_segment: Option<Segment>,
+    /// Header yang berlaku mulai segmen ke-N (berbasis nol), berurutan. Kosong
+    /// kalau playlist hanya punya satu `#EXT-X-MAP`.
+    ///
+    /// Header berganti di sambungan iklan atau pergantian encoder. Setiap
+    /// kelompok segmen didahului header-nya sendiri supaya berkasnya tetap
+    /// memuat semua yang dibutuhkan untuk memutar tiap bagian.
+    pub init_changes: Vec<(usize, Segment)>,
     /// Semua metode kunci yang disebut playlist, dalam urutan kemunculannya.
     pub keys: Vec<KeyMethod>,
     pub discontinuities: usize,
@@ -429,6 +453,12 @@ impl MediaPlaylist {
         } else {
             "MPEG-TS".to_string()
         });
+        if !self.init_changes.is_empty() {
+            parts.push(format!(
+                "header fMP4 berganti {} kali",
+                self.init_changes.len()
+            ));
+        }
         if !self.keys.is_empty() {
             let methods: Vec<String> = self.keys.iter().map(KeyMethod::describe).collect();
             parts.push(format!("enkripsi {}", methods.join(", ")));
@@ -658,7 +688,8 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
     let mut target_duration: Option<f64> = None;
     let mut ended = false;
     let mut playlist_type: Option<String> = None;
-    let mut init_segment: Option<Segment> = None;
+    // Tiap `#EXT-X-MAP` beserta indeks segmen pertama yang memakainya.
+    let mut maps: Vec<(usize, Segment)> = Vec::new();
     let mut keys: Vec<KeyMethod> = Vec::new();
     // Kunci yang berlaku untuk segmen BERIKUTNYA. `keys` di atas hanya daftar
     // untuk ringkasan; yang menentukan dekripsi tiap segmen adalah nilai ini.
@@ -772,12 +803,25 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
                         }
                         None => None,
                     };
-                    init_segment = Some(Segment {
+                    let init = Segment {
                         url: resolve(&base, uri)?,
                         duration: 0.0,
                         byte_range,
                         key: current_key.clone(),
-                    });
+                    };
+                    let start = segments.len();
+                    // Tag yang belum dipakai satu segmen pun digantikan.
+                    if maps.last().is_some_and(|(used_from, _)| *used_from == start) {
+                        maps.pop();
+                    }
+                    // Banyak encoder mengulang tag yang sama sesudah setiap
+                    // discontinuity; itu bukan pergantian header.
+                    let repeated = maps
+                        .last()
+                        .is_some_and(|(_, active)| active.same_source(&init));
+                    if !repeated {
+                        maps.push((start, init));
+                    }
                 }
             }
             "EXT-X-KEY" => {
@@ -823,6 +867,7 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
             external_subtitles,
         }));
     }
+    let (init_segment, init_changes) = arrange_inits(maps, &segments);
     Ok(Playlist::Media(MediaPlaylist {
         segments,
         total_duration: round_millis(total_duration),
@@ -831,9 +876,57 @@ pub fn parse_playlist(text: &str, base_url: &str) -> Result<Playlist> {
         ended,
         playlist_type,
         init_segment,
+        init_changes,
         keys,
         discontinuities,
     }))
+}
+
+/// Pisahkan header utama dari pergantiannya. Lihat
+/// [`MediaPlaylist::init_segment`] dan [`MediaPlaylist::init_changes`].
+fn arrange_inits(
+    mut maps: Vec<(usize, Segment)>,
+    segments: &[Segment],
+) -> (Option<Segment>, Vec<(usize, Segment)>) {
+    if maps.len() > 1 {
+        // Header di ujung playlist yang tidak dipakai segmen mana pun.
+        maps.retain(|(start, _)| *start < segments.len());
+    }
+    if maps.len() <= 1 {
+        return (maps.pop().map(|(_, init)| init), Vec::new());
+    }
+
+    let served = |init: &Segment| -> f64 {
+        let mut total = 0.0;
+        for (position, (start, candidate)) in maps.iter().enumerate() {
+            if candidate.same_source(init) {
+                let end = maps
+                    .get(position + 1)
+                    .map_or(segments.len(), |(next, _)| *next);
+                total += segments[*start..end]
+                    .iter()
+                    .map(|segment| segment.duration)
+                    .sum::<f64>();
+            }
+        }
+        total
+    };
+    let mut main = maps[0].1.clone();
+    let mut longest = served(&main);
+    for (_, init) in &maps {
+        let duration = served(init);
+        if duration > longest {
+            longest = duration;
+            main = init.clone();
+        }
+    }
+
+    // Header utama sudah di depan berkas; menulisnya dua kali berturut-turut
+    // tidak berguna.
+    if maps[0].0 == 0 && maps[0].1.same_source(&main) {
+        maps.remove(0);
+    }
+    (Some(main), maps)
 }
 
 /// `#EXT-X-MEDIA-SEQUENCE:<n>` — nomor segmen pertama di playlist.
@@ -1311,6 +1404,47 @@ video.m3u8
         assert_eq!(playlist.output_extension(), "mp4");
         let init = playlist.init_segment.expect("ada #EXT-X-MAP");
         assert_eq!(init.url, "https://cdn.test/hls/init.mp4");
+    }
+
+    /// Nama berkas header utama, lalu `indeks:nama` tiap pergantiannya.
+    fn inits(playlist: &MediaPlaylist) -> (String, Vec<String>) {
+        let name = |segment: &Segment| segment.url.rsplit('/').next().unwrap().to_string();
+        (
+            name(playlist.init_segment.as_ref().expect("ada #EXT-X-MAP")),
+            playlist
+                .init_changes
+                .iter()
+                .map(|(start, init)| format!("{start}:{}", name(init)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn every_init_segment_is_kept_with_the_segments_it_describes() {
+        // Iklan pembuka punya header sendiri. Dulu hanya `film.mp4` yang
+        // terbawa, dan segmen iklannya tidak bisa diurai.
+        let playlist = media(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"iklan.mp4\"\n#EXTINF:5,\na0.m4s\n\
+             #EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"film.mp4\"\n#EXTINF:6,\nf0.m4s\n\
+             #EXTINF:6,\nf1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"iklan.mp4\"\n\
+             #EXTINF:5,\na1.m4s\n#EXT-X-ENDLIST\n",
+        );
+        let (main, changes) = inits(&playlist);
+        // Yang di depan milik isi terpanjang: pemutar umumnya hanya membaca
+        // header pertama.
+        assert_eq!(main, "film.mp4");
+        assert_eq!(changes, ["0:iklan.mp4", "1:film.mp4", "3:iklan.mp4"]);
+        assert!(playlist.describe().contains("header fMP4 berganti"));
+    }
+
+    #[test]
+    fn a_repeated_or_unused_init_segment_is_not_a_change() {
+        let playlist = media(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"lama.mp4\"\n#EXT-X-MAP:URI=\"a.mp4\"\n\
+             #EXTINF:6,\ns0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a.mp4\"\n\
+             #EXTINF:6,\ns1.m4s\n#EXT-X-MAP:URI=\"sisa.mp4\"\n#EXT-X-ENDLIST\n",
+        );
+        assert_eq!(inits(&playlist), ("a.mp4".to_string(), vec![]));
     }
 
     #[test]

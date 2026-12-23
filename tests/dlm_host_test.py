@@ -7,7 +7,7 @@ memeriksa responsnya.
 
 Jalankan:  python3 tests/dlm_host_test.py
 """
-import ast, json, os, struct, subprocess, sys, tempfile
+import ast, json, os, shutil, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOST = f"{REPO}/browser/dlm-host.py"
@@ -226,6 +226,29 @@ check("ping saat DLM mati dibalas error", (rc, res),
 rc, res = run(frame({"ping": True}) + frame({"url": "https://a.test/setelah-ping"}), live)
 check("ping diikuti URL dalam sesi yang sama", (rc, res),
       (0, [{"status": "ok"}, {"status": "ok"}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "takeover": True}), live)
+check("takeover diteruskan ke DLM", (rc, res), (0, [{"status": "ok", "takeover": True}]))
+
+rc, res = run(frame({"url": "https://a.test/f.iso", "takeover": "ya"}), live)
+check("takeover bukan boolean dibuang", (rc, res), (0, [{"status": "ok"}]))
+
+# Takeover dijawab sesudah DLM memeriksa URL-nya. Host yang menyerah duluan
+# membuat browser melanjutkan unduhan yang sebentar lagi diterima DLM juga.
+rc, res = run(frame({"url": "https://a.test/probe-lama", "takeover": True}), live)
+check("takeover menunggu probe yang lama", (rc, res),
+      (0, [{"status": "ok", "takeover": True}]))
+
+# Kandidat kedua menunjuk socket yang sama. Mencobanya sesudah request pertama
+# terkirim berarti DLM menerima URL yang sama dua kali.
+cache = tempfile.mkdtemp()
+os.symlink(SOCK, os.path.join(cache, "dlm.sock"))
+start = time.monotonic()
+rc, res = run(frame({"url": "https://a.test/probe-lama"}), {**live, "XDG_CACHE_HOME": cache})
+check("timeout sesudah terkirim tidak dicoba ke socket lain",
+      (rc, res, time.monotonic() - start < 8),
+      (0, [{"status": "error", "msg": "aplikasi DLM tidak merespons (timeout)"}], True))
+shutil.rmtree(cache)
 
 rc, res = run(b"", live)
 check("EOF browser -> exit bersih", (rc, res), (0, []))

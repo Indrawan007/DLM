@@ -662,9 +662,10 @@ function variantList(variants) {
     if (!Array.isArray(variants) || !variants.length) {
         return "tidak ada";
     }
+    const byAverage = usesAverage(variants);
     return variants
         .slice(0, 6)
-        .map(qualityLabel)
+        .map((variant) => qualityLabel(variant, byAverage))
         .join(", ");
 }
 
@@ -767,20 +768,37 @@ function qualityOptions(stream) {
     if (!manifest || !manifest.isMaster || !Array.isArray(manifest.variants)) {
         return [];
     }
+    const byAverage = usesAverage(manifest.variants);
     return manifest.variants
-        .filter((variant) => Number(variant.bandwidth) > 0)
-        .map((variant) => ({ value: Number(variant.bandwidth), label: qualityLabel(variant) }))
+        .map((variant) => ({
+            value: variantRate(variant, byAverage),
+            label: qualityLabel(variant, byAverage)
+        }))
+        .filter((option) => option.value > 0)
         .sort((a, b) => b.value - a.value);
+}
+
+// Satuan bitrate seluruh tangga: sama dengan `rate_basis` di src/stream.rs.
+//
+// DLM membandingkan batas dari panel dengan rata-rata kalau SEMUA variant
+// menyatakannya. Mengirim laju puncak di sini membuat batasnya terlalu longgar:
+// memilih 720p (puncak 7 Mbps) bisa menghasilkan 1080p (rata-rata 5 Mbps).
+function usesAverage(variants) {
+    return variants.length > 0 && variants.every((v) => Number(v.averageBandwidth) > 0);
+}
+
+function variantRate(variant, byAverage) {
+    return Number(byAverage ? variant.averageBandwidth : variant.bandwidth) || 0;
 }
 
 // Label satu variant: `1920x1080 5,0 Mbps`, atau `tanpa label` kalau master
 // playlist-nya tidak menyebut resolusi maupun bitrate.
-function qualityLabel(variant) {
+function qualityLabel(variant, byAverage) {
     const parts = [];
     if (variant.resolution) {
         parts.push(variant.resolution);
     }
-    const speed = formatBandwidth(variant.bandwidth);
+    const speed = formatBandwidth(variantRate(variant, byAverage));
     if (speed) {
         parts.push(speed);
     }

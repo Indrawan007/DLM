@@ -1,15 +1,8 @@
 use anyhow::Result;
-use crossterm::{
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event as CrosstermEvent, KeyCode,
-        KeyEvent, KeyModifiers,
-    },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +18,7 @@ use crate::download::{
     unified_part_path, Cookie, DownloadEvent, Downloader, FileInfo, FilenameHint, RateLimiter,
 };
 use crate::notify;
+use crate::screen::Screen;
 use crate::server;
 use crate::stats::Stats;
 use crate::stream;
@@ -355,7 +349,12 @@ pub struct App {
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
     clipboard_rx: mpsc::Receiver<String>,
-    socket_rx: mpsc::Receiver<server::Request>,
+    socket_rx: mpsc::Receiver<server::Incoming>,
+    /// Unduhan browser yang sedang ditahan menunggu keputusan DLM, per task id.
+    ///
+    /// Selama ada di sini task-nya masih milik browser: ia baru resmi menjadi
+    /// unduhan DLM sesudah probe berhasil. Lihat [`App::settle_handoff`].
+    handoffs: HashMap<String, server::Verdict>,
     /// `Some` hanya kalau instance INI yang berhasil bind socket-nya.
     socket_path: Option<PathBuf>,
     /// Task yang sudah dihapus user tapi worker-nya mungkin masih hidup,
@@ -467,6 +466,7 @@ impl App {
             event_rx,
             clipboard_rx: clip_rx,
             socket_rx: sock_rx,
+            handoffs: HashMap::new(),
             socket_path,
             removed_paths: Vec::new(),
             task_locks: HashMap::new(),
@@ -549,6 +549,13 @@ impl App {
 
     fn load_from_db(&mut self) -> Result<()> {
         for dt in self.db.get_all()? {
+            // Stream tidak punya rencana chunk di disk: angkanya hanya lebar
+            // jendela segmen, dan versi lama menyimpannya sebagai 1.
+            let num_chunks = if matches!(dt.kind.as_str(), "hls" | "dash") {
+                self.config.num_chunks
+            } else {
+                dt.num_chunks
+            };
             self.tasks.push(DownloadTask {
                 id: dt.id,
                 url: dt.url,
@@ -567,7 +574,7 @@ impl App {
                 total_size: dt.total_size,
                 downloaded: dt.downloaded,
                 status: Status::from_db(&dt.status, &dt.error_msg),
-                num_chunks: dt.num_chunks,
+                num_chunks,
                 accept_ranges: dt.accept_ranges,
                 chunk_progress: vec![],
                 chunk_sizes: vec![],
@@ -881,23 +888,125 @@ impl App {
             else {
                 break;
             };
-            let worker_id = self.alloc_worker_id();
-            let task = &mut self.tasks[idx];
-            task.probing_started = true;
-            task.active_worker = Some(worker_id);
-            let task_id = task.id.clone();
-            let job = ProbeJob {
-                worker_id,
-                url: task.url.clone(),
-                referer: task.referer.clone(),
-                cookie: self.cookies.get(&task_id).cloned(),
-                filename_hint: task.filename_hint.clone(),
-                max_bandwidth: task.max_bandwidth,
-                user_agent: task.user_agent.clone(),
-                task_id,
-            };
-            self.spawn_probe(job);
+            self.start_probe(idx);
         }
+    }
+
+    fn start_probe(&mut self, idx: usize) {
+        let worker_id = self.alloc_worker_id();
+        let task = &mut self.tasks[idx];
+        task.probing_started = true;
+        task.active_worker = Some(worker_id);
+        let task_id = task.id.clone();
+        let job = ProbeJob {
+            worker_id,
+            url: task.url.clone(),
+            referer: task.referer.clone(),
+            cookie: self.cookies.get(&task_id).cloned(),
+            filename_hint: task.filename_hint.clone(),
+            max_bandwidth: task.max_bandwidth,
+            user_agent: task.user_agent.clone(),
+            task_id,
+        };
+        self.spawn_probe(job);
+    }
+
+    // ── Ambil alih unduhan browser ──
+
+    /// Terima satu permintaan dari socket browser.
+    fn accept_browser_request(&mut self, incoming: server::Incoming) {
+        let server::Incoming { request, reply } = incoming;
+        let url = request.url.clone();
+        // Browser sudah melanjutkan sendiri selagi permintaannya mengantre.
+        if reply.as_ref().is_some_and(|reply| reply.is_closed()) {
+            return;
+        }
+        let existing = self
+            .tasks
+            .iter()
+            .find(|task| task.blocks_duplicate() && task.matches_url(&url))
+            .map(|task| task.id.clone());
+        let added = self.add_url_with_context(
+            request.url,
+            request.referer,
+            request.cookie,
+            request.filename_hint,
+            request.max_bandwidth,
+            request.user_agent,
+            UrlSource::Browser,
+        );
+        let Some(reply) = reply else {
+            if added && self.config.notifications {
+                notify::notify_browser_url(&url);
+            }
+            return;
+        };
+        if !added {
+            // Sudah dikerjakan DLM: browser boleh melepasnya. Kecuali task itu
+            // sendiri masih menunggu keputusan, karena bisa saja ditolak.
+            let verdict = match existing {
+                Some(id) if !self.handoffs.contains_key(&id) => Ok(()),
+                Some(_) => Err("URL yang sama masih diperiksa".to_string()),
+                None => Err("URL ditolak DLM".to_string()),
+            };
+            let _ = reply.send(verdict);
+            return;
+        }
+        // `add_url_with_context` menaruh task baru di urutan teratas.
+        let Some(task) = self.tasks.first() else {
+            return;
+        };
+        let started = task.probing_started;
+        self.handoffs.insert(task.id.clone(), reply);
+        // Browser sedang menunggu, jadi pemeriksaannya tidak ikut mengantre di
+        // belakang unduhan yang berjalan. Unduhannya sendiri tetap mengantre.
+        if !started && self.handoffs.len() <= MAX_HANDOFF_PROBES {
+            self.start_probe(0);
+        }
+    }
+
+    /// Jawab browser yang menahan unduhannya untuk task ini.
+    ///
+    /// Mengembalikan `true` kalau task-nya tetap (atau memang) milik DLM.
+    /// `false` berarti browser yang mengunduh dan task-nya sudah dibuang: baik
+    /// karena DLM menolak, maupun karena browser terlanjur berhenti menunggu.
+    fn settle_handoff(&mut self, task_id: &str, verdict: Result<(), String>) -> bool {
+        let Some(reply) = self.handoffs.remove(task_id) else {
+            return true;
+        };
+        let refusal = verdict.as_ref().err().cloned();
+        let delivered = reply.send(verdict).is_ok();
+        let Some(index) = self.tasks.iter().position(|task| task.id == task_id) else {
+            return false;
+        };
+        let reason = match refusal {
+            Some(reason) => reason,
+            None if delivered => {
+                if self.config.notifications {
+                    notify::notify_browser_url(&self.tasks[index].url);
+                }
+                return true;
+            }
+            None => "DLM terlalu lama memeriksanya".to_string(),
+        };
+        diag::log(format!(
+            "↩ {} dikembalikan ke browser: {reason}",
+            ui::truncate(&self.tasks[index].url, 48)
+        ));
+        self.forget_task(index);
+        false
+    }
+
+    /// Buang task dari daftar dan DB. Berkas di disk tidak disentuh.
+    fn forget_task(&mut self, index: usize) {
+        let task = self.tasks.remove(index);
+        let _ = self.db.delete(&task.id);
+        self.cookies.remove(&task.id);
+        self.task_locks.remove(&task.id);
+        if index < self.selected {
+            self.selected -= 1;
+        }
+        self.selected = self.selected.min(self.tasks.len().saturating_sub(1));
     }
 
     fn retry_selected(&mut self) {
@@ -1124,15 +1233,9 @@ impl App {
     // ── Main Loop ──
 
     pub async fn run(&mut self) -> Result<()> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        // Bracketed paste membuat terminal mengirim seluruh isi clipboard
-        // sebagai SATU event `Paste`. Tanpa ini paste URL panjang datang
-        // sebagai rentetan key event (lambat, dan bisa terpotong), sementara
-        // newline yang ikut ter-copy langsung men-submit dialog.
-        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
+        // Dipulihkan saat `screen` dijatuhkan, lewat jalan keluar mana pun.
+        let screen = Screen::enter()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         terminal.clear()?;
 
         // Recover probes interrupted by restart — pakai fill_probe_queue agar tidak burst 100 HEAD
@@ -1159,6 +1262,71 @@ impl App {
             self.try_start_download(&id);
         }
 
+        // Error dari terminal tidak langsung dikembalikan: progress, worker,
+        // dan socket di bawah tetap harus dibereskan.
+        let outcome = self.event_loop(&mut terminal);
+
+        // Unduhan yang belum diputuskan masih milik browser. Kalau disimpan,
+        // DLM akan mengunduhnya juga begitu dibuka lagi.
+        let undecided: Vec<String> = self.handoffs.drain().map(|(id, _)| id).collect();
+        for id in undecided {
+            if let Some(index) = self.tasks.iter().position(|task| task.id == id) {
+                self.forget_task(index);
+            }
+        }
+
+        for task in &self.tasks {
+            // Simpan progress terakhir sebelum keluar, supaya angka
+            // `downloaded` di DB tidak tertinggal dari yang sebenarnya
+            // sudah tertulis di part file.
+            let _ = self
+                .db
+                .update_progress(&task.id, task.downloaded, task.total_size);
+            if let Some(token) = &task.cancel_token {
+                token.cancel();
+            }
+        }
+
+        // Kembalikan terminal dulu agar pengguna tidak tertahan di raw mode
+        // selagi worker aktif menyelesaikan flush terakhir `PwritePipe`.
+        drop(terminal);
+        drop(screen);
+
+        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = self.task_locks.values().cloned().collect();
+        wait_for_workers_flush(locks, Duration::from_secs(2)).await;
+
+        // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
+        if let Some(our_path) = &self.socket_path {
+            let disc_path = dirs::config_dir().map(|c| c.join("dlm").join("socket.path"));
+            let should_remove = disc_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim() == our_path.to_string_lossy().as_ref())
+                .unwrap_or(false);
+            // Jika tidak ada discovery file (mis. bind gagal), tetap coba hapus socket kita
+            let no_disc = disc_path.as_ref().map(|p| !p.exists()).unwrap_or(true);
+            if should_remove || no_disc {
+                let _ = std::fs::remove_file(our_path);
+                if let Some(dp) = disc_path {
+                    let _ = std::fs::remove_file(dp);
+                }
+            } else {
+                diag::log("Socket discovery milik instance lain, tidak dihapus");
+            }
+        }
+
+        if outcome.is_ok() {
+            // Bukan `println!`, yang panic kalau terminalnya sudah ditutup.
+            let _ = writeln!(
+                io::stdout(),
+                "👋 DLM ditutup. {} download tersimpan.",
+                self.tasks.len()
+            );
+        }
+        outcome
+    }
+
+    fn event_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
         loop {
             terminal.draw(|f| ui::draw(f, self))?;
 
@@ -1196,20 +1364,8 @@ impl App {
             }
 
             // ★ Socket (browser extension)
-            while let Ok(request) = self.socket_rx.try_recv() {
-                let url = request.url.clone();
-                if self.add_url_with_context(
-                    request.url,
-                    request.referer,
-                    request.cookie,
-                    request.filename_hint,
-                    request.max_bandwidth,
-                    request.user_agent,
-                    UrlSource::Browser,
-                ) && self.config.notifications
-                {
-                    notify::notify_browser_url(&url);
-                }
+            while let Ok(incoming) = self.socket_rx.try_recv() {
+                self.accept_browser_request(incoming);
             }
 
             // Download events
@@ -1227,57 +1383,9 @@ impl App {
             }
 
             if self.should_quit {
-                break;
+                return Ok(());
             }
         }
-
-        for task in &self.tasks {
-            // Simpan progress terakhir sebelum keluar, supaya angka
-            // `downloaded` di DB tidak tertinggal dari yang sebenarnya
-            // sudah tertulis di part file.
-            let _ = self
-                .db
-                .update_progress(&task.id, task.downloaded, task.total_size);
-            if let Some(token) = &task.cancel_token {
-                token.cancel();
-            }
-        }
-
-        // Kembalikan terminal dulu agar pengguna tidak tertahan di raw mode
-        // selagi worker aktif menyelesaikan flush terakhir `PwritePipe`.
-        disable_raw_mode()?;
-        execute!(
-            terminal.backend_mut(),
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        )?;
-        terminal.show_cursor()?;
-
-        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = self.task_locks.values().cloned().collect();
-        wait_for_workers_flush(locks, Duration::from_secs(2)).await;
-
-        // ★ Cleanup socket — hanya hapus jika discovery masih milik kita (hindari hapus instance lain)
-        if let Some(our_path) = &self.socket_path {
-            let disc_path = dirs::config_dir().map(|c| c.join("dlm").join("socket.path"));
-            let should_remove = disc_path
-                .as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|s| s.trim() == our_path.to_string_lossy().as_ref())
-                .unwrap_or(false);
-            // Jika tidak ada discovery file (mis. bind gagal), tetap coba hapus socket kita
-            let no_disc = disc_path.as_ref().map(|p| !p.exists()).unwrap_or(true);
-            if should_remove || no_disc {
-                let _ = std::fs::remove_file(our_path);
-                if let Some(dp) = disc_path {
-                    let _ = std::fs::remove_file(dp);
-                }
-            } else {
-                eprintln!("  ℹ Socket discovery milik instance lain, tidak dihapus");
-            }
-        }
-
-        println!("👋 DLM ditutup. {} download tersimpan.", self.tasks.len());
-        Ok(())
     }
 
     // ── Keys ──
@@ -1514,10 +1622,12 @@ impl App {
         if task.status != Status::Probing || task.has_real_filename() {
             remove_part_files(&output_path);
         }
-        if task.status != Status::Completed && task.status != Status::Probing {
-            let _ = std::fs::remove_file(&output_path);
-        }
+        // Berkas bernama sama tanpa akhiran `.dlm-part` TIDAK dihapus: DLM baru
+        // menulis nama itu lewat rename sesudah isinya utuh, jadi kalau task
+        // ini belum selesai, berkas itu milik unduhan lain atau milik user.
         let _ = self.db.delete(&task.id);
+        // Browser yang masih menunggu keputusan melanjutkan unduhannya sendiri.
+        self.handoffs.remove(&task.id);
         self.cookies.remove(&task.id);
         self.task_locks.remove(&task.id);
         // Worker mungkin masih hidup sesaat; catat pathnya supaya event
@@ -1733,10 +1843,19 @@ impl App {
                     }
                     task.manifest = manifest;
                 }
-                self.try_start_download(&task_id);
+                let refusal = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == task_id)
+                    .and_then(|t| t.manifest.as_ref())
+                    .and_then(|summary| summary.blocker());
+                if self.settle_handoff(&task_id, refusal.map_or(Ok(()), Err)) {
+                    self.try_start_download(&task_id);
+                }
                 self.fill_queue();
             }
             DownloadEvent::ProbeFailed { task_id, error } => {
+                self.settle_handoff(&task_id, Err(error.clone()));
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.status = Status::Error(error.clone());
                     task.probing_started = false;
@@ -1754,7 +1873,13 @@ impl App {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     // Jaga-jaga dari event rusak: 0 akan jadi div-by-zero di bawah.
                     let num_chunks = num_chunks.max(1);
-                    task.num_chunks = num_chunks;
+                    // Untuk stream angka 1 hanya ukuran vektor progress.
+                    // Menyimpannya sebagai rencana membuat unduhan yang dijeda
+                    // lalu dilanjutkan turun ke satu koneksi.
+                    let stream = task.is_stream();
+                    if !stream {
+                        task.num_chunks = num_chunks;
+                    }
                     let cs = task.total_size / num_chunks as u64;
                     task.chunk_sizes = (0..num_chunks)
                         .map(|i| {
@@ -1778,9 +1903,11 @@ impl App {
 
                     // Simpan rencana chunk yang benar-benar dipakai, supaya
                     // setelah restart part file lama masih bisa di-resume.
-                    let _ = self
-                        .db
-                        .update_chunks(&task_id, num_chunks, task.accept_ranges);
+                    if !stream {
+                        let _ = self
+                            .db
+                            .update_chunks(&task_id, num_chunks, task.accept_ranges);
+                    }
                 }
             }
             DownloadEvent::ChunkProgress {
@@ -1930,6 +2057,8 @@ impl App {
                         task.active_worker = None;
                         task.filename.clone()
                     });
+                let stale =
+                    stale.filter(|_| self.settle_handoff(&task_id, Err(WORKER_EXITED_MSG.into())));
                 if let Some(filename) = stale {
                     // update_error juga menyetel status='error' di DB, sama
                     // seperti arm ProbeFailed — jadi setelah restart penyebabnya
@@ -1948,6 +2077,12 @@ impl App {
         }
     }
 }
+
+/// Permintaan ambil-alih yang boleh diperiksa di luar jatah `max_concurrent`.
+///
+/// Dibatasi supaya halaman yang memicu puluhan unduhan sekaligus tidak berubah
+/// menjadi puluhan request serentak; sisanya menunggu slot seperti biasa.
+const MAX_HANDOFF_PROBES: usize = 8;
 
 /// Pesan untuk task yang worker-nya berhenti tanpa mengirim hasil apa pun.
 const WORKER_EXITED_MSG: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
@@ -2621,6 +2756,7 @@ mod tests {
             event_rx,
             clipboard_rx,
             socket_rx,
+            handoffs: std::collections::HashMap::new(),
             socket_path: None,
             removed_paths: Vec::new(),
             task_locks: std::collections::HashMap::new(),
@@ -2763,6 +2899,169 @@ mod tests {
 
         assert!(app.tasks.is_empty());
         assert!(!work.exists(), "segmen yatim tertinggal di folder unduhan");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── Ambil alih unduhan browser ──
+
+    /// Ajukan ambil-alih; penerimanya adalah browser yang sedang menunggu.
+    fn request_takeover(
+        app: &mut App,
+        url: &str,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let (reply, verdict) = tokio::sync::oneshot::channel();
+        app.accept_browser_request(crate::server::Incoming {
+            request: crate::server::Request {
+                url: url.into(),
+                referer: None,
+                cookie: None,
+                filename_hint: None,
+                max_bandwidth: None,
+                user_agent: None,
+                takeover: true,
+            },
+            reply: Some(reply),
+        });
+        verdict
+    }
+
+    fn probed(task_id: &str, url: &str) -> DownloadEvent {
+        DownloadEvent::Probed {
+            task_id: task_id.into(),
+            info: Box::new(FileInfo {
+                url: url.into(),
+                filename: "berkas.iso".into(),
+                filename_from_content_disposition: false,
+                filename_from_url_query: false,
+                total_size: 900,
+                accept_ranges: true,
+                referer: None,
+                cookie: None,
+                user_agent: None,
+                manifest: None,
+            }),
+        }
+    }
+
+    const TAKEN: &str = "https://cdn.test/berkas.iso";
+
+    #[tokio::test]
+    async fn a_takeover_dlm_cannot_serve_goes_back_to_the_browser() {
+        let dir = temp_dir("takeover-tolak");
+        let mut app = test_app(dir.clone());
+        let mut verdict = request_takeover(&mut app, TAKEN);
+        // Belum ada jawaban sebelum servernya diperiksa: dulu browser sudah
+        // membatalkan dan menghapus unduhannya di titik ini.
+        assert!(verdict.try_recv().is_err());
+
+        let task_id = app.tasks[0].id.clone();
+        app.handle_event(DownloadEvent::ProbeFailed {
+            task_id,
+            error: "HTTP 403".into(),
+        });
+
+        assert_eq!(verdict.try_recv().unwrap(), Err("HTTP 403".to_string()));
+        assert!(app.tasks.is_empty());
+        assert!(app.db.get_all().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_is_confirmed_once_the_server_answers_dlm() {
+        let dir = temp_dir("takeover-terima");
+        let mut app = test_app(dir.clone());
+        let mut verdict = request_takeover(&mut app, TAKEN);
+        let task_id = app.tasks[0].id.clone();
+        // Permintaan kedua untuk URL yang sama tidak boleh dijawab `ok` selagi
+        // yang pertama masih bisa ditolak.
+        let mut twin = request_takeover(&mut app, TAKEN);
+        assert!(twin.try_recv().unwrap().is_err());
+
+        app.handle_event(probed(&task_id, TAKEN));
+        assert_eq!(verdict.try_recv().unwrap(), Ok(()));
+        assert_eq!(app.tasks[0].status, Status::Downloading);
+
+        // Sesudah resmi milik DLM, browser boleh melepas duplikatnya.
+        let mut again = request_takeover(&mut app, TAKEN);
+        assert_eq!(again.try_recv().unwrap(), Ok(()));
+        assert_eq!(app.tasks.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_stopped_waiting_is_not_downloaded_twice() {
+        let dir = temp_dir("takeover-telat");
+        let mut app = test_app(dir.clone());
+        let verdict = request_takeover(&mut app, TAKEN);
+        let task_id = app.tasks[0].id.clone();
+        drop(verdict);
+
+        app.handle_event(probed(&task_id, TAKEN));
+
+        assert!(app.tasks.is_empty(), "browser sudah mengunduh sendiri");
+        assert!(app.db.get_all().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_is_checked_even_when_every_slot_is_busy() {
+        let dir = temp_dir("takeover-penuh");
+        let mut app = test_app(dir.clone());
+        app.config.max_concurrent = 1;
+        let mut busy = sample_task();
+        busy.status = Status::Downloading;
+        app.tasks.push(busy);
+
+        let mut verdict = request_takeover(&mut app, TAKEN);
+        assert!(app.tasks[0].probing_started, "browser menunggu tanpa batas");
+        let task_id = app.tasks[0].id.clone();
+        app.handle_event(probed(&task_id, TAKEN));
+
+        // Diterima, tapi mengunduhnya tetap menunggu giliran.
+        assert_eq!(verdict.try_recv().unwrap(), Ok(()));
+        assert_eq!(app.tasks[0].status, Status::Queued);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unfinished_task_keeps_the_file_it_never_wrote() {
+        let dir = temp_dir("hapus-milik-lain");
+        let target = dir.join("Judul Video.ts");
+        fs::write(&target, "milik unduhan lain").unwrap();
+        let part = crate::download::unified_part_path(&target);
+        fs::write(&part, "separuh").unwrap();
+        let mut app = test_app(dir.clone());
+        let url = "https://cdn.test/index.m3u8".to_string();
+        app.db.insert(&interrupted_stream(url, "error")).unwrap();
+        app.load_from_db().unwrap();
+
+        app.delete_selected();
+
+        assert!(app.tasks.is_empty());
+        assert!(!part.exists(), "sisa unduhannya sendiri tetap dibersihkan");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "milik unduhan lain");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_stream_keeps_its_parallel_connections() {
+        let dir = temp_dir("stream-koneksi");
+        let mut app = test_app(dir.clone());
+        let url = "https://cdn.test/index.m3u8".to_string();
+        // Baris dari versi lama: `num_chunks` tersimpan 1.
+        app.db.insert(&interrupted_stream(url, "paused")).unwrap();
+        app.load_from_db().unwrap();
+        let configured = app.config.num_chunks;
+        assert!(configured > 1);
+        assert_eq!(app.tasks[0].num_chunks, configured);
+
+        app.handle_event(DownloadEvent::Started {
+            task_id: "s".into(),
+            num_chunks: 1,
+        });
+
+        assert_eq!(app.tasks[0].num_chunks, configured);
+        assert_eq!(app.tasks[0].chunk_progress.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

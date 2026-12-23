@@ -13,6 +13,7 @@ src/
 ├── main.rs         Entry point, VERSION (env!("CARGO_PKG_VERSION")), --version/-V
 ├── instance.rs     Kunci satu-instance (flock ~/.config/dlm/dlm.lock)
 ├── perms.rs        Izin owner-only untuk ~/.config/dlm, dlm.db, dan config.toml
+├── screen.rs       Layar penuh + raw mode, dipulihkan saat keluar, error, atau panic
 ├── app.rs          Loop TUI, mesin status DownloadTask, antrian & slot, deduplikasi URL,
 │                   pembersihan sisa part/segmen, penyimpanan cookie in-memory
 ├── download.rs     Downloader HTTP (HEAD/GET probe, chunked Range + single-stream,
@@ -138,14 +139,19 @@ Keuntungan model ini:
    sementara lalu di-`fsync` + `rename` sehingga pause/retry melanjutkan per
    segmen. Daftar segmen tidak dipersisten, jadi stream yang dilanjutkan
    sesudah restart di-probe ulang dulu (`needs_stream_probe`) dengan nama berkas
-   yang dipertahankan.
+   yang dipertahankan. Nama segmen VOD adalah indeksnya (`seg-00012`); segmen
+   live memakai nomor urut siaran plus sidik jari URL (`live_file_name`), karena
+   indeks bergeser setiap kali playlist-nya maju. Manifest di atas
+   `MAX_MANIFEST_BYTES` (8 MiB) ditolak, tidak pernah dipotong.
 3. Jika manifest memakai `METHOD=AES-128`, kunci 16-byte diambil sekali per URI
    (dengan `Referer` dan `Cookie` origin yang sama), dan segmen didekripsi
    sambil mengalir oleh `src/aes.rs` (hanya menahan <= 15 byte sisa blok + IV)
    sehingga segmen di disk selalu plaintext.
 4. Penggabungan tetap mengikuti urutan playlist (init segment `#EXT-X-MAP` di
    depan untuk fMP4 → `.mp4`, atau concat MPEG-TS → `.ts`), atomik lewat
-   `.merge-tmp`.
+   `.merge-tmp`. Kalau playlist punya beberapa `#EXT-X-MAP`, header bagian
+   terpanjang ditaruh paling depan dan sisanya di depan segmennya masing-masing
+   (`init_segment` dan `init_changes`).
 
 ---
 
@@ -201,10 +207,19 @@ desimal standar jaringan (`1 Mbps = 125_000 B/s`).
 2. Memeriksa setelan `takeover` di `chrome.storage.local` (default `true`) dan
    memastikan unduhan masih `in_progress`.
 3. Menahan unduhan (`pause`), mengambil `Referer` + cookie sesi (`cookies.getAll`),
-   lalu mengirim ke `dlm-host.py` dengan batas waktu 1,5 detik.
-4. Hanya jika DLM menjawab `{"status":"ok"}`, unduhan dibatalkan (`cancel`)
+   lalu mengirim ke `dlm-host.py` dengan `takeover: true`.
+4. `App::accept_browser_request` langsung mem-probe URL-nya, di luar jatah
+   `max_concurrent` (maks 8), dan baru menjawab `ok` lewat `settle_handoff`
+   sesudah probe berhasil. Probe yang gagal dijawab `error` dan task-nya dibuang.
+5. Hanya jika DLM menjawab `{"status":"ok"}`, unduhan dibatalkan (`cancel`)
    dan — bila `cancel` sukses — dihapus dari daftar unduhan browser (`erase`).
-   Jika DLM mati atau timeout, unduhan di-`resume` ke browser secara senyap.
+   Selain itu unduhan di-`resume` ke browser secara senyap.
+
+Yang menyerah lebih dulu selalu yang paling dekat dengan unduhannya: DLM 15
+detik (`HANDOFF_TIMEOUT_SECS`), host 20 detik (`TAKEOVER_TIMEOUT`), ekstensi 25
+detik (`ACK_TIMEOUT_MS`). Begitu DLM menyerah, probe yang selesai belakangan
+gagal mengirim jawabannya dan task-nya dibuang, jadi berkasnya tidak pernah
+diunduh kedua pihak. Urutan ini dijaga `tests/extension_test.js`.
 
 ### Status langsung (ping)
 Popup mengirim `{"ping": true}` langsung ke `dlm-host.py`. Host menyambung ke
@@ -252,7 +267,7 @@ host menjadi `{"status": "ok"}`.
 | Jejak tontonan stream di disk | `sniffer.js` hanya memakai `chrome.storage.session`, tidak pernah `storage.local` |
 | Satu klik menghasilkan dua task | Deduplikasi `id` di `background.js` + filter duplikat `UrlSource::{Browser,Clipboard}` di `app.rs` |
 | Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.dlm-remote`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
-| Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah DLM menjawab `ok`; `resume` otomatis bila gagal/timeout |
+| Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah probe DLM berhasil dan dijawab `ok`; `resume` otomatis bila gagal/timeout |
 | Nama file berbahaya dari server/halaman | `FilenameHint::parse` + `sanitize_filename()` + `truncate_filename()` + `unique_filename()` |
 
 ---

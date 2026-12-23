@@ -247,7 +247,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         rows[2],
     );
 
-    if task.num_chunks > 1 && !task.chunk_progress.is_empty() {
+    if task.num_chunks > 1 && !task.chunk_progress.is_empty() && !task.is_stream() {
         let mut line = String::new();
         let overhead = if task.num_chunks > 10 { 11 } else { 10 };
         let per_chunk = (rows[3].width as usize)

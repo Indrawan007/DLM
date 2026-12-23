@@ -44,10 +44,15 @@ const MAX_USER_AGENT = 512;
 // Jenis pesan dari content script (content.js) dan dari popup.js.
 const VIDEO_MESSAGE = "dlm-video";
 
-// Batas tunggu balasan DLM. Selama menunggu, unduhan hanya DITAHAN (pause),
-// tidak dibatalkan — jadi batas ini cuma menentukan kapan browser mengambil
-// alih kembali, bukan nasib berkas user.
-const ACK_TIMEOUT_MS = 1500;
+// Batas tunggu balasan DLM, hanya untuk host yang menggantung: host yang tidak
+// terpasang atau DLM yang mati tetap dijawab seketika.
+//
+// HARUS lebih lama daripada batas host (TAKEOVER_TIMEOUT di dlm-host.py), yang
+// lebih lama daripada batas DLM (HANDOFF_TIMEOUT_SECS di src/server.rs). Kalau
+// ekstensi menyerah lebih dulu, browser melanjutkan unduhan yang sesaat
+// kemudian diterima DLM juga, dan berkasnya terunduh dua kali. Tetap di bawah
+// 30 detik, yaitu umur service worker MV3 yang menganggur.
+const ACK_TIMEOUT_MS = 25000;
 
 // Setelan takeover yang bisa diubah dari popup (klik ikon ekstensi).
 // Sengaja disimpan di chrome.storage.local (terpisah dari dlmVideoSettings di
@@ -448,7 +453,10 @@ async function interceptDownload(item) {
         return;
     }
 
-    const message = { url: item.url };
+    // `takeover`: DLM baru menjawab `ok` sesudah servernya benar-benar mau
+    // melayani URL ini. Tautan sekali pakai atau sesi yang ditolak dijawab
+    // `error`, dan browser melanjutkan unduhannya sendiri.
+    const message = { url: item.url, takeover: true };
     // referrer = halaman yang memicu unduhan. DLM meneruskannya sebagai
     // header Referer; tanpa itu situs ber-hotlink-protection menjawab 403.
     if (isHttpUrl(item.referrer)) {
@@ -475,7 +483,7 @@ async function interceptDownload(item) {
         return;
     }
 
-    // DLM tidak tersedia: kembalikan unduhan ke browser, tanpa notifikasi —
+    // DLM mati atau tidak bisa mengunduhnya: kembalikan ke browser, tanpa notifikasi —
     // user memilih untuk tetap mendapat berkasnya, bukan diberi peringatan.
     if (paused) {
         await resumeDownload(item.id);

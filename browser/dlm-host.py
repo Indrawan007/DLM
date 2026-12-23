@@ -23,7 +23,13 @@ MAX_COOKIE = 32768         # byte, selaras MAX_COOKIE_LEN di src/download.rs
 MAX_HINT = 256             # byte, selaras MAX_HINT_LEN di src/download.rs
 MAX_BANDWIDTH = 2_000_000_000   # bit/detik, selaras MAX_BANDWIDTH_LIMIT di src/server.rs
 MAX_USER_AGENT = 512            # byte, selaras MAX_USER_AGENT_LEN di src/download.rs
-TIMEOUT = 5                # detik, timeout koneksi ke socket DLM
+CONNECT_TIMEOUT = 2        # detik, menyambung ke satu kandidat socket
+TIMEOUT = 5                # detik, menunggu balasan DLM
+# Detik. Takeover dijawab sesudah DLM memeriksa URL-nya, jadi batas ini harus
+# lebih lama dari HANDOFF_TIMEOUT_SECS (src/server.rs) dan lebih singkat dari
+# ACK_TIMEOUT_MS (background.js). Urutan itu menjamin hanya satu pihak yang
+# akhirnya mengunduh.
+TAKEOVER_TIMEOUT = 20
 
 
 def utf8_byte_length(value):
@@ -260,7 +266,8 @@ def clean_user_agent(value):
     return value
 
 
-def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandwidth=None, user_agent=None):
+def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandwidth=None, user_agent=None,
+                   takeover=False):
     """Kirim URL ke aplikasi DLM via Unix socket, kembalikan responsnya."""
     payload = {"url": url}
     if referer:
@@ -276,12 +283,17 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandw
         payload["max_bandwidth"] = max_bandwidth
     if user_agent:
         payload["user_agent"] = user_agent
+    if takeover:
+        payload["takeover"] = True
     last_error = None
     for path in candidate_socket_paths():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(TIMEOUT)
+        sock.settimeout(CONNECT_TIMEOUT)
+        connected = False
         try:
             sock.connect(path)
+            connected = True
+            sock.settimeout(TAKEOVER_TIMEOUT if takeover else TIMEOUT)
             request = (json.dumps(payload) + "\n").encode("utf-8")
             sock.sendall(request)
             reader = sock.makefile("rb")
@@ -292,11 +304,10 @@ def forward_to_dlm(url, referer=None, cookie=None, filename_hint=None, max_bandw
             return response if isinstance(response, dict) else {"status": "ok"}
         except Exception as e:
             last_error = e
-            try:
-                sock.close()
-            except Exception:
-                pass
-            continue
+            # Sesudah tersambung, request-nya mungkin sudah diterima. Mencoba
+            # kandidat berikutnya bisa mengirim URL yang sama dua kali.
+            if connected:
+                break
         finally:
             try:
                 sock.close()
@@ -381,6 +392,7 @@ def main():
         raw_ceiling = message.get("max_bandwidth") if isinstance(message, dict) else None
         ceiling = clean_max_bandwidth(raw_ceiling)
         user_agent = clean_user_agent(message.get("user_agent")) if isinstance(message, dict) else None
+        takeover = isinstance(message, dict) and message.get("takeover") is True
         # Batas panjang selaras server (MAX_URL di src/server.rs); tolak di
         # sini dengan pesan yang jelas.
         if (
@@ -394,7 +406,7 @@ def main():
             continue
 
         try:
-            send_message(forward_to_dlm(url, referer, cookie, hint, ceiling, user_agent))
+            send_message(forward_to_dlm(url, referer, cookie, hint, ceiling, user_agent, takeover))
         except Exception as e:
             send_message({"status": "error", "msg": describe_os_error(e)})
 

@@ -31,6 +31,30 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   token di URL unduhan ikut terkirim ke host tujuan.
 - **`foot` dan `footclient` bisa dipakai sebagai `DLM_TERMINAL`.** Launcher
   Hyprland kini memberi keduanya `--app-id`, bukan `--class` yang mereka tolak.
+- **Ambil alih tidak lagi menghapus unduhan yang tidak bisa diambil DLM.** DLM
+  baru menjawab `ok` sesudah servernya terbukti mau melayaninya. Tautan sekali
+  pakai dan sesi yang ditolak dilanjutkan browser.
+- **Server yang lambat tidak lagi membuat berkas terunduh dua kali.** Ekstensi
+  dulu menyerah setelah 1,5 detik sementara DLM tetap memprosesnya. Kedua
+  perbaikan ini baru berlaku kalau ekstensi, `dlm-host.py`, dan DLM sama-sama
+  diperbarui; versi yang bercampur tetap jalan dengan perilaku lama.
+- **Batas kualitas dari panel memakai bitrate yang sama dengan DLM.** Memilih
+  720p bisa menghasilkan 1080p kalau playlist menyebut `AVERAGE-BANDWIDTH`.
+- **Daftar stream tidak hilang saat service worker bangun.** Request yang
+  membangunkannya dulu ditimpa oleh state lama.
+- **Playlist fMP4 dengan beberapa `#EXT-X-MAP`** kini membawa semua header-nya,
+  bukan hanya yang terakhir.
+- **Manifest besar tidak lagi dipotong diam-diam**, yang menghasilkan video
+  terpotong tetapi ditandai selesai. Batasnya naik dari 512 KB ke 8 MB, dan
+  yang melebihinya ditolak dengan pesan.
+- **Melanjutkan siaran live tidak lagi mencampur segmen** dari dua posisi yang
+  berbeda.
+- **Stream yang dijeda lalu dilanjutkan tetap memakai semua koneksinya**, bukan
+  turun menjadi satu.
+- **Menghapus unduhan yang belum selesai tidak lagi menghapus berkas lain**
+  yang kebetulan bernama sama.
+- **Terminal selalu dipulihkan** saat DLM berhenti karena error atau panic, dan
+  progress tetap disimpan. Pesan panic dari task latar masuk log `[l]`.
 
 ### Security
 

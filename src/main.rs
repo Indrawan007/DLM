@@ -8,6 +8,7 @@ mod download;
 mod instance;
 mod notify;
 mod perms;
+mod screen;
 mod server;
 mod stats;
 mod stream;
@@ -52,6 +53,7 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     };
 
+    screen::install_panic_hook();
     let mut app = app::App::new()?;
     app.run().await?;
     Ok(())

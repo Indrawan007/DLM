@@ -236,8 +236,11 @@ Cara pakai:
 - **Satu klik (ambil alih otomatis, default aktif):** jalankan DLM lalu klik
   tombol download biasa di browser — ekstensi menahannya sebentar (`pause`),
   mengirim URL + `Referer` + cookie sesi ke DLM, lalu membatalkan entri browser
-  sesudah DLM menjawab `ok`. Kalau DLM tidak berjalan atau tidak merespons
-  dalam 1,5 detik, unduhan di-`resume` ke browser tanpa ada berkas yang hilang.
+  sesudah DLM menjawab `ok`. DLM baru menjawab `ok` setelah servernya benar-benar
+  mau melayaninya, jadi tautan sekali pakai atau sesi yang ditolak dilanjutkan
+  browser seperti biasa. Kalau DLM tidak berjalan, unduhan langsung di-`resume`;
+  kalau pemeriksaannya tidak selesai dalam 15 detik, DLM melepasnya dan browser
+  yang mengunduh.
   Sakelarnya (*Ambil alih unduhan browser*) dan status DLM aktif/mati bisa
   dilihat kapan saja lewat ikon DLM di toolbar. Skema `blob:`/`data:`, unduhan
   milik ekstensi lain, serta manifest streaming (`.m3u8`/`.mpd`, yang punya
@@ -465,6 +468,11 @@ biasa, lalu disambung jadi satu berkas.
   baru di-rename setelah seluruh isinya masuk dan di-fsync. Jadi pause, mati
   listrik, atau `[r]` retry melanjutkan dari segmen yang belum lengkap — bukan
   mengulang dari awal seperti downloader yang memanggil `ffmpeg`.
+- **Header fMP4 yang berganti di tengah.** Playlist dengan sisipan iklan bisa
+  menyebut beberapa `#EXT-X-MAP`. Semuanya ditulis di depan segmennya
+  masing-masing, dan header milik bagian terpanjang ditaruh paling depan. Banyak
+  pemutar hanya membaca header pertama, jadi bagian lainnya (biasanya iklan)
+  masih bisa tampil rusak; log `[l]` menyebutnya.
 - **Batas bandwidth, pause, dan hapus tetap berlaku.** `RateLimiter` global,
   `CancellationToken`, dan pembersihan sisa unduhan (`remove_part_files`) yang
   sudah ada dipakai apa adanya; menghapus unduhan stream ikut membersihkan
@@ -478,7 +486,9 @@ biasa, lalu disambung jadi satu berkas.
 - **Playlist live diunduh sebagai snapshot.** Tanpa `#EXT-X-ENDLIST` tidak ada
   titik selesai, jadi DLM mengambil segmen yang terdaftar saat itu, mencatatnya
   di log diagnostik (`[l]`), lalu selesai. Mengekor live stream tanpa batas
-  bukan yang diminta user saat menekan unduh.
+  bukan yang diminta user saat menekan unduh. Unduhan yang dijeda lalu
+  dilanjutkan memakai daftar segmen TERBARU: segmen yang masih terdaftar tidak
+  diunduh ulang, dan yang sudah lewat dari jendela siaran tidak ikut digabung.
 - **Yang ditolak, ditolak terang-terangan.** DASH, stream dengan metode kunci
   yang tidak bisa dibuka DLM (`SAMPLE-AES` dan apa pun selain `AES-128`), playlist
   yang audionya terpisah (`#EXT-X-MEDIA:TYPE=AUDIO` — menggabung videonya saja

@@ -941,14 +941,10 @@ impl Downloader {
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.context("Gagal membaca manifest")?;
             buffer.extend_from_slice(&chunk);
+            // Memotongnya di sini menghasilkan playlist yang sah tapi lebih
+            // pendek: videonya "selesai" dengan bagian akhir yang hilang.
             if buffer.len() as u64 > limit {
-                buffer.truncate(limit as usize);
-                // Baris terakhir bisa terpotong di tengah URL segmen; buang
-                // supaya tidak mengunduh URL hasil potongan.
-                if let Some(newline) = buffer.iter().rposition(|byte| *byte == b'\n') {
-                    buffer.truncate(newline);
-                }
-                break;
+                anyhow::bail!("manifest melebihi batas {limit} byte");
             }
         }
         Ok((String::from_utf8_lossy(&buffer).into_owned(), final_url))
@@ -1503,9 +1499,30 @@ impl Downloader {
         // bawaan bergantung pada NOMOR segmen, dan nomor itu = nilai
         // `#EXT-X-MEDIA-SEQUENCE` + posisi segmen di dalam daftar `#EXTINF`.
         let mut pending_keys: Vec<Option<SegmentKey>> = Vec::with_capacity(plan.capacity());
+        // Playlist live bergeser: indeks ke-0 hari ini bukan segmen yang sama
+        // dengan indeks ke-0 saat unduhannya dijeda. Yang sudah pernah diunduh
+        // sebagai live tetap memakai nama itu walau siarannya kini berakhir.
+        let live = !media.ended || has_live_segments(&work_dir).await;
+        if !media.init_changes.is_empty() {
+            crate::diag::log(format!(
+                "⚠ {}: header video berganti {} kali di tengah playlist (biasanya \
+                 iklan). Pemutar yang hanya membaca header pertama bisa salah \
+                 menampilkan bagian itu",
+                crate::ui::truncate(&info.filename, 28),
+                media.init_changes.len()
+            ));
+        }
         if let Some(init) = &media.init_segment {
+            let name = if live {
+                live_file_name("init", 0, init)
+            } else if media.init_changes.is_empty() {
+                stream::INIT_SEGMENT_NAME.to_string()
+            } else {
+                // Versi lama menyimpan header TERAKHIR sebagai `init`.
+                format!("{}-utama", stream::INIT_SEGMENT_NAME)
+            };
             plan.push((
-                stream::INIT_SEGMENT_NAME.to_string(),
+                name,
                 init.url.as_str(),
                 init.byte_range,
             ));
@@ -1514,13 +1531,24 @@ impl Downloader {
             let request = segment_key(init.key.as_ref(), None)?;
             pending_keys.push(request);
         }
+        let mut init_changes = media.init_changes.iter().peekable();
         for (index, segment) in media.segments.iter().enumerate() {
-            plan.push((
-                stream::segment_name(index),
-                segment.url.as_str(),
-                segment.byte_range,
-            ));
             let sequence = media.media_sequence.saturating_add(index as u64);
+            while let Some((_, init)) = init_changes.next_if(|(start, _)| *start <= index) {
+                let name = if live {
+                    live_file_name("header", sequence, init)
+                } else {
+                    format!("{}-{index:05}", stream::INIT_SEGMENT_NAME)
+                };
+                plan.push((name, init.url.as_str(), init.byte_range));
+                pending_keys.push(segment_key(init.key.as_ref(), None)?);
+            }
+            let name = if live {
+                live_file_name("seg", sequence, segment)
+            } else {
+                stream::segment_name(index)
+            };
+            plan.push((name, segment.url.as_str(), segment.byte_range));
             let request = segment_key(segment.key.as_ref(), Some(sequence))?;
             pending_keys.push(request);
         }
@@ -4327,6 +4355,41 @@ pub fn stream_work_dir(output_path: &Path) -> PathBuf {
     output_path.with_file_name(format!(".{name}.segments"))
 }
 
+/// Awalan nama berkas segmen yang diunduh dari playlist live.
+const LIVE_PREFIX: &str = "live-";
+
+/// Nama berkas segmen live: nomor urut siaran plus sidik jari alamatnya.
+///
+/// Nomor urut saja tidak cukup, karena server yang dimulai ulang menghitung
+/// lagi dari nol. Query tidak ikut dihitung: di sanalah token yang berganti
+/// setiap playlist dibaca ulang. Sidik jari yang meleset hanya membuat segmen
+/// itu diunduh lagi, tidak pernah membuat isinya tertukar.
+fn live_file_name(kind: &str, sequence: u64, segment: &stream::Segment) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    segment.url.split('?').next().hash(&mut hasher);
+    if let Some(range) = segment.byte_range {
+        (range.offset, range.length).hash(&mut hasher);
+    }
+    format!(
+        "{LIVE_PREFIX}{kind}-{sequence:010}-{:016x}",
+        hasher.finish()
+    )
+}
+
+/// Direktori kerja ini berisi segmen dari playlist live.
+async fn has_live_segments(work_dir: &Path) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(work_dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with(LIVE_PREFIX) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Part file satu segmen: `<nama segmen>.part` di dalam direktori kerja.
 fn segment_part_path(destination: &Path) -> PathBuf {
     let mut s = destination.as_os_str().to_os_string();
@@ -5468,6 +5531,7 @@ mod tests {
             ended: true,
             playlist_type: Some("VOD".into()),
             init_segment: init,
+            init_changes: vec![],
             keys: vec![],
             discontinuities: 0,
         }
@@ -6434,6 +6498,82 @@ vod.m3u8
     }
 
     #[tokio::test]
+    async fn an_fmp4_playlist_with_two_headers_keeps_both() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"iklan.mp4\"\n#EXTINF:5,\na0.m4s\n\
+                        #EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"film.mp4\"\n\
+                        #EXTINF:6,\nf0.m4s\n#EXTINF:6,\nf1.m4s\n#EXT-X-ENDLIST\n";
+        let routes = vec![
+            route("/v/index.m3u8", PLAYLIST_TYPE, playlist.as_bytes()),
+            route("/v/iklan.mp4", "video/mp4", b"[IKLAN]"),
+            route("/v/film.mp4", "video/mp4", b"[FILM]"),
+            route("/v/a0.m4s", "video/mp4", b"a0"),
+            route("/v/f0.m4s", "video/mp4", b"f0"),
+            route("/v/f1.m4s", "video/mp4", b"f1"),
+        ];
+        let (info, result, dir, _) = probe_and_download(routes, "/v/index.m3u8", "dua-init").await;
+        result.expect("unduhan berhasil");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&info.filename)).unwrap(),
+            "[FILM][IKLAN]a0[FILM]f0f1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lanjutkan unduhan live yang dijeda sesudah `s10` dan `s11` masuk, dengan
+    /// `playlist` sebagai isi playlist saat dilanjutkan.
+    async fn resume_live(label: &str, playlist: &str) -> String {
+        let before = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                      #EXTINF:2,\ns10.ts?t=lama\n#EXTINF:2,\ns11.ts?t=lama\n";
+        let crate::stream::Playlist::Media(before) =
+            crate::stream::parse_playlist(before, "http://uji.test/live/i.m3u8").unwrap()
+        else {
+            panic!("harus media playlist");
+        };
+        let base = serve(vec![
+            route("/live/i.m3u8", PLAYLIST_TYPE, playlist.as_bytes()),
+            route("/live/s11.ts", "video/mp2t", b"SALAH"),
+            route("/live/s12.ts", "video/mp2t", b"dua-belas."),
+        ])
+        .await;
+        let info = probe_url(&format!("{base}/live/i.m3u8")).await;
+        let dir = work_dir_for_test(label);
+        let work = super::stream_work_dir(&dir.join(&info.filename));
+        std::fs::create_dir_all(&work).unwrap();
+        // Sisa versi lama: bernama indeks, dan tidak ada yang tahu isinya.
+        std::fs::write(work.join("seg-00000"), "USANG").unwrap();
+        for (sequence, mut segment) in (10..).zip(before.segments) {
+            let body = if sequence == 10 { "sepuluh." } else { "sebelas." };
+            segment.url = segment.url.replace("http://uji.test", &base);
+            let name = super::live_file_name("seg", sequence, &segment);
+            std::fs::write(work.join(name), body).unwrap();
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&info, &dir, cancel).await;
+        result.expect("unduhan live berhasil");
+        let merged = std::fs::read_to_string(dir.join(&info.filename)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        merged
+    }
+
+    #[tokio::test]
+    async fn a_resumed_live_stream_matches_segments_by_sequence_not_by_position() {
+        // Jendela siaran sudah bergeser satu segmen dan tokennya berganti.
+        // Dulu `s10` di indeks 0 dipakai lagi sebagai `s11`.
+        let window = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n\
+                      #EXTINF:2,\ns11.ts?t=baru\n#EXTINF:2,\ns12.ts?t=baru\n";
+        assert_eq!(
+            resume_live("live-geser", window).await,
+            "sebelas.dua-belas."
+        );
+        // Siarannya berakhir selagi unduhannya dijeda.
+        let ended = format!("{window}#EXT-X-ENDLIST\n");
+        assert_eq!(
+            resume_live("live-usai", &ended).await,
+            "sebelas.dua-belas."
+        );
+    }
+
+    #[tokio::test]
     async fn an_fmp4_playlist_writes_the_init_segment_first() {
         // fMP4 tidak bisa diputar tanpa init segment di depan, dan hasilnya
         // fragmented MP4 — jadi ekstensinya `.mp4`, bukan `.ts`.
@@ -6632,28 +6772,32 @@ frag1.m4s
     async fn an_oversized_manifest_is_refused_instead_of_read_whole() {
         // Batasnya diperiksa dari Content-Length SEBELUM body dibaca: satu URL
         // nakal tidak boleh memaksa DLM menelan ratusan megabyte playlist.
-        let huge = format!("#EXTM3U\n{}", "#EXTINF:6.0,\nseg.ts\n".repeat(30_000));
+        // Tanpa Content-Length batasnya baru ketahuan di tengah body, dan yang
+        // sudah terbaca tidak boleh dipakai sebagai playlist yang lebih pendek.
+        let huge = format!("#EXTM3U\n{}", "#EXTINF:6.0,\nseg.ts\n".repeat(450_000));
         assert!(
             huge.len() > crate::stream::MAX_MANIFEST_BYTES,
             "test-nya sendiri yang salah: {}",
             huge.len()
         );
-        let routes = vec![route("/vod/huge.m3u8", PLAYLIST_TYPE, huge.as_bytes())];
+        let routes = vec![
+            route("/vod/huge.m3u8", PLAYLIST_TYPE, huge.as_bytes()),
+            route_streamed("/vod/chunked.m3u8", PLAYLIST_TYPE, huge.as_bytes()),
+        ];
         let base = serve(routes).await;
         let limiter = std::sync::Arc::new(RateLimiter::new(0));
         let downloader = super::Downloader::new(1, limiter, "dlm-uji").unwrap();
-        let error = downloader
-            .probe(
-                &format!("{base}/vod/huge.m3u8"),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect_err("manifest raksasa ditolak");
-        assert!(error.to_string().contains("melebihi batas"), "{error}");
+        for path in ["huge", "chunked"] {
+            let url = format!("{base}/vod/{path}.m3u8");
+            let error = downloader
+                .probe(&url, None, None, None, None, None)
+                .await
+                .expect_err("manifest raksasa ditolak");
+            assert!(
+                error.to_string().contains("melebihi batas"),
+                "{path}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
