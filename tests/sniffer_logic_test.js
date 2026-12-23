@@ -138,7 +138,13 @@ function loadSniffer(options) {
                 get(key, callback) {
                     const out = {};
                     out[key] = harness.session.get(key);
-                    callback(out);
+                    // `holdSession` meniru storage yang belum menjawab saat
+                    // event pertama tiba di service worker yang baru hidup.
+                    if (opts.holdSession) {
+                        harness.releaseSession = () => callback(out);
+                    } else {
+                        callback(out);
+                    }
                 },
                 set(payload, callback) {
                     for (const key of Object.keys(payload)) {
@@ -799,6 +805,15 @@ async function main() {
         const item = harness.sniffer._internals.tabs.get(7).streams.get("https://cdn.test/besar.m3u8");
         checkTrue("manifest kebesaran ditolak", /terlalu besar/.test(item.manifest.error || ""));
         check("body tidak dibaca sama sekali", harness.cancels, 0);
+
+        // Tanpa Content-Length batasnya baru ketahuan di tengah body. Ringkasan
+        // dari potongannya menyebut durasi dan jumlah segmen yang salah.
+        const panjang = "#EXTM3U\n" + "#EXTINF:6,\ns.ts\n".repeat(constants.MAX_MANIFEST_BYTES / 16);
+        const alir = await loaded({ fetch: { body: panjang } });
+        alir.respond(response({ url: "https://cdn.test/alir.m3u8" }));
+        await settle();
+        const potong = alir.sniffer._internals.tabs.get(7).streams.get("https://cdn.test/alir.m3u8");
+        checkTrue("manifest tanpa panjang tidak dipotong diam-diam", /terlalu besar/.test(potong.manifest.error || ""));
     }
     {
         // fetch yang gagal (jaringan putus, DNS mati) tidak boleh mematikan
@@ -843,6 +858,40 @@ async function main() {
         check("hitung segmen ikut tersimpan", stored[0].segments, 1);
         check("storage.local TIDAK pernah disentuh", harness.localCalls.length, 0);
         checkTrue("cookie tidak ikut tersimpan", JSON.stringify(stored).indexOf("cookie") < 0);
+    }
+    {
+        // Yang membangunkan service worker adalah event-nya sendiri, jadi
+        // request pertama selalu tiba SEBELUM state lama terbaca.
+        const lama = (url) => ({ url: url, kind: "hls", hits: 1, lastSeen: 1, firstSeen: 1 });
+        const bangun = () =>
+            loaded({
+                holdSession: true,
+                fetch: { body: MEDIA },
+                session: [{ tabId: 7, segments: 4, updatedAt: 1, streams: [lama("https://cdn.test/lama.m3u8")] }]
+            });
+        const urls = (answer) => answer.streams.map((item) => item.url).sort().join(" ");
+        const query = { type: constants.QUERY_MESSAGE, tabId: 7 };
+
+        const harness = await bangun();
+        harness.respond(response({ url: "https://cdn.test/baru.m3u8" }));
+        const jawaban = harness.message(query);
+        await settle();
+        harness.releaseSession();
+        check(
+            "stream yang membangunkan worker dan stream lama sama-sama terlihat",
+            urls(await jawaban),
+            "https://cdn.test/baru.m3u8 https://cdn.test/lama.m3u8"
+        );
+
+        const pindah = await bangun();
+        pindah.respond(response({ url: "https://situs.test/lain", type: "main_frame" }));
+        pindah.releaseSession();
+        check("navigasi saat worker bangun tetap mengosongkan daftar", urls(await pindah.message(query)), "");
+
+        const tutup = await bangun();
+        tutup.listeners.removed(7);
+        tutup.releaseSession();
+        check("tab yang ditutup saat worker bangun tidak hidup lagi", urls(await tutup.message(query)), "");
     }
     {
         // Service worker MV3 bisa dimatikan browser kapan pun; state harus
@@ -1256,6 +1305,23 @@ async function main() {
         check("labelnya menyebut resolusi dan bitrate", options[0].label, "1920x1080 5.0 Mbps");
         check("kualitas terendah terakhir", options[1].value, 1280000);
         check("label terendah ikut terbaca", options[1].label, "640x360 1.3 Mbps");
+
+        // Semua variant menyebut rata-rata: DLM membandingkan batas dengan
+        // rata-rata, jadi panel harus mengirim angka yang sama. Puncak 720p di
+        // sini (7 Mbps) melewati rata-rata 1080p (5 Mbps).
+        const vbr = {
+            kind: "hls",
+            manifest: {
+                isMaster: true,
+                variants: [
+                    { bandwidth: 8000000, averageBandwidth: 5000000, resolution: "1920x1080" },
+                    { bandwidth: 7000000, averageBandwidth: 3000000, resolution: "1280x720" }
+                ]
+            }
+        };
+        const rata = panel.qualityOptions(vbr);
+        check("batas memakai rata-rata kalau semua menyebutnya", rata.map((o) => o.value).join(), "5000000,3000000");
+        check("label memakai angka yang sama", rata[1].label, "1280x720 3.0 Mbps");
 
         // Hanya master playlist yang punya pilihan. Media playlist langsung
         // sudah satu kualitas, jadi menawarkan "pilihan" di sana adalah

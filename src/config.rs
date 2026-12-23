@@ -136,6 +136,7 @@ impl Config {
     /// di direktori sementara tanpa menyentuh `~/.config/dlm/config.toml` user.
     pub(crate) fn load_from(config_path: &Path) -> Result<Self> {
         if config_path.exists() {
+            crate::perms::restrict_or_log(config_path);
             let content = std::fs::read_to_string(config_path)?;
             let mut config: Config = match toml::from_str(&content) {
                 Ok(parsed) => parsed,
@@ -183,6 +184,9 @@ impl Config {
         backup.push(".invalid");
         let backup = PathBuf::from(backup);
         let backed_up = std::fs::write(&backup, broken_content).is_ok();
+        if backed_up {
+            crate::perms::restrict_or_log(&backup);
+        }
         let reason = error.to_string();
         let first_line = reason.lines().next().unwrap_or("syntax error");
         let message = if backed_up {
@@ -242,6 +246,7 @@ impl Config {
             toml::to_string_pretty(self)?
         );
         std::fs::write(config_path, content)?;
+        crate::perms::restrict_or_log(config_path);
         Ok(())
     }
 
@@ -347,6 +352,8 @@ mod tests {
         let rewritten = std::fs::read_to_string(&path).unwrap();
         let reparsed: Config = toml::from_str(&rewritten).unwrap();
         assert_eq!(reparsed.max_concurrent, 2);
+        assert_eq!(crate::perms::mode_of(&path), 0o600);
+        assert_eq!(crate::perms::mode_of(&backup), 0o600);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

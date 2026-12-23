@@ -1,6 +1,6 @@
 [package]
 name = "dlm"
-version = "0.23.3"
+version = "0.23.5"
 edition = "2021"
 license = "MIT"
 description = "Download manager TUI berbasis Rust dengan antrian, multi-chunk, resume, dan integrasi browser"
@@ -20,6 +20,7 @@ rusqlite     = { version = "0.32", features = ["bundled"] }
 uuid         = { version = "1", features = ["v4"] }
 chrono       = "0.4"
 dirs         = "6"
+libc         = "0.2"
 serde        = { version = "1", features = ["derive"] }
 serde_json   = "1"
 toml         = "0.8"

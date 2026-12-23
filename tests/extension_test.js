@@ -28,6 +28,7 @@ function makeEnv(opts = {}) {
     const store = Object.assign({ takeover: true }, opts.storage || {});
     const respond = opts.respond || ((_msg, cb) => cb({ status: "ok" }));
     const state = opts.state || "in_progress";
+    const timers = [];
 
     const chrome = {
         runtime: {
@@ -108,7 +109,12 @@ function makeEnv(opts = {}) {
     const context = {
         chrome,
         console,
-        setTimeout,
+        // Batas waktunya puluhan detik; `ackDelay` memendekkannya untuk test
+        // dan `timers` mencatat nilai aslinya.
+        setTimeout: (fn, ms) => {
+            timers.push(ms);
+            return setTimeout(fn, opts.ackDelay === undefined ? ms : opts.ackDelay);
+        },
         clearTimeout,
         URL,
         Promise,
@@ -120,7 +126,7 @@ function makeEnv(opts = {}) {
     context.globalThis = context;
     vm.createContext(context);
     vm.runInContext(fs.readFileSync(BACKGROUND, "utf8"), context, { filename: BACKGROUND });
-    return { calls, listeners, store };
+    return { calls, listeners, store, timers };
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -157,7 +163,11 @@ const download = (over = {}) =>
             calls.map((c) => c[0]), ["pause", "native", "cancel", "erase"]);
         check("takeover sukses: URL + referer terkirim",
             calls.find((c) => c[0] === "native")[1],
-            { url: "https://contoh.test/berkas.iso", referer: "https://contoh.test/halaman" });
+            {
+                url: "https://contoh.test/berkas.iso",
+                takeover: true,
+                referer: "https://contoh.test/halaman",
+            });
     }
 
     // 2. DLM mati (host tidak terpasang) → resume, TIDAK membatalkan.
@@ -177,10 +187,34 @@ const download = (over = {}) =>
 
     // 3. Host tidak menjawab sama sekali → resume setelah timeout.
     {
-        const { calls, listeners } = makeEnv({ respond: () => {} });
+        const { calls, listeners, timers } = makeEnv({ respond: () => {}, ackDelay: 60 });
         listeners.created(download({ id: 9 }));
-        await sleep(1700);
+        await sleep(20);
+        check("host diam: unduhan tetap ditahan selama menunggu",
+            calls.map((c) => c[0]), ["pause", "native"]);
+        await sleep(80);
         check("host diam: resume setelah timeout",
+            calls.map((c) => c[0]), ["pause", "native", "resume"]);
+
+        // Ekstensi yang menyerah sebelum DLM dan host selesai memutuskan
+        // membuat berkasnya diunduh dua kali: browser melanjutkan, DLM juga.
+        const read = (file, pattern) =>
+            Number(fs.readFileSync(path.join(__dirname, "..", file), "utf8").match(pattern)[1]);
+        const server = read("src/server.rs", /HANDOFF_TIMEOUT_SECS: u64 = (\d+)/);
+        const host = read("browser/dlm-host.py", /^TAKEOVER_TIMEOUT = (\d+)/m);
+        const extension = timers[0] / 1000;
+        check("urutan menyerah: DLM, lalu host, lalu ekstensi, semuanya < 30 dtk",
+            server < host && host < extension && extension < 30, true);
+    }
+
+    // 3b. DLM hidup tapi servernya menolak (tautan sekali pakai, sesi habis).
+    {
+        const { calls, listeners } = makeEnv({
+            respond: (_msg, cb) => cb({ status: "error", msg: "HTTP 403" }),
+        });
+        listeners.created(download({ id: 10 }));
+        await sleep(30);
+        check("DLM gagal mengambil: unduhan browser dilanjutkan, tidak dibatalkan",
             calls.map((c) => c[0]), ["pause", "native", "resume"]);
     }
 

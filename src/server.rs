@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::diag;
 use crate::download::{clean_user_agent, Cookie, FilenameHint};
@@ -30,6 +30,14 @@ const MAX_BANDWIDTH_LIMIT: u64 = 2_000_000_000;
 /// Timeout per koneksi. Klien yang connect lalu diam tidak boleh menumpuk
 /// task zombie.
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
+
+/// Berapa lama permintaan ambil-alih boleh menunggu keputusan DLM.
+///
+/// Selama itu unduhan di browser ditahan. Harus lebih singkat dari
+/// `TAKEOVER_TIMEOUT` di `browser/dlm-host.py`, yang lebih singkat dari
+/// `ACK_TIMEOUT_MS` di `background.js`: yang menyerah lebih dulu harus DLM,
+/// supaya browser tidak melanjutkan unduhan yang sesaat kemudian diterima DLM.
+const HANDOFF_TIMEOUT_SECS: u64 = 15;
 
 /// Satu permintaan yang diterima dari native messaging host browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +68,23 @@ pub struct Request {
     /// `User-Agent` browser pengirim (opsional, disaring `clean_user_agent`).
     /// Hanya dipakai bila `config.forward_browser_user_agent = true`.
     pub user_agent: Option<String>,
+    /// Browser menahan unduhannya sendiri dan akan membatalkannya begitu
+    /// dijawab `ok`. Jawabannya menunggu sampai server terbukti mau melayani
+    /// DLM; tautan sekali pakai dan sesi yang ditolak dikembalikan ke browser.
+    pub takeover: bool,
+}
+
+/// Keputusan DLM atas permintaan ambil-alih: `Err` memuat alasannya.
+///
+/// Penerimanya dijatuhkan begitu waktunya habis, jadi `send` yang gagal berarti
+/// browser sudah melanjutkan sendiri dan DLM TIDAK boleh ikut mengunduh.
+pub type Verdict = oneshot::Sender<Result<(), String>>;
+
+/// Permintaan beserta jalur jawabannya; `reply` hanya ada untuk ambil-alih.
+#[derive(Debug)]
+pub struct Incoming {
+    pub request: Request,
+    pub reply: Option<Verdict>,
 }
 
 /// Hasil parsing satu baris request.
@@ -101,13 +126,14 @@ pub fn socket_path() -> PathBuf {
 /// Mengembalikan path HANYA kalau instance ini yang berhasil bind. `app.rs`
 /// memakainya untuk memutuskan apakah socket boleh dihapus saat keluar —
 /// tanpa itu instance kedua akan menghapus socket milik instance pertama.
-pub fn spawn_socket_server(tx: mpsc::Sender<Request>) -> Option<PathBuf> {
+pub fn spawn_socket_server(tx: mpsc::Sender<Incoming>) -> Option<PathBuf> {
     let path = socket_path();
     match bind_socket(&path) {
         Ok(listener) => {
             write_discovery_file(&path);
             diag::log(format!("🌐 Socket server: {}", path.display()));
-            serve_with(listener, tx);
+            let patience = std::time::Duration::from_secs(HANDOFF_TIMEOUT_SECS);
+            serve_with(listener, tx, patience);
             Some(path)
         }
         Err(reason) => {
@@ -124,9 +150,9 @@ pub fn spawn_socket_server(tx: mpsc::Sender<Request>) -> Option<PathBuf> {
 /// menulis file discovery: test tidak boleh menimpa `socket.path` milik DLM
 /// yang sedang benar-benar dipakai user.
 #[cfg(test)]
-pub fn serve_on(path: PathBuf, tx: mpsc::Sender<Request>) {
+pub fn serve_on(path: PathBuf, tx: mpsc::Sender<Incoming>) {
     match bind_socket(&path) {
-        Ok(listener) => serve_with(listener, tx),
+        Ok(listener) => serve_with(listener, tx, std::time::Duration::from_millis(500)),
         Err(reason) => diag::log(reason),
     }
 }
@@ -169,8 +195,8 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     }
     let _ = std::fs::remove_file(path);
 
-    let listener =
-        UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
 
     // Jangan mengubah permission direktori induk: path khusus dari
     // DLM_SOCKET_PATH bisa berada di direktori bersama milik aplikasi lain.
@@ -208,12 +234,42 @@ fn write_discovery_file(path: &Path) {
     }
 }
 
-fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
+/// Teruskan satu permintaan ke aplikasi dan tunggu keputusannya kalau perlu.
+async fn hand_over(
+    request: Request,
+    tx: &mpsc::Sender<Incoming>,
+    patience: std::time::Duration,
+) -> Result<(), String> {
+    let (reply, verdict) = if request.takeover {
+        let (reply, verdict) = oneshot::channel();
+        (Some(reply), Some(verdict))
+    } else {
+        (None, None)
+    };
+    if tx.send(Incoming { request, reply }).await.is_err() {
+        return Err("DLM sedang ditutup".to_string());
+    }
+    let Some(verdict) = verdict else {
+        return Ok(());
+    };
+    match tokio::time::timeout(patience, verdict).await {
+        Ok(Ok(decision)) => decision,
+        Ok(Err(_)) => Err("unduhan dibatalkan di DLM".to_string()),
+        Err(_) => Err("server terlalu lama menjawab DLM".to_string()),
+    }
+}
+
+fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, patience: std::time::Duration) {
     tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(s) => s,
-                Err(_) => continue,
+                Err(_) => {
+                    // Kehabisan file descriptor gagal lagi seketika; tanpa
+                    // jeda satu core habis untuk mengulangnya.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
             };
 
             let tx = tx.clone();
@@ -233,24 +289,21 @@ fn serve_with(listener: UnixListener, tx: mpsc::Sender<Request>) {
                 .await;
 
                 if matches!(read_result, Ok(Ok(_))) {
-                    let response: &[u8] = if line.len() > MAX_LINE {
-                        b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
+                    let outcome = if line.len() > MAX_LINE {
+                        Err("url too long".to_string())
                     } else {
                         match parse_request(line.trim()) {
-                            ParsedLine::Valid(request) => {
-                                let _ = tx.send(request).await;
-                                b"{\"status\":\"ok\"}\n"
-                            }
-                            ParsedLine::InvalidScheme => {
-                                b"{\"status\":\"error\",\"msg\":\"invalid url\"}\n"
-                            }
-                            ParsedLine::NoUrl => b"{\"status\":\"error\",\"msg\":\"no url\"}\n",
-                            ParsedLine::TooLarge => {
-                                b"{\"status\":\"error\",\"msg\":\"url too long\"}\n"
-                            }
+                            ParsedLine::Valid(request) => hand_over(request, &tx, patience).await,
+                            ParsedLine::InvalidScheme => Err("invalid url".to_string()),
+                            ParsedLine::NoUrl => Err("no url".to_string()),
+                            ParsedLine::TooLarge => Err("url too long".to_string()),
                         }
                     };
-                    let _ = writer.write_all(response).await;
+                    let response = match outcome {
+                        Ok(()) => serde_json::json!({ "status": "ok" }),
+                        Err(reason) => serde_json::json!({ "status": "error", "msg": reason }),
+                    };
+                    let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
                     let _ = writer.flush().await;
                 }
             });
@@ -326,6 +379,7 @@ fn parse_request(line: &str) -> ParsedLine {
             .get("user_agent")
             .and_then(|field| field.as_str())
             .and_then(clean_user_agent);
+        let takeover = value.get("takeover").and_then(|field| field.as_bool());
         return ParsedLine::Valid(Request {
             url: url.to_string(),
             referer,
@@ -333,6 +387,7 @@ fn parse_request(line: &str) -> ParsedLine {
             filename_hint,
             max_bandwidth,
             user_agent,
+            takeover: takeover.unwrap_or(false),
         });
     }
 
@@ -347,6 +402,7 @@ fn parse_request(line: &str) -> ParsedLine {
             filename_hint: None,
             max_bandwidth: None,
             user_agent: None,
+            takeover: false,
         });
     }
 
@@ -361,8 +417,8 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_socket, parse_request, serve_on, socket_is_alive, socket_path, ParsedLine, Request,
-        MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
+        bind_socket, parse_request, serve_on, socket_is_alive, socket_path, Incoming, ParsedLine,
+        Request, MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
@@ -389,6 +445,7 @@ mod tests {
             filename_hint: None,
             max_bandwidth: None,
             user_agent: None,
+            takeover: false,
         })
     }
 
@@ -463,6 +520,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             })
         );
 
@@ -499,6 +557,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             })
         );
     }
@@ -569,6 +628,7 @@ mod tests {
                 filename_hint: FilenameHint::parse("Judul Video di Halaman"),
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             })
         );
         // URL polos tidak pernah membawa hint.
@@ -714,6 +774,7 @@ mod tests {
             filename_hint: None,
             max_bandwidth: None,
             user_agent: None,
+            takeover: false,
         };
         assert!(!format!("{request:?}").contains("RAHASIA"));
     }
@@ -789,7 +850,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_valid_urls_and_rejects_the_rest() {
         let path = temp_socket("main");
-        let (tx, mut rx) = mpsc::channel::<Request>(8);
+        let (tx, mut rx) = mpsc::channel::<Incoming>(8);
         serve_on(path.clone(), tx);
 
         // Bind terjadi sinkron di serve_on, jadi socket sudah pasti siap.
@@ -798,7 +859,7 @@ mod tests {
         let ok = ask(&path, r#"{"url":"https://example.com/file.iso"}"#).await;
         assert!(ok.contains("\"ok\""), "respons: {ok}");
         assert_eq!(
-            rx.recv().await.unwrap(),
+            rx.recv().await.unwrap().request,
             Request {
                 url: "https://example.com/file.iso".into(),
                 referer: None,
@@ -806,6 +867,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             }
         );
 
@@ -817,7 +879,7 @@ mod tests {
         .await;
         assert!(with_referer.contains("\"ok\""), "respons: {with_referer}");
         assert_eq!(
-            rx.recv().await.unwrap(),
+            rx.recv().await.unwrap().request,
             Request {
                 url: "https://example.com/f.zip".into(),
                 referer: Some("https://situs.test/page".into()),
@@ -825,6 +887,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             }
         );
 
@@ -857,7 +920,7 @@ mod tests {
         let plain = ask(&path, "https://example.com/plain.bin").await;
         assert!(plain.contains("\"ok\""), "respons: {plain}");
         assert_eq!(
-            rx.recv().await.unwrap(),
+            rx.recv().await.unwrap().request,
             Request {
                 url: "https://example.com/plain.bin".into(),
                 referer: None,
@@ -865,6 +928,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: None,
+                takeover: false,
             }
         );
 
@@ -872,15 +936,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_takeover_is_answered_only_after_dlm_has_decided() {
+        let path = temp_socket("takeover");
+        let (tx, mut rx) = mpsc::channel::<Incoming>(4);
+        serve_on(path.clone(), tx);
+        let line = r#"{"url":"https://cdn.test/f.iso","takeover":true}"#;
+
+        // Kedua jawaban mengikuti keputusan aplikasi, bukan sekadar diterima.
+        for (verdict, expected) in [
+            (Ok(()), "\"ok\""),
+            (Err("HTTP 403".to_string()), "HTTP 403"),
+        ] {
+            let decide = async {
+                let incoming = rx.recv().await.unwrap();
+                assert!(incoming.request.takeover);
+                incoming.reply.unwrap().send(verdict).unwrap();
+            };
+            let (answer, ()) = tokio::join!(ask(&path, line), decide);
+            assert!(answer.contains(expected), "respons: {answer}");
+        }
+
+        // Tanpa keputusan browser melanjutkan sendiri, dan DLM diberi tahu
+        // lewat `send` yang gagal: kalau tidak, dua-duanya mengunduh.
+        let answer = ask(&path, line).await;
+        assert!(answer.contains("terlalu lama"), "respons: {answer}");
+        let late = rx.recv().await.unwrap().reply.unwrap();
+        assert!(late.send(Ok(())).is_err());
+
+        // Kiriman biasa tetap dijawab seketika.
+        let answer = ask(&path, r#"{"url":"https://cdn.test/f.iso"}"#).await;
+        assert!(answer.contains("\"ok\""), "respons: {answer}");
+        assert!(rx.recv().await.unwrap().reply.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn a_live_socket_is_not_stolen_by_a_second_server() {
         let path = temp_socket("steal");
-        let (tx, mut rx) = mpsc::channel::<Request>(4);
+        let (tx, mut rx) = mpsc::channel::<Incoming>(4);
         serve_on(path.clone(), tx);
         assert!(socket_is_alive(&path));
 
         // Instance kedua harus mengalah. Keduanya akan membalas "ok" kalau
         // ditanya, jadi pembedanya adalah channel MANA yang menerima URL-nya.
-        let (tx2, mut rx2) = mpsc::channel::<Request>(4);
+        let (tx2, mut rx2) = mpsc::channel::<Incoming>(4);
         serve_on(path.clone(), tx2);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -915,6 +1015,7 @@ mod tests {
                 filename_hint: None,
                 max_bandwidth: None,
                 user_agent: Some(ua.into()),
+                takeover: false,
             })
         );
         for bad in [

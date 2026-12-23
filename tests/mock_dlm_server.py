@@ -1,5 +1,6 @@
 """Mock DLM TUI: meniru protokol Unix socket di src/server.rs (line-based JSON)."""
 import json, os, socket, sys, threading
+import time
 
 # Batas-batas ini HARUS sama dengan src/server.rs dan src/download.rs. Kalau
 # melenceng, test E2E bisa lulus padahal server aslinya menolak request itu.
@@ -166,6 +167,12 @@ def handle(c):
                         reply["max_bandwidth"] = ceiling
                     if user_agent:
                         reply["user_agent"] = user_agent
+                    if b'"takeover": true' in line:
+                        reply["takeover"] = True
+                    # Probe yang lama: lebih dari TIMEOUT, kurang dari
+                    # TAKEOVER_TIMEOUT di dlm-host.py.
+                    if url.endswith("/probe-lama"):
+                        time.sleep(6)
             elif url:
                 reply = {"status": "error", "msg": "invalid url"}
             else:

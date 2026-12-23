@@ -3,7 +3,7 @@
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
 - Multi-connection per file (HTTP `Range`) dengan **segmentasi dinamis (work stealing)** dan **penulisan offset langsung (`pwrite`)** ke satu berkas sementara `<nama>.dlm-part` tanpa fase salin/merge 2×; otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
-- Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
+- Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused. Kalau berkas di server sudah berganti (`ETag`/`Last-Modified` atau ukurannya berbeda), byte lama dibuang alih-alih disambung.
 - Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari offset terakhir yang aman ditulis, bukan dari nol.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
@@ -151,8 +151,9 @@ Tiga hal yang perlu diperhatikan:
    dilaporkan di log `[l]`), dan skema `dlm.db` yang lama di-upgrade otomatis
    lewat `ALTER TABLE`, jadi riwayat unduhan tetap ada sesudah upgrade.
 
-Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`) supaya tidak
-ada dua instance yang memperebutkan clipboard.
+Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`). Versi baru
+menolak instance kedua, tetapi versi lama belum memegang kuncinya, jadi keduanya
+masih bisa berjalan bersamaan dan mengunduh berkas yang sama.
 
 ## Tombol
 
@@ -235,8 +236,11 @@ Cara pakai:
 - **Satu klik (ambil alih otomatis, default aktif):** jalankan DLM lalu klik
   tombol download biasa di browser — ekstensi menahannya sebentar (`pause`),
   mengirim URL + `Referer` + cookie sesi ke DLM, lalu membatalkan entri browser
-  sesudah DLM menjawab `ok`. Kalau DLM tidak berjalan atau tidak merespons
-  dalam 1,5 detik, unduhan di-`resume` ke browser tanpa ada berkas yang hilang.
+  sesudah DLM menjawab `ok`. DLM baru menjawab `ok` setelah servernya benar-benar
+  mau melayaninya, jadi tautan sekali pakai atau sesi yang ditolak dilanjutkan
+  browser seperti biasa. Kalau DLM tidak berjalan, unduhan langsung di-`resume`;
+  kalau pemeriksaannya tidak selesai dalam 15 detik, DLM melepasnya dan browser
+  yang mengunduh.
   Sakelarnya (*Ambil alih unduhan browser*) dan status DLM aktif/mati bisa
   dilihat kapan saja lewat ikon DLM di toolbar. Skema `blob:`/`data:`, unduhan
   milik ekstensi lain, serta manifest streaming (`.m3u8`/`.mpd`, yang punya
@@ -464,6 +468,11 @@ biasa, lalu disambung jadi satu berkas.
   baru di-rename setelah seluruh isinya masuk dan di-fsync. Jadi pause, mati
   listrik, atau `[r]` retry melanjutkan dari segmen yang belum lengkap — bukan
   mengulang dari awal seperti downloader yang memanggil `ffmpeg`.
+- **Header fMP4 yang berganti di tengah.** Playlist dengan sisipan iklan bisa
+  menyebut beberapa `#EXT-X-MAP`. Semuanya ditulis di depan segmennya
+  masing-masing, dan header milik bagian terpanjang ditaruh paling depan. Banyak
+  pemutar hanya membaca header pertama, jadi bagian lainnya (biasanya iklan)
+  masih bisa tampil rusak; log `[l]` menyebutnya.
 - **Batas bandwidth, pause, dan hapus tetap berlaku.** `RateLimiter` global,
   `CancellationToken`, dan pembersihan sisa unduhan (`remove_part_files`) yang
   sudah ada dipakai apa adanya; menghapus unduhan stream ikut membersihkan
@@ -477,7 +486,9 @@ biasa, lalu disambung jadi satu berkas.
 - **Playlist live diunduh sebagai snapshot.** Tanpa `#EXT-X-ENDLIST` tidak ada
   titik selesai, jadi DLM mengambil segmen yang terdaftar saat itu, mencatatnya
   di log diagnostik (`[l]`), lalu selesai. Mengekor live stream tanpa batas
-  bukan yang diminta user saat menekan unduh.
+  bukan yang diminta user saat menekan unduh. Unduhan yang dijeda lalu
+  dilanjutkan memakai daftar segmen TERBARU: segmen yang masih terdaftar tidak
+  diunduh ulang, dan yang sudah lewat dari jendela siaran tidak ikut digabung.
 - **Yang ditolak, ditolak terang-terangan.** DASH, stream dengan metode kunci
   yang tidak bisa dibuka DLM (`SAMPLE-AES` dan apa pun selain `AES-128`), playlist
   yang audionya terpisah (`#EXT-X-MEDIA:TYPE=AUDIO` — menggabung videonya saja
@@ -536,9 +547,10 @@ bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
 (CR/LF akan memecah protokol socket yang satu-baris-per-request, jadi itu
 ditolak sebagai pencegahan injeksi).
 
-Kalau DLM sudah berjalan di sesi yang sama, instance kedua tidak akan merebut
-socket-nya (socket yang masih hidup dideteksi dulu, instance kedua mengalah dan
-mencatatnya di log `[l]`).
+DLM hanya berjalan satu kali per user. Instance kedua keluar dengan pesan "DLM
+sudah berjalan", karena dua instance akan mengunduh antrian yang sama ke berkas
+yang sama. Kuncinya (`~/.config/dlm/dlm.lock`) dilepas otomatis saat DLM
+berakhir, termasuk saat crash, jadi berkasnya tidak perlu dihapus.
 
 ## Arch Linux + Hyprland
 
@@ -592,7 +604,8 @@ bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
 ```
 
 `dlm` harus ada di `PATH`, karena skrip memanggilnya lewat nama (bukan path ke
-repo). DLM lalu terbuka sebagai scratchpad (`special:dlm`).
+repo). DLM lalu terbuka sebagai scratchpad (`special:dlm`). Menekan keybind-nya
+lagi memfokuskan window yang sudah terbuka.
 
 Terminal default `kitty`, bisa diganti lewat variabel `DLM_TERMINAL`:
 
@@ -601,9 +614,8 @@ DLM_TERMINAL=alacritty ~/.config/dlm/dlm.sh
 ```
 
 Skripnya menjalankan `<terminal> --class dlm -e dlm`, jadi terminal pengganti
-harus menerima `--class` — kitty, alacritty, dan wezterm bisa. `foot` memakai
-`--app-id`, bukan `--class`; kalau itu terminal Anda, salin `dlm.sh` lalu ganti
-argumennya agar window rule `class:^(dlm)$` tetap cocok.
+harus menerima `--class`, misalnya kitty atau alacritty. Untuk `foot` dan
+`footclient` skripnya otomatis memakai `--app-id`.
 
 Aturan window juga bisa diterapkan oleh aplikasinya sendiri: isi
 `[hyprland] enabled = true` di `~/.config/dlm/config.toml` dan DLM mengirim

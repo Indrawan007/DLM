@@ -40,7 +40,9 @@ const DlmSniffer = (function () {
     // body dibaca, bukan sesudahnya — persis alasan `BufReader::take` dipakai
     // di src/server.rs: memeriksa panjang setelah seluruhnya masuk memori
     // berarti satu URL nakal bisa memaksa alokasi tak terbatas.
-    const MAX_MANIFEST_BYTES = 512 * 1024;
+    // Selaras MAX_MANIFEST_BYTES di src/stream.rs: film panjang dengan URL
+    // bertoken bisa menghabiskan beberapa megabyte.
+    const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
     const MANIFEST_TIMEOUT_MS = 8000;
     const FLUSH_DELAY_MS = 1000;
 
@@ -50,7 +52,10 @@ const DlmSniffer = (function () {
     const tabs = new Map();
     let flushTimer = 0;
     let settings = { enabled: true, disabledSites: [] };
-    let rehydrated = false;
+    // Janji pemulihan state yang sedang atau sudah berjalan, dan apakah ia
+    // sudah selesai. Dua hal terpisah: lihat whenReady().
+    let rehydration = null;
+    let ready = false;
     // Diisi install(): false berarti webRequest tidak tersedia dan tidak ada
     // satu pun stream yang akan terlihat. Panel menampilkannya sebagai alasan.
     let detecting = false;
@@ -529,7 +534,10 @@ const DlmSniffer = (function () {
     async function readBodyLimited(response, limit) {
         if (!response.body || typeof response.body.getReader !== "function") {
             const text = await response.text();
-            return text.slice(0, limit);
+            if (text.length > limit) {
+                throw tooLarge(limit);
+            }
+            return text;
         }
         const reader = response.body.getReader();
         const decoder = new TextDecoder("utf-8");
@@ -542,19 +550,22 @@ const DlmSniffer = (function () {
             }
             total += step.value.byteLength;
             out += decoder.decode(step.value, { stream: true });
-            if (total >= limit) {
-                // Berhenti di tengah stream: yang sudah terbaca cukup untuk
-                // mengenali playlist, dan membaca sisanya hanya membuang
-                // memori untuk berkas yang ternyata bukan manifest.
+            if (total > limit) {
+                // Yang sudah terbaca tidak dipakai: playlist yang terpotong
+                // tampak sah, tapi durasi dan jumlah segmennya salah.
                 try {
                     await reader.cancel();
                 } catch (error) {
                     // Tidak ada yang bisa dilakukan, dan tidak perlu.
                 }
-                break;
+                throw tooLarge(limit);
             }
         }
-        return out.slice(0, limit);
+        return out;
+    }
+
+    function tooLarge(limit) {
+        return new Error("manifest terlalu besar (lebih dari " + limit + " byte)");
     }
 
     // ═══════════════════════════════════════════
@@ -620,11 +631,19 @@ const DlmSniffer = (function () {
     }
 
     function rehydrate() {
-        if (rehydrated || !hasSessionStorage()) {
-            return Promise.resolve();
+        if (rehydration) {
+            return rehydration;
         }
-        rehydrated = true;
-        return new Promise((resolve) => {
+        if (!hasSessionStorage()) {
+            ready = true;
+            rehydration = Promise.resolve();
+            return rehydration;
+        }
+        rehydration = new Promise((done) => {
+            const resolve = () => {
+                ready = true;
+                done();
+            };
             try {
                 chrome.storage.session.get(SESSION_KEY, (stored) => {
                     if (chrome.runtime.lastError || !stored || !Array.isArray(stored[SESSION_KEY])) {
@@ -654,6 +673,22 @@ const DlmSniffer = (function () {
                 resolve();
             }
         });
+        return rehydration;
+    }
+
+    // Jalankan `action` sesudah state lama terbaca.
+    //
+    // Service worker yang mati dihidupkan lagi OLEH event-nya, jadi request
+    // pertama selalu tiba sebelum storage.session menjawab. Mencatatnya saat
+    // itu juga membuat salah satunya hilang: pemulihan menimpa entri tab yang
+    // baru dibuat, dan navigasi yang seharusnya mengosongkan daftar tidak
+    // menemukan apa pun untuk dikosongkan.
+    function whenReady(action) {
+        if (ready) {
+            action();
+        } else {
+            rehydrate().then(action);
+        }
     }
 
     // ═══════════════════════════════════════════
@@ -810,35 +845,39 @@ const DlmSniffer = (function () {
         }
         if (message.type === RELOAD_MESSAGE) {
             applySettings(message.settings);
-            const requested = typeof message.tabId === "number" ? message.tabId : null;
-            if (requested === null) {
-                activeTabId((tabId) => {
-                    updateBadge(tabId);
-                    scheduleFlush();
-                    sendResponse({ ok: true });
-                });
-                return true;
-            }
-            // Deteksi baru saja dimatikan untuk situs ini: state tab itu
-            // dibuang sekarang, jangan menunggu navigasi berikutnya. Tanpa
-            // ini, badge tetap menampilkan angka untuk situs yang sudah
-            // dikecualikan.
-            try {
-                chrome.tabs.get(requested, (tab) => {
-                    const url = chrome.runtime.lastError || !tab ? "" : tab.url || "";
-                    if (!settings.enabled || siteBlocked(url)) {
-                        tabs.delete(requested);
-                    }
-                    updateBadge(requested);
-                    scheduleFlush();
-                    sendResponse({ ok: true });
-                });
-            } catch (error) {
-                sendResponse({ ok: false });
-            }
+            // Tanpa ini tab yang baru dikecualikan dihidupkan lagi oleh
+            // pemulihan yang belum selesai.
+            whenReady(() => reloadTab(message.tabId, sendResponse));
             return true;
         }
         return false;
+    }
+
+    function reloadTab(requested, sendResponse) {
+        if (typeof requested !== "number") {
+            activeTabId((tabId) => {
+                updateBadge(tabId);
+                scheduleFlush();
+                sendResponse({ ok: true });
+            });
+            return;
+        }
+        // Deteksi baru saja dimatikan untuk situs ini: state tab itu dibuang
+        // sekarang, jangan menunggu navigasi berikutnya. Tanpa ini, badge
+        // tetap menampilkan angka untuk situs yang sudah dikecualikan.
+        try {
+            chrome.tabs.get(requested, (tab) => {
+                const url = chrome.runtime.lastError || !tab ? "" : tab.url || "";
+                if (!settings.enabled || siteBlocked(url)) {
+                    tabs.delete(requested);
+                }
+                updateBadge(requested);
+                scheduleFlush();
+                sendResponse({ ok: true });
+            });
+        } catch (error) {
+            sendResponse({ ok: false });
+        }
     }
 
     function install() {
@@ -850,7 +889,7 @@ const DlmSniffer = (function () {
         // daripada kegagalan yang sunyi.
         if (chrome.webRequest && chrome.webRequest.onResponseStarted) {
             chrome.webRequest.onResponseStarted.addListener(
-                onResponse,
+                (details) => whenReady(() => onResponse(details)),
                 { urls: ["<all_urls>"], types: OBSERVED_TYPES },
                 ["responseHeaders"]
             );
@@ -861,13 +900,15 @@ const DlmSniffer = (function () {
 
         if (chrome.tabs) {
             chrome.tabs.onRemoved.addListener((tabId) => {
-                if (tabs.delete(tabId)) {
-                    scheduleFlush();
-                }
+                whenReady(() => {
+                    if (tabs.delete(tabId)) {
+                        scheduleFlush();
+                    }
+                });
             });
             chrome.tabs.onActivated.addListener((info) => {
                 if (info && typeof info.tabId === "number") {
-                    updateBadge(info.tabId);
+                    whenReady(() => updateBadge(info.tabId));
                 }
             });
         }

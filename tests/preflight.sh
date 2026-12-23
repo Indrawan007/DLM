@@ -54,7 +54,7 @@ run "tests/version_check.sh" bash tests/version_check.sh
 # ── 2. Sintaks skrip shell ──────────────────────────────────────────────────
 section "Skrip shell"
 for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
-         tests/extension_files_check.sh tests/preflight.sh \
+         tests/extension_files_check.sh tests/launcher_test.sh tests/preflight.sh \
          packaging/PKGBUILD packaging/dlm.install packaging/make-aur.sh; do
     if bash -n "$f" 2>/tmp/dlm-preflight.log; then
         ok "bash -n $f"
@@ -63,6 +63,7 @@ for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
         sed 's/^/       /' /tmp/dlm-preflight.log
     fi
 done
+run "tests/launcher_test.sh (launcher Hyprland)" bash tests/launcher_test.sh
 
 # ── 3. Integrasi browser ────────────────────────────────────────────────────
 section "Integrasi browser"

@@ -11,6 +11,9 @@ mengubah perilaku tertentu.
 ```
 src/
 ├── main.rs         Entry point, VERSION (env!("CARGO_PKG_VERSION")), --version/-V
+├── instance.rs     Kunci satu-instance (flock ~/.config/dlm/dlm.lock)
+├── perms.rs        Izin owner-only untuk ~/.config/dlm, dlm.db, dan config.toml
+├── screen.rs       Layar penuh + raw mode, dipulihkan saat keluar, error, atau panic
 ├── app.rs          Loop TUI, mesin status DownloadTask, antrian & slot, deduplikasi URL,
 │                   pembersihan sisa part/segmen, penyimpanan cookie in-memory
 ├── download.rs     Downloader HTTP (HEAD/GET probe, chunked Range + single-stream,
@@ -116,7 +119,11 @@ Keuntungan model ini:
    init/split/retry/jeda/batal. Sisa `.part.N` lama (v0.21.0 ke bawah)
    dimigrasikan satu kali ke `.dlm-part`. Setelah semua segmen `Done` dan
    kontigu, berkas di-`fsync` lalu di-`rename` atomik ke nama akhir (tanpa
-   fase salin/merge 2×).
+   fase salin/merge 2×). Versi berkas di server (`ETag`, `Last-Modified`,
+   ukuran) disimpan di `<nama>.dlm-remote` dan dicocokkan dengan setiap jawaban.
+   Kalau berganti, part file dibuang: isi baru berukuran sama diulang otomatis
+   (paling banyak dua kali, yang terakhir satu koneksi), ukuran yang berbeda
+   berakhir sebagai error yang bisa diulang dengan `[r]`.
 3. **Retry otomatis**: kegagalan sementara (jaringan putus, `429`, `5xx`)
    ditangani per chunk dengan rollback `claimed` ke `flushed` lalu backoff
    ber-jitter (`Retry-After` dihormati) sambil menyambung dari byte terakhir.
@@ -130,14 +137,21 @@ Keuntungan model ini:
 2. Segmen diunduh paralel selebar `num_chunks` ke direktori kerja tersembunyi
    `.<nama>.segments/` (`stream_work_dir`). Setiap segmen ditulis ke berkas
    sementara lalu di-`fsync` + `rename` sehingga pause/retry melanjutkan per
-   segmen.
+   segmen. Daftar segmen tidak dipersisten, jadi stream yang dilanjutkan
+   sesudah restart di-probe ulang dulu (`needs_stream_probe`) dengan nama berkas
+   yang dipertahankan. Nama segmen VOD adalah indeksnya (`seg-00012`); segmen
+   live memakai nomor urut siaran plus sidik jari URL (`live_file_name`), karena
+   indeks bergeser setiap kali playlist-nya maju. Manifest di atas
+   `MAX_MANIFEST_BYTES` (8 MiB) ditolak, tidak pernah dipotong.
 3. Jika manifest memakai `METHOD=AES-128`, kunci 16-byte diambil sekali per URI
    (dengan `Referer` dan `Cookie` origin yang sama), dan segmen didekripsi
    sambil mengalir oleh `src/aes.rs` (hanya menahan <= 15 byte sisa blok + IV)
    sehingga segmen di disk selalu plaintext.
 4. Penggabungan tetap mengikuti urutan playlist (init segment `#EXT-X-MAP` di
    depan untuk fMP4 → `.mp4`, atau concat MPEG-TS → `.ts`), atomik lewat
-   `.merge-tmp`.
+   `.merge-tmp`. Kalau playlist punya beberapa `#EXT-X-MAP`, header bagian
+   terpanjang ditaruh paling depan dan sisanya di depan segmennya masing-masing
+   (`init_segment` dan `init_changes`).
 
 ---
 
@@ -193,10 +207,19 @@ desimal standar jaringan (`1 Mbps = 125_000 B/s`).
 2. Memeriksa setelan `takeover` di `chrome.storage.local` (default `true`) dan
    memastikan unduhan masih `in_progress`.
 3. Menahan unduhan (`pause`), mengambil `Referer` + cookie sesi (`cookies.getAll`),
-   lalu mengirim ke `dlm-host.py` dengan batas waktu 1,5 detik.
-4. Hanya jika DLM menjawab `{"status":"ok"}`, unduhan dibatalkan (`cancel`)
+   lalu mengirim ke `dlm-host.py` dengan `takeover: true`.
+4. `App::accept_browser_request` langsung mem-probe URL-nya, di luar jatah
+   `max_concurrent` (maks 8), dan baru menjawab `ok` lewat `settle_handoff`
+   sesudah probe berhasil. Probe yang gagal dijawab `error` dan task-nya dibuang.
+5. Hanya jika DLM menjawab `{"status":"ok"}`, unduhan dibatalkan (`cancel`)
    dan — bila `cancel` sukses — dihapus dari daftar unduhan browser (`erase`).
-   Jika DLM mati atau timeout, unduhan di-`resume` ke browser secara senyap.
+   Selain itu unduhan di-`resume` ke browser secara senyap.
+
+Yang menyerah lebih dulu selalu yang paling dekat dengan unduhannya: DLM 15
+detik (`HANDOFF_TIMEOUT_SECS`), host 20 detik (`TAKEOVER_TIMEOUT`), ekstensi 25
+detik (`ACK_TIMEOUT_MS`). Begitu DLM menyerah, probe yang selesai belakangan
+gagal mengirim jawabannya dan task-nya dibuang, jadi berkasnya tidak pernah
+diunduh kedua pihak. Urutan ini dijaga `tests/extension_test.js`.
 
 ### Status langsung (ping)
 Popup mengirim `{"ping": true}` langsung ke `dlm-host.py`. Host menyambung ke
@@ -232,16 +255,19 @@ host menjadi `{"status": "ok"}`.
 | Risiko | Mitigasi |
 | --- | --- |
 | Symlink attack di `/tmp` | Socket hanya di `$XDG_RUNTIME_DIR`/`~/.cache` dengan direktori `0700` |
+| Dua instance mengunduh antrian yang sama | `src/instance.rs`: `flock` pada `~/.config/dlm/dlm.lock` diambil sebelum database dibuka; instance kedua keluar |
 | Dua instance berebut socket | Instance kedua mendeteksi socket aktif lalu mengalah; cleanup hanya menghapus discovery miliknya |
 | Injeksi request lewat cookie/referer/hint | Karakter kontrol (termasuk CR/LF) ditolak **sebelum** trim di seluruh jalur (ekstensi, host, server) |
 | Alokasi memori tak terbatas | `BufReader::take(MAX_LINE + 1)` (64 KiB) + timeout 10 dtk per koneksi socket |
 | XSS di panel popup | `popup.js` hanya memakai `textContent`/`createElement`; dilarang `innerHTML` (dijaga CI) |
 | Kebocoran sesi login | Cookie hanya di memori, tidak ada kolom DB (`schema_never_stores_cookies`), `Debug` disensor |
 | Kebocoran cookie ke host lain | `Cookie::applies_to` mengikat origin (`skema + host + port`) pada redirect maupun segmen HLS |
+| Token URL bocor lewat `Referer` | `Referer` otomatis `reqwest` dimatikan; hanya halaman asal dari browser yang dikirim, juga sesudah redirect |
+| Riwayat dibaca user lain di mesin yang sama | `src/perms.rs`: `~/.config/dlm` `0700`, `dlm.db` dan `config.toml` `0600`, diperbaiki setiap start |
 | Jejak tontonan stream di disk | `sniffer.js` hanya memakai `chrome.storage.session`, tidak pernah `storage.local` |
 | Satu klik menghasilkan dua task | Deduplikasi `id` di `background.js` + filter duplikat `UrlSource::{Browser,Clipboard}` di `app.rs` |
-| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
-| Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah DLM menjawab `ok`; `resume` otomatis bila gagal/timeout |
+| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.dlm-remote`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
+| Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah probe DLM berhasil dan dijawab `ok`; `resume` otomatis bila gagal/timeout |
 | Nama file berbahaya dari server/halaman | `FilenameHint::parse` + `sanitize_filename()` + `truncate_filename()` + `unique_filename()` |
 
 ---
