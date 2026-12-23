@@ -12,6 +12,7 @@ mengubah perilaku tertentu.
 src/
 ├── main.rs         Entry point, VERSION (env!("CARGO_PKG_VERSION")), --version/-V
 ├── instance.rs     Kunci satu-instance (flock ~/.config/dlm/dlm.lock)
+├── perms.rs        Izin owner-only untuk ~/.config/dlm, dlm.db, dan config.toml
 ├── app.rs          Loop TUI, mesin status DownloadTask, antrian & slot, deduplikasi URL,
 │                   pembersihan sisa part/segmen, penyimpanan cookie in-memory
 ├── download.rs     Downloader HTTP (HEAD/GET probe, chunked Range + single-stream,
@@ -246,6 +247,8 @@ host menjadi `{"status": "ok"}`.
 | XSS di panel popup | `popup.js` hanya memakai `textContent`/`createElement`; dilarang `innerHTML` (dijaga CI) |
 | Kebocoran sesi login | Cookie hanya di memori, tidak ada kolom DB (`schema_never_stores_cookies`), `Debug` disensor |
 | Kebocoran cookie ke host lain | `Cookie::applies_to` mengikat origin (`skema + host + port`) pada redirect maupun segmen HLS |
+| Token URL bocor lewat `Referer` | `Referer` otomatis `reqwest` dimatikan; hanya halaman asal dari browser yang dikirim, juga sesudah redirect |
+| Riwayat dibaca user lain di mesin yang sama | `src/perms.rs`: `~/.config/dlm` `0700`, `dlm.db` dan `config.toml` `0600`, diperbaiki setiap start |
 | Jejak tontonan stream di disk | `sniffer.js` hanya memakai `chrome.storage.session`, tidak pernah `storage.local` |
 | Satu klik menghasilkan dua task | Deduplikasi `id` di `background.js` + filter duplikat `UrlSource::{Browser,Clipboard}` di `app.rs` |
 | Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.dlm-remote`, `.part.N`, dan `.segments/` saat event terminal worker tiba |

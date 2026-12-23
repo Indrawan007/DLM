@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct DbTask {
@@ -99,12 +99,17 @@ impl Database {
 
 impl Database {
     pub fn new() -> Result<Self> {
-        let db_path = Self::db_path()?;
+        Self::open_at(&Self::db_path()?)
+    }
+
+    fn open_at(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(&db_path)
+        let conn = Connection::open(db_path)
             .with_context(|| format!("Gagal buka DB: {}", db_path.display()))?;
+        // Jurnal SQLite mewarisi izin berkas utamanya.
+        crate::perms::restrict_or_log(db_path);
         init_schema(&conn)?;
         Ok(Self { conn })
     }
@@ -537,6 +542,26 @@ mod tests {
                 "DDL tidak menambah kolom {column}: {ddl}"
             );
         }
+    }
+
+    #[test]
+    fn an_existing_world_readable_database_becomes_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dlm-db-izin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("dlm.db");
+        // Database dari DLM lama: sudah ada isinya, izinnya mengikuti umask.
+        Database::open_at(&path)
+            .unwrap()
+            .insert(&task("a", 4, "completed"))
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let db = Database::open_at(&path).unwrap();
+
+        assert_eq!(crate::perms::mode_of(&path), 0o600);
+        assert_eq!(db.get_all().unwrap().len(), 1, "riwayat harus tetap ada");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

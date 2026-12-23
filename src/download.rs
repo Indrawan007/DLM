@@ -570,6 +570,11 @@ impl Downloader {
         Client::builder()
             .user_agent(user_agent)
             .default_headers(default_headers)
+            // Tanpa ini `reqwest` mengganti `Referer` di setiap redirect dengan
+            // URL sebelumnya. Halaman asal yang dikirim browser hilang (CDN
+            // dengan hotlink protection membalas 403), dan token di URL
+            // unduhan ikut terkirim ke host tujuan redirect.
+            .referer(false)
             .connect_timeout(Duration::from_secs(15))
             // BUKAN `.timeout()` (batas TOTAL satu request): unduhan berkas
             // besar sah berjalan berjam-jam. `read_timeout` 30 detik hanya
@@ -8527,5 +8532,64 @@ s0.ts
         let earlier = "Tue, 31 Dec 2024 00:00:00 GMT";
         assert!(super::last_modified_is_settled(earlier, Some(now)));
         assert!(super::last_modified_is_settled(earlier, None));
+    }
+
+    // ── Referer melewati redirect ──
+
+    /// Server yang membalas satu jawaban tetap dan mencatat request-nya.
+    async fn serve_fixed(
+        response: String,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_keeps_the_page_referer_and_never_leaks_the_url_token() {
+        let cdn_response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (cdn, at_cdn) = serve_fixed(cdn_response.into()).await;
+        let (site, at_site) = serve_fixed(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn}/berkas\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let url = format!("{site}/unduh?token=rahasia");
+        let cookie = Cookie::for_url("sesi=rahasia", &url);
+        let client = super::Downloader::build_client("dlm-uji").unwrap();
+
+        for referer in [Some("https://halaman.test/film"), None] {
+            let headers = super::RequestHeaders {
+                referer,
+                cookie: cookie.as_ref(),
+                user_agent: None,
+            };
+            super::with_context_headers(client.get(&url), &url, headers)
+                .send()
+                .await
+                .unwrap();
+
+            let request = at_cdn.lock().unwrap().pop().expect("redirect diikuti");
+            let sent = request
+                .lines()
+                .find_map(|line| line.strip_prefix("referer: "));
+            assert_eq!(sent, referer);
+            assert!(!request.contains("rahasia"), "bocor ke CDN: {request}");
+        }
+        let first = at_site.lock().unwrap().remove(0);
+        assert!(first.contains("cookie: sesi=rahasia"), "{first}");
     }
 }

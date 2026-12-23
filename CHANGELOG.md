@@ -26,6 +26,18 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
   dicocokkan pada setiap jawaban. Part file dari versi sebelumnya tetap bisa
   dilanjutkan.
 - **Menghapus stream yang sedang di-probe ulang** kini ikut menghapus segmennya.
+- **`Referer` halaman asal bertahan saat redirect.** Sebelumnya diganti dengan
+  URL sebelum redirect: CDN dengan hotlink protection bisa membalas `403`, dan
+  token di URL unduhan ikut terkirim ke host tujuan.
+
+### Security
+
+- **Riwayat dan config hanya bisa dibaca pemiliknya.** `~/.config/dlm` menjadi
+  `0700`, `dlm.db` dan `config.toml` menjadi `0600`, termasuk berkas yang sudah
+  ada dari versi lama.
+- **`rustls-webpki` 0.103.16 dan `webpki-roots` 1.0.10.** Menolak sertifikat dari
+  CA perantara emSign yang kunci privatnya bocor (RUSTSEC-2026-0381,
+  RUSTSEC-2026-0382).
 
 ## [0.23.3] - 2026-12-16
 
