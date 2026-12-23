@@ -9,6 +9,24 @@ aturan menaikkan versi dan checklist rilisnya.
 
 Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
+## [Unreleased]
+
+### Fixed
+
+- **Dua DLM tidak lagi mengunduh antrian yang sama.** Instance kedua dulu hanya
+  mengalah soal socket, tetapi tetap melanjutkan unduhan aktif milik instance
+  pertama ke part file yang sama. Sekarang ia keluar dengan pesan yang jelas
+  (`flock` pada `~/.config/dlm/dlm.lock`), dan `dlm-launcher` memfokuskan window
+  yang sudah terbuka.
+- **Stream HLS yang dilanjutkan sesudah restart mengunduh segmennya lagi.**
+  Sebelumnya teks playlist-nya disimpan sebagai `.ts` dan bisa ditandai selesai.
+  Manifest kini dibaca ulang lebih dulu, dan segmen yang sudah ada tetap dipakai.
+- **Resume tidak lagi menyambung ke berkas yang sudah diganti di server.**
+  `ETag`, `Last-Modified`, dan ukuran disimpan di `<nama>.dlm-remote` lalu
+  dicocokkan pada setiap jawaban. Part file dari versi sebelumnya tetap bisa
+  dilanjutkan.
+- **Menghapus stream yang sedang di-probe ulang** kini ikut menghapus segmennya.
+
 ## [0.23.3] - 2026-12-16
 
 ### Fixed

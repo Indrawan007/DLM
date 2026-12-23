@@ -169,6 +169,21 @@ impl DownloadTask {
         self.manifest.is_some() || matches!(self.kind.as_str(), "hls" | "dash")
     }
 
+    /// Stream yang ringkasan manifest-nya belum ada, jadi belum boleh diunduh.
+    ///
+    /// Terjadi setelah restart: `kind` dibaca dari DB, tetapi daftar segmennya
+    /// tidak pernah disimpan. Mengunduhnya apa adanya melewati jalur berkas
+    /// biasa dan menyimpan TEKS playlist dengan ekstensi video, lengkap dengan
+    /// status Completed.
+    fn needs_stream_probe(&self) -> bool {
+        self.manifest.is_none() && self.is_stream()
+    }
+
+    /// Apakah nama berkas task ini sudah hasil probe, bukan placeholder?
+    fn has_real_filename(&self) -> bool {
+        !self.filename.trim().is_empty() && self.filename != "probing..."
+    }
+
     /// Apakah task ini sedang benar-benar memakai satu slot konkurensi?
     ///
     /// Probing hanya dihitung kalau probe-nya sudah di-spawn
@@ -939,6 +954,19 @@ impl App {
             return;
         }
 
+        // Stream dari sesi sebelumnya: baca ulang manifest-nya dulu. `Probed`
+        // akan kembali ke fungsi ini dengan ringkasan yang sudah terisi, dan
+        // segmen yang sudah ada di disk tetap dipakai.
+        if self.tasks[idx].needs_stream_probe() {
+            let task = &mut self.tasks[idx];
+            task.status = Status::Probing;
+            task.probing_started = false;
+            task.active_worker = None;
+            let _ = self.db.update_status(task_id, "probing");
+            self.fill_probe_queue();
+            return;
+        }
+
         // Stream yang jelas tidak bisa diunduh (DASH, metode kunci yang tidak
         // bisa dibuka DLM, audio di playlist terpisah) ditolak DI SINI, bukan
         // dari worker: worker akan mengulang kegagalan yang sama beberapa kali
@@ -1481,7 +1509,9 @@ impl App {
             token.cancel();
         }
         let output_path = task.output_dir.join(&task.filename);
-        if task.status != Status::Probing {
+        // Probing pertama belum punya nama, jadi belum punya sisa berkas. Probe
+        // ulang (retry, atau stream sesudah restart) sudah punya keduanya.
+        if task.status != Status::Probing || task.has_real_filename() {
             remove_part_files(&output_path);
         }
         if task.status != Status::Completed && task.status != Status::Probing {
@@ -1592,14 +1622,30 @@ impl App {
         match event {
             DownloadEvent::Probed { task_id, info } => {
                 let info = *info;
+                let was_stream = self.tasks.iter().any(|t| t.id == task_id && t.is_stream());
+                if was_stream && info.manifest.is_none() {
+                    // Token kedaluwarsa atau sesi login habis: server membalas
+                    // halaman biasa, bukan playlist. Menyimpannya sebagai video
+                    // menghasilkan berkas palsu yang tampak selesai.
+                    self.handle_event(DownloadEvent::ProbeFailed {
+                        task_id,
+                        error: STREAM_LOST_MSG.to_string(),
+                    });
+                    return;
+                }
                 if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
                     // Nama dari server atau query URL didahulukan.
                     // Jika tidak tersedia, pertahankan nama yang sudah ada saat retry.
                     let own_name = self.tasks[idx].filename.clone();
-                    let candidate = if info.filename_from_content_disposition
-                        || info.filename_from_url_query
-                        || own_name.trim().is_empty()
-                        || own_name == "probing..."
+                    let has_own_name = self.tasks[idx].has_real_filename();
+                    // Direktori segmen diturunkan dari nama berkas. Nama stream
+                    // yang berganti saat probe ulang membuat segmen lama yatim
+                    // dan unduhannya mulai dari nol.
+                    let keeps_name = was_stream && has_own_name;
+                    let candidate = if !keeps_name
+                        && (info.filename_from_content_disposition
+                            || info.filename_from_url_query
+                            || !has_own_name)
                     {
                         info.filename.clone()
                     } else {
@@ -1906,6 +1952,10 @@ impl App {
 /// Pesan untuk task yang worker-nya berhenti tanpa mengirim hasil apa pun.
 const WORKER_EXITED_MSG: &str = "Worker berhenti tanpa hasil (kemungkinan crash internal)";
 
+/// Pesan untuk stream yang URL-nya tidak lagi membalas playlist.
+const STREAM_LOST_MSG: &str = "Server tidak lagi mengirim playlist HLS (token atau sesi login \
+     mungkin kedaluwarsa); kirim ulang videonya dari browser";
+
 /// Awasi sebuah worker dan kirim `WorkerExited` begitu ia selesai — normal
 /// maupun panic.
 ///
@@ -2002,6 +2052,12 @@ fn remove_part_files(output_path: &Path) {
     layout_tmp.push(".tmp");
     let _ = std::fs::remove_file(&layout);
     let _ = std::fs::remove_file(PathBuf::from(layout_tmp));
+
+    let remote = crate::download::remote_identity_path(output_path);
+    let mut remote_tmp = remote.as_os_str().to_os_string();
+    remote_tmp.push(".tmp");
+    let _ = std::fs::remove_file(&remote);
+    let _ = std::fs::remove_file(PathBuf::from(remote_tmp));
 
     // Unduhan stream tidak meninggalkan `.part.N` melainkan direktori kerja
     // berisi satu berkas per segmen. Tanpa baris ini, menghapus unduhan stream
@@ -2129,8 +2185,9 @@ mod tests {
     use super::{
         ceiling_or_none, cursor_byte_index, format_bytes, format_duration, format_speed, non_empty,
         remove_part_files, source_rejects_duplicates, status_blocks_duplicate, unique_filename,
-        url_is_same, wait_for_workers_flush, DownloadTask, Status, UrlSource,
+        url_is_same, wait_for_workers_flush, App, DownloadTask, Status, UrlSource,
     };
+    use crate::download::{DownloadEvent, FileInfo};
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -2526,5 +2583,186 @@ mod tests {
         wait_for_workers_flush(vec![stuck], Duration::from_millis(40)).await;
         assert!(t1.elapsed() >= Duration::from_millis(35));
         assert!(t1.elapsed() < Duration::from_millis(500));
+    }
+
+    // ── Stream yang dilanjutkan sesudah restart ──
+
+    /// `App` tanpa terminal, socket, maupun database milik user.
+    fn test_app(output_dir: std::path::PathBuf) -> App {
+        let config = crate::config::Config {
+            notifications: false,
+            ..Default::default()
+        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(2048);
+        let (_, clipboard_rx) = tokio::sync::mpsc::channel(1);
+        let (_, socket_rx) = tokio::sync::mpsc::channel(1);
+        App {
+            tasks: Vec::new(),
+            selected: 0,
+            show_add_dialog: false,
+            url_input: String::new(),
+            add_error: None,
+            show_delete_confirm: false,
+            show_clear_completed_confirm: false,
+            show_config_info: false,
+            show_stats: false,
+            show_log: false,
+            stats: crate::stats::Stats::default(),
+            theme: config.theme.to_theme(),
+            http_client: crate::download::Downloader::build_client("dlm-uji").unwrap(),
+            config,
+            url_cursor: 0,
+            output_dir,
+            cookies: std::collections::HashMap::new(),
+            limiter: Arc::new(crate::download::RateLimiter::new(0)),
+            db: crate::db::Database::with_connection(conn).unwrap(),
+            event_tx,
+            event_rx,
+            clipboard_rx,
+            socket_rx,
+            socket_path: None,
+            removed_paths: Vec::new(),
+            task_locks: std::collections::HashMap::new(),
+            next_worker_id: 1,
+            should_quit: false,
+        }
+    }
+
+    /// Baris DB stream yang aplikasinya tertutup di tengah unduhan.
+    fn interrupted_stream(url: String, status: &str) -> crate::db::DbTask {
+        crate::db::DbTask {
+            id: "s".into(),
+            url,
+            filename: "Judul Video.ts".into(),
+            total_size: 8,
+            downloaded: 4,
+            status: status.into(),
+            num_chunks: 1,
+            accept_ranges: false,
+            created_at: "2026-01-01T00:00:00+08:00".into(),
+            error_msg: String::new(),
+            referer: String::new(),
+            kind: "hls".into(),
+            manifest_url: String::new(),
+            duration_secs: 12.0,
+            max_bandwidth: 0,
+        }
+    }
+
+    /// Playlist dua segmen; segmen pertama sengaja dijawab isi yang salah.
+    async fn serve_two_segments() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (kind, body) = if request.contains("/seg0.ts") {
+                    ("video/mp2t", "SALAH")
+                } else if request.contains("/seg1.ts") {
+                    ("video/mp2t", "DUA.")
+                } else {
+                    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg0.ts\n\
+                                    #EXTINF:6,\nseg1.ts\n#EXT-X-ENDLIST\n";
+                    ("application/vnd.apple.mpegurl", playlist)
+                };
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if !request.starts_with("HEAD") {
+                    response.push_str(body);
+                }
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_stream_resumed_after_restart_downloads_segments_not_the_playlist() {
+        let dir = temp_dir("stream-restart");
+        let target = dir.join("Judul Video.ts");
+        let work = crate::download::stream_work_dir(&target);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("seg-00000"), "SATU").unwrap();
+
+        let base = serve_two_segments().await;
+        let mut app = test_app(dir.clone());
+        // `filename=` di query menang atas nama lama untuk berkas biasa. Untuk
+        // stream itu akan memisahkan task dari segmennya.
+        let url = format!("{base}/index.m3u8?filename=lain.m3u8");
+        app.db
+            .insert(&interrupted_stream(url, "downloading"))
+            .unwrap();
+        app.load_from_db().unwrap();
+        app.try_start_download("s");
+        assert_eq!(app.tasks[0].status, Status::Probing);
+
+        while !matches!(app.tasks[0].status, Status::Completed | Status::Error(_)) {
+            let event = tokio::time::timeout(Duration::from_secs(20), app.event_rx.recv())
+                .await
+                .expect("unduhan macet")
+                .unwrap();
+            app.handle_event(event);
+        }
+
+        assert_eq!(app.tasks[0].status, Status::Completed);
+        // "SATU" hanya bisa berasal dari segmen yang sudah ada di disk.
+        assert_eq!(fs::read_to_string(&target).unwrap(), "SATUDUA.");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_url_stopped_serving_a_playlist_is_an_error() {
+        let dir = temp_dir("stream-lost");
+        let mut app = test_app(dir.clone());
+        let url = "https://cdn.test/play?token=x".to_string();
+        app.db
+            .insert(&interrupted_stream(url.clone(), "probing"))
+            .unwrap();
+        app.load_from_db().unwrap();
+
+        app.handle_event(DownloadEvent::Probed {
+            task_id: "s".into(),
+            info: Box::new(FileInfo {
+                url,
+                filename: "play.html".into(),
+                filename_from_content_disposition: false,
+                filename_from_url_query: false,
+                total_size: 900,
+                accept_ranges: false,
+                referer: None,
+                cookie: None,
+                user_agent: None,
+                manifest: None,
+            }),
+        });
+
+        assert!(matches!(&app.tasks[0].status, Status::Error(msg) if msg.contains("playlist")));
+        assert_eq!(app.db.get_all().unwrap()[0].status, "error");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_stream_while_it_is_reprobed_removes_its_segments() {
+        let dir = temp_dir("stream-delete");
+        let work = crate::download::stream_work_dir(&dir.join("Judul Video.ts"));
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("seg-00000"), "SATU").unwrap();
+        let mut app = test_app(dir.clone());
+        let url = "https://cdn.test/index.m3u8".to_string();
+        app.db.insert(&interrupted_stream(url, "probing")).unwrap();
+        app.load_from_db().unwrap();
+
+        app.delete_selected();
+
+        assert!(app.tasks.is_empty());
+        assert!(!work.exists(), "segmen yatim tertinggal di folder unduhan");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

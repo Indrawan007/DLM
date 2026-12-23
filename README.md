@@ -3,7 +3,7 @@
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
 - Multi-connection per file (HTTP `Range`) dengan **segmentasi dinamis (work stealing)** dan **penulisan offset langsung (`pwrite`)** ke satu berkas sementara `<nama>.dlm-part` tanpa fase salin/merge 2×; otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
-- Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused.
+- Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused. Kalau berkas di server sudah berganti (`ETag`/`Last-Modified` atau ukurannya berbeda), byte lama dibuang alih-alih disambung.
 - Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari offset terakhir yang aman ditulis, bukan dari nol.
 - Nama file yang tabrakan otomatis diberi akhiran ` (1)`, ` (2)`, dst. agar tidak saling menimpa.
 - Antrian unduhan dengan batas konkurensi + pembatas bandwidth **global** (token bucket dibagi semua unduhan aktif, jadi `bandwidth_limit_mbps` benar-benar total, bukan per-file).
@@ -151,8 +151,9 @@ Tiga hal yang perlu diperhatikan:
    dilaporkan di log `[l]`), dan skema `dlm.db` yang lama di-upgrade otomatis
    lewat `ALTER TABLE`, jadi riwayat unduhan tetap ada sesudah upgrade.
 
-Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`) supaya tidak
-ada dua instance yang memperebutkan clipboard.
+Sebelum upgrade, keluar dulu dari DLM yang sedang berjalan (`q`). Versi baru
+menolak instance kedua, tetapi versi lama belum memegang kuncinya, jadi keduanya
+masih bisa berjalan bersamaan dan mengunduh berkas yang sama.
 
 ## Tombol
 
@@ -536,9 +537,10 @@ bukan string, kosong, lebih dari 32 KB, atau mengandung karakter kontrol
 (CR/LF akan memecah protokol socket yang satu-baris-per-request, jadi itu
 ditolak sebagai pencegahan injeksi).
 
-Kalau DLM sudah berjalan di sesi yang sama, instance kedua tidak akan merebut
-socket-nya (socket yang masih hidup dideteksi dulu, instance kedua mengalah dan
-mencatatnya di log `[l]`).
+DLM hanya berjalan satu kali per user. Instance kedua keluar dengan pesan "DLM
+sudah berjalan", karena dua instance akan mengunduh antrian yang sama ke berkas
+yang sama. Kuncinya (`~/.config/dlm/dlm.lock`) dilepas otomatis saat DLM
+berakhir, termasuk saat crash, jadi berkasnya tidak perlu dihapus.
 
 ## Arch Linux + Hyprland
 
@@ -592,7 +594,8 @@ bind = SUPER, D, exec, ~/.config/dlm/dlm.sh
 ```
 
 `dlm` harus ada di `PATH`, karena skrip memanggilnya lewat nama (bukan path ke
-repo). DLM lalu terbuka sebagai scratchpad (`special:dlm`).
+repo). DLM lalu terbuka sebagai scratchpad (`special:dlm`). Menekan keybind-nya
+lagi memfokuskan window yang sudah terbuka.
 
 Terminal default `kitty`, bisa diganti lewat variabel `DLM_TERMINAL`:
 

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod diag;
 mod download;
+mod instance;
 mod notify;
 mod server;
 mod stats;
@@ -34,6 +35,15 @@ async fn main() -> Result<()> {
         println!("dlm {}", VERSION);
         return Ok(());
     }
+
+    // Harus sebelum `App::new`: ia membuka database dan langsung memasukkan
+    // unduhan yang terputus ke antrian. Kuncinya hidup sampai proses berakhir.
+    let lock_path = db::Database::db_path()?.with_file_name("dlm.lock");
+    let Some(_instance) = instance::InstanceLock::acquire(&lock_path).await else {
+        eprintln!("DLM sudah berjalan di sesi ini. Pakai jendela yang sudah terbuka,");
+        eprintln!("atau keluar dari sana dulu dengan [q].");
+        std::process::exit(1);
+    };
 
     let mut app = app::App::new()?;
     app.run().await?;

@@ -11,6 +11,7 @@ mengubah perilaku tertentu.
 ```
 src/
 ├── main.rs         Entry point, VERSION (env!("CARGO_PKG_VERSION")), --version/-V
+├── instance.rs     Kunci satu-instance (flock ~/.config/dlm/dlm.lock)
 ├── app.rs          Loop TUI, mesin status DownloadTask, antrian & slot, deduplikasi URL,
 │                   pembersihan sisa part/segmen, penyimpanan cookie in-memory
 ├── download.rs     Downloader HTTP (HEAD/GET probe, chunked Range + single-stream,
@@ -116,7 +117,11 @@ Keuntungan model ini:
    init/split/retry/jeda/batal. Sisa `.part.N` lama (v0.21.0 ke bawah)
    dimigrasikan satu kali ke `.dlm-part`. Setelah semua segmen `Done` dan
    kontigu, berkas di-`fsync` lalu di-`rename` atomik ke nama akhir (tanpa
-   fase salin/merge 2×).
+   fase salin/merge 2×). Versi berkas di server (`ETag`, `Last-Modified`,
+   ukuran) disimpan di `<nama>.dlm-remote` dan dicocokkan dengan setiap jawaban.
+   Kalau berganti, part file dibuang: isi baru berukuran sama diulang otomatis
+   (paling banyak dua kali, yang terakhir satu koneksi), ukuran yang berbeda
+   berakhir sebagai error yang bisa diulang dengan `[r]`.
 3. **Retry otomatis**: kegagalan sementara (jaringan putus, `429`, `5xx`)
    ditangani per chunk dengan rollback `claimed` ke `flushed` lalu backoff
    ber-jitter (`Retry-After` dihormati) sambil menyambung dari byte terakhir.
@@ -130,7 +135,9 @@ Keuntungan model ini:
 2. Segmen diunduh paralel selebar `num_chunks` ke direktori kerja tersembunyi
    `.<nama>.segments/` (`stream_work_dir`). Setiap segmen ditulis ke berkas
    sementara lalu di-`fsync` + `rename` sehingga pause/retry melanjutkan per
-   segmen.
+   segmen. Daftar segmen tidak dipersisten, jadi stream yang dilanjutkan
+   sesudah restart di-probe ulang dulu (`needs_stream_probe`) dengan nama berkas
+   yang dipertahankan.
 3. Jika manifest memakai `METHOD=AES-128`, kunci 16-byte diambil sekali per URI
    (dengan `Referer` dan `Cookie` origin yang sama), dan segmen didekripsi
    sambil mengalir oleh `src/aes.rs` (hanya menahan <= 15 byte sisa blok + IV)
@@ -232,6 +239,7 @@ host menjadi `{"status": "ok"}`.
 | Risiko | Mitigasi |
 | --- | --- |
 | Symlink attack di `/tmp` | Socket hanya di `$XDG_RUNTIME_DIR`/`~/.cache` dengan direktori `0700` |
+| Dua instance mengunduh antrian yang sama | `src/instance.rs`: `flock` pada `~/.config/dlm/dlm.lock` diambil sebelum database dibuka; instance kedua keluar |
 | Dua instance berebut socket | Instance kedua mendeteksi socket aktif lalu mengalah; cleanup hanya menghapus discovery miliknya |
 | Injeksi request lewat cookie/referer/hint | Karakter kontrol (termasuk CR/LF) ditolak **sebelum** trim di seluruh jalur (ekstensi, host, server) |
 | Alokasi memori tak terbatas | `BufReader::take(MAX_LINE + 1)` (64 KiB) + timeout 10 dtk per koneksi socket |
@@ -240,7 +248,7 @@ host menjadi `{"status": "ok"}`.
 | Kebocoran cookie ke host lain | `Cookie::applies_to` mengikat origin (`skema + host + port`) pada redirect maupun segmen HLS |
 | Jejak tontonan stream di disk | `sniffer.js` hanya memakai `chrome.storage.session`, tidak pernah `storage.local` |
 | Satu klik menghasilkan dua task | Deduplikasi `id` di `background.js` + filter duplikat `UrlSource::{Browser,Clipboard}` di `app.rs` |
-| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
+| Part/segmen yatim setelah `[d]` | `App::removed_paths` menyapu ulang `.dlm-part`, `.dlm-part.migrate`, `.dlm-chunks`, `.dlm-remote`, `.part.N`, dan `.segments/` saat event terminal worker tiba |
 | Unduhan hilang saat takeover | `pause` lebih dulu; `cancel` hanya sesudah DLM menjawab `ok`; `resume` otomatis bila gagal/timeout |
 | Nama file berbahaya dari server/halaman | `FilenameHint::parse` + `sanitize_filename()` + `truncate_filename()` + `unique_filename()` |
 

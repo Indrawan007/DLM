@@ -451,6 +451,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "futures-util",
+ "libc",
  "notify-rust",
  "ratatui",
  "reqwest",

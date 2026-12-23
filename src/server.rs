@@ -169,8 +169,8 @@ fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     }
     let _ = std::fs::remove_file(path);
 
-    let listener =
-        UnixListener::bind(path).map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("⚠ Gagal bind socket {}: {}", path.display(), e))?;
 
     // Jangan mengubah permission direktori induk: path khusus dari
     // DLM_SOCKET_PATH bisa berada di direktori bersama milik aplikasi lain.

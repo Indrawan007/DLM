@@ -980,27 +980,62 @@ impl Downloader {
                 .await;
         }
 
-        if !info.accept_ranges || info.total_size == 0 || info.total_size < MULTI_CHUNK_MIN_SIZE {
+        let mut chunked = info.accept_ranges && info.total_size >= MULTI_CHUNK_MIN_SIZE;
+        let mut restarts = 0u32;
+        loop {
+            let num_chunks = if chunked {
+                self.num_chunks.min(info.total_size as usize).max(1)
+            } else {
+                1
+            };
             tx.send(DownloadEvent::Started {
                 task_id: tid.clone(),
-                num_chunks: 1,
+                num_chunks,
             })
             .await
             .ok();
-            return self
-                .download_single(info, &output_path, &tid, tx, cancel)
-                .await;
-        }
+            let result = if chunked {
+                self.download_chunked(
+                    info,
+                    &output_path,
+                    num_chunks,
+                    &tid,
+                    tx.clone(),
+                    cancel.clone(),
+                )
+                .await
+            } else {
+                self.download_single(info, &output_path, &tid, tx.clone(), cancel.clone())
+                    .await
+            };
+            let Err(error) = result else {
+                return Ok(());
+            };
+            let Some(changed) = remote_changed_of(&error) else {
+                return Err(error);
+            };
+            let size_changed = changed.new_size.is_some();
 
-        let num_chunks = self.num_chunks.min(info.total_size as usize).max(1);
-        tx.send(DownloadEvent::Started {
-            task_id: tid.clone(),
-            num_chunks,
-        })
-        .await
-        .ok();
-        self.download_chunked(info, &output_path, num_chunks, &tid, tx, cancel)
-            .await
+            // Byte versi lama tidak bisa dipakai lagi, dan menyimpannya hanya
+            // membuat percobaan berikutnya gagal dengan alasan yang sama.
+            discard_partial(&output_path).await;
+            restarts += 1;
+            // Ukuran baru harus lewat probe ulang ([r]): seluruh rencana chunk
+            // dan progress bar dihitung dari ukuran lama.
+            if size_changed || restarts > MAX_REMOTE_RESTARTS {
+                return Err(error);
+            }
+            // Versi yang berganti lagi di tengah unduhan segar biasanya
+            // beberapa server yang tidak sepakat soal ETag. Satu koneksi berarti
+            // satu jawaban, jadi isinya tidak mungkin campuran.
+            if restarts == MAX_REMOTE_RESTARTS {
+                chunked = false;
+            }
+            crate::diag::log(format!(
+                "↻ {} diulang dari awal: {error:#}",
+                crate::ui::truncate(&info.filename, 24)
+            ));
+        }
     }
 
     // ── Single ──
@@ -1098,6 +1133,7 @@ impl Downloader {
                 let _ = sync_file(&mut file).await;
             }
             tokio::fs::rename(part_path, output_path).await?;
+            remove_remote_identity(output_path).await;
             sync_dir(output_path).await;
             tx.send(DownloadEvent::ChunkProgress {
                 task_id: task_id.to_string(),
@@ -1163,6 +1199,7 @@ impl Downloader {
                     drop(resp);
                     if remote_total == existing {
                         tokio::fs::rename(part_path, output_path).await?;
+                        remove_remote_identity(output_path).await;
                         sync_dir(output_path).await;
                         tx.send(DownloadEvent::Completed {
                             task_id: task_id.to_string(),
@@ -1215,13 +1252,28 @@ impl Downloader {
             } else {
                 0
             };
+        let current = RemoteIdentity::from_response(&resp);
+        if resume_from > 0 {
+            // Menyambung ke byte lama hanya sah kalau berkas di server masih
+            // versi yang sama. Ukuran saja tidak cukup membuktikannya.
+            let saved = load_remote_identity(output_path).await;
+            current.check(saved.as_ref(), info.total_size)?;
+            if saved.is_none() {
+                save_remote_identity(output_path, &current).await;
+            }
+        }
         let file = if resume_from > 0 {
             tokio::fs::OpenOptions::new()
                 .append(true)
                 .open(part_path)
                 .await?
         } else {
-            File::create(part_path).await?
+            // Identitas baru ditulis SESUDAH part file dikosongkan. Urutan
+            // sebaliknya, kalau terputus di tengahnya, memberi byte versi lama
+            // identitas versi baru.
+            let file = File::create(part_path).await?;
+            save_remote_identity(output_path, &current).await;
+            file
         };
         let buf_cap = if info.total_size >= SINGLE_STREAM_LARGE_THRESHOLD {
             SINGLE_STREAM_LARGE_BUF_SIZE
@@ -1335,6 +1387,7 @@ impl Downloader {
         sync_file(&mut file).await?;
         drop(file);
         tokio::fs::rename(part_path, output_path).await?;
+        remove_remote_identity(output_path).await;
         sync_dir(output_path).await;
         tx.send(DownloadEvent::Completed {
             task_id: task_id.to_string(),
@@ -2104,6 +2157,14 @@ impl Downloader {
                 )
             }
         };
+        let remote = if resumed {
+            load_remote_identity(output_path).await
+        } else {
+            // Tidak ada byte lama yang dipakai, jadi identitas lama tidak
+            // berlaku untuk unduhan ini.
+            remove_remote_identity(output_path).await;
+            None
+        };
         let coordinator = Arc::new(Mutex::new(coordinator));
         let layout_lock = Arc::new(Mutex::new(()));
         // Token anak: pembatalan user pada `cancel` otomatis membatalkan semua
@@ -2129,6 +2190,7 @@ impl Downloader {
             offset_file: Arc::clone(&offset_file),
             persist_epoch: Instant::now(),
             last_persist_ms: Arc::new(AtomicU64::new(0)),
+            remote: Arc::new(Mutex::new(remote)),
         };
         if resumed {
             emit_bucket_progress(&shared, true).await;
@@ -2830,6 +2892,242 @@ async fn load_pwrite_layout(output_path: &Path, total_size: u64) -> Option<Vec<S
     parsed
 }
 
+// ═══════════════════════════════════════════
+//  IDENTITAS BERKAS DI SERVER (RESUME AMAN)
+// ═══════════════════════════════════════════
+
+/// Berapa kali satu unduhan boleh diulang dari nol karena berkasnya berubah.
+/// Percobaan terakhir memakai satu koneksi.
+const MAX_REMOTE_RESTARTS: u32 = 2;
+
+/// Header sidecar identitas (`<nama>.dlm-remote`).
+const REMOTE_IDENTITY_HEADER: &str = "dlm-remote-v1";
+
+/// Panjang maksimum `ETag`/`Last-Modified` yang disimpan, dalam byte.
+const MAX_VALIDATOR_LEN: usize = 1024;
+
+/// `Last-Modified` yang lebih baru dari ini terhadap `Date` tidak dipercaya
+/// (RFC 9110 §8.8.2.2): server yang membuat jawabannya saat itu juga mengisi
+/// "sekarang", sehingga nilainya berganti di setiap request.
+const LAST_MODIFIED_SETTLE_SECS: i64 = 60;
+
+/// Versi berkas di server, sejauh yang disebut header jawabannya.
+///
+/// Disimpan di sebelah part file supaya resume bisa membedakan "lanjutan berkas
+/// yang sama" dari "berkas lain di URL yang sama". Tanpa ini berkas yang
+/// diperbarui dengan ukuran sama tersambung ke byte versi lama tanpa satu pun
+/// pemeriksaan yang gagal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RemoteIdentity {
+    total: Option<u64>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl RemoteIdentity {
+    fn from_response(resp: &reqwest::Response) -> Self {
+        let header = |name: &str| {
+            let value = resp.headers().get(name)?.to_str().ok()?.trim();
+            let usable = !value.is_empty() && value.len() <= MAX_VALIDATOR_LEN;
+            usable.then(|| value.to_string())
+        };
+        let total = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            content_range_total(resp)
+        } else {
+            resp.content_length()
+        };
+        let date = header("date");
+        RemoteIdentity {
+            total,
+            etag: header("etag"),
+            last_modified: header("last-modified")
+                .filter(|value| last_modified_is_settled(value, date.as_deref())),
+        }
+    }
+
+    /// Tolak kalau jawaban ini jelas berasal dari versi berkas yang berbeda.
+    ///
+    /// `saved` kosong untuk part file dari DLM lama; hanya ukurannya yang bisa
+    /// diperiksa, dan `expected_size` 0 berarti ukurannya memang tidak diketahui.
+    fn check(&self, saved: Option<&Self>, expected_size: u64) -> Result<()> {
+        if let Some(size) = self.total {
+            let known = match expected_size {
+                0 => saved.and_then(|saved| saved.total),
+                _ => Some(expected_size),
+            };
+            if known.is_some_and(|known| known != size) {
+                return Err(RemoteChanged::resized(size));
+            }
+        }
+        if saved.is_some_and(|saved| saved.is_other_version(self)) {
+            return Err(anyhow::Error::new(RemoteChanged { new_size: None }));
+        }
+        Ok(())
+    }
+
+    /// Bandingkan validatornya. Tanpa validator di kedua sisi jawabannya
+    /// `false`: tidak ada bukti berubah, dan menolak di situ akan mematikan
+    /// resume untuk semua server yang tidak mengirim header ini.
+    ///
+    /// `Last-Modified` yang sama mengalahkan `ETag` yang berbeda. CDN dengan
+    /// banyak server sering menghitung `ETag` per mesin untuk berkas yang sama.
+    fn is_other_version(&self, current: &Self) -> bool {
+        let same_etag = match (&self.etag, &current.etag) {
+            (Some(old), Some(new)) => {
+                Some(old.trim_start_matches("W/") == new.trim_start_matches("W/"))
+            }
+            _ => None,
+        };
+        if same_etag == Some(true) {
+            return false;
+        }
+        match (&self.last_modified, &current.last_modified) {
+            (Some(old), Some(new)) => old != new,
+            _ => same_etag == Some(false),
+        }
+    }
+
+    fn serialize(&self) -> String {
+        let mut out = format!("{REMOTE_IDENTITY_HEADER}\n");
+        if let Some(total) = self.total {
+            out.push_str(&format!("total={total}\n"));
+        }
+        if let Some(etag) = &self.etag {
+            out.push_str(&format!("etag={etag}\n"));
+        }
+        if let Some(value) = &self.last_modified {
+            out.push_str(&format!("last-modified={value}\n"));
+        }
+        out
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != REMOTE_IDENTITY_HEADER {
+            return None;
+        }
+        let mut identity = RemoteIdentity::default();
+        for line in lines {
+            match line.split_once('=')? {
+                ("total", value) => identity.total = Some(value.parse().ok()?),
+                ("etag", value) => identity.etag = Some(value.to_string()),
+                ("last-modified", value) => identity.last_modified = Some(value.to_string()),
+                _ => return None,
+            }
+        }
+        Some(identity)
+    }
+}
+
+/// Apakah `Last-Modified` cukup lama untuk dipakai sebagai penanda versi?
+fn last_modified_is_settled(value: &str, date: Option<&str>) -> bool {
+    let Ok(modified) = chrono::DateTime::parse_from_rfc2822(value) else {
+        return false;
+    };
+    let Some(date) = date.and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok()) else {
+        return true;
+    };
+    date.signed_duration_since(modified).num_seconds() >= LAST_MODIFIED_SETTLE_SECS
+}
+
+/// Berkas di server bukan lagi versi yang sedang diunduh.
+///
+/// Sengaja bukan `TransientError`: mengulang request yang sama akan membandingkan
+/// hal yang sama dan gagal lagi. `Downloader::download` yang memutuskan apakah
+/// unduhannya diulang dari nol.
+#[derive(Debug)]
+struct RemoteChanged {
+    /// Ukuran barunya, kalau ukurannya yang berubah.
+    new_size: Option<u64>,
+}
+
+impl RemoteChanged {
+    fn resized(size: u64) -> anyhow::Error {
+        anyhow::Error::new(RemoteChanged {
+            new_size: Some(size),
+        })
+    }
+}
+
+impl std::fmt::Display for RemoteChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.new_size {
+            Some(size) => write!(
+                f,
+                "berkas di server berubah (kini {size} byte); tekan [r] untuk mengunduh ulang"
+            ),
+            None => f.write_str("berkas di server berubah sejak unduhan dimulai"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteChanged {}
+
+fn remote_changed_of(err: &anyhow::Error) -> Option<&RemoteChanged> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<RemoteChanged>())
+}
+
+/// Path sidecar identitas berkas server (`<nama>.dlm-remote`).
+pub fn remote_identity_path(output_path: &Path) -> PathBuf {
+    let mut s = output_path.as_os_str().to_os_string();
+    s.push(".dlm-remote");
+    PathBuf::from(s)
+}
+
+fn remote_identity_tmp_path(output_path: &Path) -> PathBuf {
+    let mut s = remote_identity_path(output_path).into_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+async fn load_remote_identity(output_path: &Path) -> Option<RemoteIdentity> {
+    let text = tokio::fs::read_to_string(remote_identity_path(output_path))
+        .await
+        .ok()?;
+    RemoteIdentity::parse(&text)
+}
+
+/// Kegagalan menyimpan tidak menghentikan unduhan: akibatnya hanya resume
+/// berikutnya kehilangan pemeriksaan ini, sama seperti part file dari DLM lama.
+async fn save_remote_identity(output_path: &Path, identity: &RemoteIdentity) {
+    let tmp = remote_identity_tmp_path(output_path);
+    let saved = match tokio::fs::write(&tmp, identity.serialize()).await {
+        Ok(()) => tokio::fs::rename(&tmp, remote_identity_path(output_path)).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = saved {
+        crate::diag::log(format!("⚠ Gagal menyimpan identitas berkas server: {err}"));
+        // Identitas versi sebelumnya tidak boleh tertinggal untuk byte yang baru.
+        remove_remote_identity(output_path).await;
+    }
+}
+
+async fn remove_remote_identity(output_path: &Path) {
+    let _ = tokio::fs::remove_file(remote_identity_path(output_path)).await;
+    let _ = tokio::fs::remove_file(remote_identity_tmp_path(output_path)).await;
+}
+
+/// Buang semua sisa unduhan berkas (bukan segmen stream) supaya percobaan
+/// berikutnya benar-benar mulai dari nol.
+///
+/// `.part.N` ikut disapu: sisa format lama yang tertinggal akan dimigrasikan
+/// kembali ke `.dlm-part` dan mengembalikan byte versi lama.
+async fn discard_partial(output_path: &Path) {
+    for path in [
+        unified_part_path(output_path),
+        unified_part_migrate_path(output_path),
+        chunk_layout_path(output_path),
+        chunk_layout_tmp_path(output_path),
+    ] {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    for index in 0..MAX_DYNAMIC_SEGMENTS {
+        let _ = tokio::fs::remove_file(part_file_path(output_path, index)).await;
+    }
+    remove_remote_identity(output_path).await;
+}
+
 async fn persist_layout(shared: &ChunkShared, force: bool) {
     if !force {
         let last_ms = shared.last_persist_ms.load(Ordering::Relaxed);
@@ -2959,6 +3257,7 @@ async fn finalize_pwrite_file(
     tokio::fs::remove_file(chunk_layout_tmp_path(output_path))
         .await
         .ok();
+    remove_remote_identity(output_path).await;
     Ok(())
 }
 
@@ -3374,6 +3673,9 @@ struct ChunkShared {
     offset_file: Arc<std::fs::File>,
     persist_epoch: Instant,
     last_persist_ms: Arc<AtomicU64>,
+    /// Versi berkas server yang byte-nya sedang dikumpulkan. `None` sampai
+    /// jawaban pertama datang; sesudah itu semua chunk harus cocok dengannya.
+    remote: Arc<Mutex<Option<RemoteIdentity>>>,
 }
 
 /// Unduh satu chunk sampai utuh dengan penulisan offset langsung (`pwrite`)
@@ -3592,6 +3894,12 @@ async fn download_one_chunk_attempt(
                 retry_after_header(&resp),
             ));
         }
+        // Berkas menyusut: range yang diminta sudah di luar ujungnya.
+        if let Some(size) = unsatisfied_content_range_total(&resp) {
+            if size != shared.total_size {
+                return Err(RemoteChanged::resized(size));
+            }
+        }
         anyhow::bail!("Chunk {part_id} expected HTTP 206, got {status}");
     }
 
@@ -3602,6 +3910,18 @@ async fn download_one_chunk_attempt(
             anyhow::bail!(
                 "Chunk {part_id} server mengirim range mulai byte {resp_start}, diminta {actual_start}"
             );
+        }
+    }
+
+    // Sama pentingnya dengan range yang benar: byte dari versi berkas yang
+    // berbeda tidak boleh bercampur dalam satu `.dlm-part`.
+    {
+        let current = RemoteIdentity::from_response(&resp);
+        let mut known = shared.remote.lock().await;
+        current.check(known.as_ref(), shared.total_size)?;
+        if known.is_none() {
+            save_remote_identity(&shared.output_path, &current).await;
+            *known = Some(current);
         }
     }
 
@@ -7889,5 +8209,320 @@ s0.ts
         assert_eq!(saved[0].flushed, 0);
         assert_eq!(saved[1].flushed, 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Resume hanya ke versi berkas yang sama ──
+
+    /// Isi dan identitas satu versi berkas di server uji.
+    #[derive(Clone)]
+    struct Version {
+        body: Vec<u8>,
+        /// Header identitas mentah, tiap baris diakhiri CRLF.
+        validators: &'static str,
+    }
+
+    const OLD_FILE: &str = "ETag: \"v1\"\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n";
+    const NEW_FILE: &str = "ETag: \"v2\"\r\nLast-Modified: Thu, 02 Jan 2025 00:00:00 GMT\r\n";
+
+    /// Server ber-Range yang juga menerima `bytes=N-`. Mengembalikan URL dan
+    /// daftar header `Range` yang diterimanya.
+    async fn serve_version(
+        version: Version,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/data.bin", listener.local_addr().unwrap());
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&ranges);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let version = version.clone();
+                let seen = std::sync::Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let range = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_string())
+                    });
+                    seen.lock()
+                        .unwrap()
+                        .push(range.clone().unwrap_or_else(|| "-".into()));
+                    let len = version.body.len();
+                    let (status, span) = match range {
+                        None => ("200 OK", 0..len),
+                        Some(range) => {
+                            let (start, end) = range[6..].split_once('-').unwrap();
+                            let start: usize = start.parse().unwrap();
+                            let end = end.parse::<usize>().map_or(len, |end| (end + 1).min(len));
+                            if start >= len {
+                                let head = format!(
+                                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                                     Content-Range: bytes */{len}\r\n\
+                                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = socket.write_all(head.as_bytes()).await;
+                                return;
+                            }
+                            ("206 Partial Content", start..end)
+                        }
+                    };
+                    let mut head = format!("HTTP/1.1 {status}\r\n{}", version.validators);
+                    if status.starts_with("206") {
+                        head.push_str(&format!(
+                            "Content-Range: bytes {}-{}/{len}\r\n",
+                            span.start,
+                            span.end - 1
+                        ));
+                    }
+                    head.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        span.len()
+                    ));
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&version.body[span]).await;
+                });
+            }
+        });
+        (url, ranges)
+    }
+
+    fn versioned_info(url: &str, total_size: usize) -> FileInfo {
+        FileInfo {
+            url: url.to_string(),
+            filename: "data.bin".into(),
+            filename_from_content_disposition: false,
+            filename_from_url_query: false,
+            total_size: total_size as u64,
+            accept_ranges: true,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            manifest: None,
+        }
+    }
+
+    const OLD_SIDECAR: &str = "dlm-remote-v1\netag=\"v1\"\n\
+         last-modified=Wed, 01 Jan 2025 00:00:00 GMT\n";
+
+    /// Separuh pertama berkas lama lewat jalur satu koneksi.
+    fn leave_single_partial(output: &std::path::Path, old: &[u8], sidecar: Option<&str>) {
+        std::fs::write(super::part_file_path(output, 0), &old[..old.len() / 2]).unwrap();
+        if let Some(sidecar) = sidecar {
+            std::fs::write(super::remote_identity_path(output), sidecar).unwrap();
+        }
+    }
+
+    /// Separuh pertama berkas lama lewat jalur multi-chunk.
+    fn leave_chunked_partial(output: &std::path::Path, old: &[u8]) {
+        let half = old.len() / 2;
+        let mut part = vec![0u8; old.len()];
+        part[..half].copy_from_slice(&old[..half]);
+        std::fs::write(super::unified_part_path(output), part).unwrap();
+        let saved = [
+            super::SavedSegment {
+                part_id: 0,
+                start: 0,
+                end: half as u64 - 1,
+                flushed: half as u64,
+            },
+            super::SavedSegment {
+                part_id: 1,
+                start: half as u64,
+                end: old.len() as u64 - 1,
+                flushed: 0,
+            },
+        ];
+        std::fs::write(
+            super::chunk_layout_path(output),
+            super::serialize_pwrite_layout(old.len() as u64, &saved),
+        )
+        .unwrap();
+        std::fs::write(super::remote_identity_path(output), OLD_SIDECAR).unwrap();
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    const SMALL: usize = 100_000;
+    const LARGE: usize = 1_000_000;
+
+    #[tokio::test]
+    async fn single_resume_restarts_when_a_same_size_file_was_replaced() {
+        let (url, _) = serve_version(Version {
+            body: vec![b'B'; SMALL],
+            validators: NEW_FILE,
+        })
+        .await;
+        let dir = work_dir_for_test("ganti-single");
+        leave_single_partial(&dir.join("data.bin"), &[b'A'; SMALL], Some(OLD_SIDECAR));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (result, _) = run_download(&versioned_info(&url, SMALL), &dir, cancel).await;
+
+        result.expect("berkas yang diganti harus diunduh ulang");
+        let bytes = std::fs::read(dir.join("data.bin")).unwrap();
+        assert!(bytes == vec![b'B'; SMALL], "isi lama dan baru tercampur");
+        assert_eq!(files_in(&dir), ["data.bin"], "sidecar harus dibersihkan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chunked_resume_restarts_when_a_same_size_file_was_replaced() {
+        let (url, _) = serve_version(Version {
+            body: vec![b'B'; LARGE],
+            validators: NEW_FILE,
+        })
+        .await;
+        let dir = work_dir_for_test("ganti-chunk");
+        leave_chunked_partial(&dir.join("data.bin"), &vec![b'A'; LARGE]);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let info = versioned_info(&url, LARGE);
+        let (result, _) = run_download_window(&info, &dir, cancel, 4).await;
+
+        result.expect("berkas yang diganti harus diunduh ulang");
+        let bytes = std::fs::read(dir.join("data.bin")).unwrap();
+        assert!(bytes == vec![b'B'; LARGE], "isi lama dan baru tercampur");
+        assert_eq!(files_in(&dir), ["data.bin"], "sidecar harus dibersihkan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_file_still_resumes_from_the_saved_offset() {
+        let body: Vec<u8> = (0..SMALL).map(|i| (i % 251) as u8).collect();
+        // Sidecar `None` = part file peninggalan DLM lama, yang belum punya
+        // identitas. Keduanya harus tetap menyambung, bukan mulai dari nol.
+        for sidecar in [Some(OLD_SIDECAR), None] {
+            let (url, ranges) = serve_version(Version {
+                body: body.clone(),
+                validators: OLD_FILE,
+            })
+            .await;
+            let dir = work_dir_for_test("lanjut-single");
+            leave_single_partial(&dir.join("data.bin"), &body, sidecar);
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let (result, _) = run_download(&versioned_info(&url, SMALL), &dir, cancel).await;
+
+            result.expect("resume harus berhasil");
+            assert!(std::fs::read(dir.join("data.bin")).unwrap() == body);
+            assert_eq!(*ranges.lock().unwrap(), ["bytes=50000-"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_file_still_resumes_its_chunks() {
+        let body: Vec<u8> = (0..LARGE).map(|i| (i % 251) as u8).collect();
+        let (url, ranges) = serve_version(Version {
+            body: body.clone(),
+            validators: OLD_FILE,
+        })
+        .await;
+        let dir = work_dir_for_test("lanjut-chunk");
+        leave_chunked_partial(&dir.join("data.bin"), &body);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let info = versioned_info(&url, LARGE);
+        let (result, _) = run_download_window(&info, &dir, cancel, 2).await;
+
+        result.expect("resume harus berhasil");
+        assert!(std::fs::read(dir.join("data.bin")).unwrap() == body);
+        assert!(
+            !ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("bytes=0-")),
+            "separuh yang sudah ada tidak boleh diunduh ulang"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_resized_file_fails_with_a_reason_and_leaves_no_stale_bytes() {
+        for (old_size, new_size) in [
+            (SMALL, SMALL + 500),
+            (LARGE, LARGE + 500),
+            // Menyusut sampai range yang diminta sudah di luar berkasnya.
+            (LARGE, LARGE / 4),
+        ] {
+            let (url, _) = serve_version(Version {
+                body: vec![b'B'; new_size],
+                validators: NEW_FILE,
+            })
+            .await;
+            let dir = work_dir_for_test("ukuran-berubah");
+            let output = dir.join("data.bin");
+            if old_size == SMALL {
+                leave_single_partial(&output, &vec![b'A'; old_size], Some(OLD_SIDECAR));
+            } else {
+                leave_chunked_partial(&output, &vec![b'A'; old_size]);
+            }
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let info = versioned_info(&url, old_size);
+            let (result, _) = run_download_window(&info, &dir, cancel, 2).await;
+
+            let error = result.expect_err("ukuran lama tidak berlaku lagi");
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("kini {new_size} byte")), "{message}");
+            assert!(!is_transient_error(&error), "mengulang tidak akan menolong");
+            assert!(files_in(&dir).is_empty(), "sisa: {:?}", files_in(&dir));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn remote_identity_only_reports_a_change_with_evidence() {
+        let identity = |etag: Option<&str>, modified: Option<&str>| super::RemoteIdentity {
+            total: None,
+            etag: etag.map(str::to_string),
+            last_modified: modified.map(str::to_string),
+        };
+        let base = identity(Some("\"a\""), Some("Senin"));
+        assert!(!base.is_other_version(&base));
+        assert!(base.is_other_version(&identity(Some("\"b\""), Some("Selasa"))));
+        // Mirror CDN: ETag dihitung per mesin, tanggal berkasnya sama.
+        assert!(!base.is_other_version(&identity(Some("\"b\""), Some("Senin"))));
+        // Berkas disalin ulang tanpa berubah isi: ETag yang menentukan.
+        assert!(!base.is_other_version(&identity(Some("W/\"a\""), Some("Selasa"))));
+        assert!(base.is_other_version(&identity(None, Some("Selasa"))));
+        assert!(base.is_other_version(&identity(Some("\"b\""), None)));
+        // Tidak ada yang bisa dibandingkan: bukan bukti perubahan.
+        assert!(!base.is_other_version(&identity(None, None)));
+        assert!(!identity(None, None).is_other_version(&base));
+    }
+
+    #[test]
+    fn remote_identity_survives_the_sidecar_round_trip() {
+        let identity = super::RemoteIdentity {
+            total: Some(42),
+            etag: Some("\"a=b\"".into()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        let text = identity.serialize();
+        assert_eq!(super::RemoteIdentity::parse(&text), Some(identity));
+        assert_eq!(super::RemoteIdentity::parse(""), None);
+        assert_eq!(super::RemoteIdentity::parse("format-lain\ntotal=1\n"), None);
+    }
+
+    #[test]
+    fn a_last_modified_generated_per_request_is_not_a_version() {
+        let now = "Wed, 01 Jan 2025 00:00:10 GMT";
+        assert!(!super::last_modified_is_settled(now, Some(now)));
+        assert!(!super::last_modified_is_settled("kemarin", Some(now)));
+        let earlier = "Tue, 31 Dec 2024 00:00:00 GMT";
+        assert!(super::last_modified_is_settled(earlier, Some(now)));
+        assert!(super::last_modified_is_settled(earlier, None));
     }
 }

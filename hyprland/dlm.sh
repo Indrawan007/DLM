@@ -15,8 +15,19 @@ launch_fallback() {
     "$TERMINAL" --class "$WIN_CLASS" -e dlm &
 }
 
+window_exists() {
+    hyprctl -j clients 2>/dev/null | grep -q "\"class\": *\"$WIN_CLASS\""
+}
+
 if ! command -v hyprctl >/dev/null 2>&1; then
     launch_fallback
+    exit 0
+fi
+
+# DLM hanya boleh berjalan satu kali (kunci ~/.config/dlm/dlm.lock), jadi tombol
+# yang ditekan lagi membawa window yang sudah ada ke depan.
+if window_exists; then
+    hyprctl dispatch focuswindow "class:^($WIN_CLASS)\$" >/dev/null 2>&1
     exit 0
 fi
 
@@ -28,9 +39,12 @@ if [ $rc -ne 0 ] || printf '%s' "$out" | grep -qi 'unknown\|invalid\|error'; the
     exit 0
 fi
 
-# Dispatch diterima Hyprland. Kalau 1 detik kemudian window-nya belum ada,
-# jalankan fallback.
-sleep 1
-if ! hyprctl -j clients 2>/dev/null | grep -q "\"class\": *\"$WIN_CLASS\""; then
-    launch_fallback
-fi
+# Dispatch diterima Hyprland. Terminal bisa butuh beberapa detik saat sistem
+# sibuk; fallback baru dijalankan kalau window-nya tetap belum ada.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    if window_exists; then
+        exit 0
+    fi
+done
+launch_fallback

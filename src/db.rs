@@ -109,7 +109,7 @@ impl Database {
         Ok(Self { conn })
     }
 
-    fn db_path() -> Result<PathBuf> {
+    pub(crate) fn db_path() -> Result<PathBuf> {
         Ok(dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("dlm")
