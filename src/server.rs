@@ -106,7 +106,13 @@ pub enum ParsedLine {
 /// user lain bisa bikin symlink `/tmp/dlm.sock → /victim/file` atau spoof socket.
 /// Sekarang fallback ke `~/.cache/dlm.sock` (0700) yang aman.
 pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("DLM_SOCKET_PATH") {
+    socket_path_with(std::env::var_os("DLM_SOCKET_PATH").as_deref())
+}
+
+/// Path socket dengan override eksplisit — supaya test bisa memilih path
+/// tanpa mengubah environment proses.
+fn socket_path_with(override_path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(path) = override_path {
         return PathBuf::from(path);
     }
     if let Some(dir) = dirs::runtime_dir() {
@@ -417,25 +423,19 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_socket, parse_request, serve_on, socket_is_alive, socket_path, Incoming, ParsedLine,
-        Request, MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
+        bind_socket, parse_request, serve_on, socket_is_alive, Incoming, ParsedLine, Request,
+        MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
     // meneruskannya.
-    use crate::download::{Cookie, FilenameHint, MAX_COOKIE_LEN, MAX_HINT_LEN};
+    use crate::download::{Cookie, FilenameHint};
+    use crate::filename::MAX_HINT_LEN;
+    use crate::headers::MAX_COOKIE_LEN;
     use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
     use tokio::sync::mpsc;
-
-    /// Test berjalan paralel dan `socket_path()` membaca env, jadi akses ke
-    /// env dikunci agar tidak saling menimpa.
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     fn request(url: &str) -> ParsedLine {
         ParsedLine::Valid(Request {
@@ -795,10 +795,10 @@ mod tests {
 
     #[test]
     fn socket_path_honours_env_override() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DLM_SOCKET_PATH", "/tmp/dlm-socket-path-test.sock");
-        let got = socket_path();
-        std::env::remove_var("DLM_SOCKET_PATH");
+        // Lewat helper dengan override eksplisit: environment proses tidak
+        // diubah sama sekali, jadi test ini aman sejajar dengan test lain.
+        let got =
+            super::socket_path_with(Some(std::ffi::OsStr::new("/tmp/dlm-socket-path-test.sock")));
         assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
     }
 

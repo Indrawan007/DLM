@@ -5,6 +5,8 @@ mod config;
 mod db;
 mod diag;
 mod download;
+mod filename;
+mod headers;
 mod instance;
 mod notify;
 mod perms;
@@ -30,10 +32,7 @@ async fn main() -> Result<()> {
     // `dlm --version` / `dlm -V` mencetak versi lalu keluar tanpa menyentuh
     // terminal (tanpa raw mode / alternate screen), jadi aman dipanggil dari
     // script atau `dlm --version | head -1`.
-    if std::env::args()
-        .skip(1)
-        .any(|a| matches!(a.as_str(), "--version" | "-V"))
-    {
+    if contains_version_flag(std::env::args().skip(1)) {
         println!("dlm {}", VERSION);
         return Ok(());
     }
@@ -47,14 +46,48 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(dir)?;
         perms::restrict_or_log(dir);
     }
-    let Some(_instance) = instance::InstanceLock::acquire(&lock_path).await else {
+    let Some(instance) = instance::InstanceLock::acquire(&lock_path).await else {
         eprintln!("DLM sudah berjalan di sesi ini. Pakai jendela yang sudah terbuka,");
         eprintln!("atau keluar dari sana dulu dengan [q].");
         std::process::exit(1);
     };
+    if instance.is_degraded() {
+        eprintln!("⚠ Kunci instance tidak bisa dipakai di filesystem ini — DLM lain");
+        eprintln!("  mungkin tetap bisa berjalan bersamaan. Lihat log [l].");
+    }
 
     screen::install_panic_hook();
     let mut app = app::App::new()?;
     app.run().await?;
     Ok(())
+}
+
+/// `true` kalau salah satu argumen (di luar nama program) adalah flag versi.
+///
+/// Dipisah sebagai fungsi supaya bisa dites tanpa menyentuh `env` proses.
+fn contains_version_flag(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_version_flag;
+
+    fn argv<'a>(items: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        items.iter().map(|item| item.to_string())
+    }
+
+    #[test]
+    fn version_flag_is_found_in_any_position() {
+        assert!(contains_version_flag(argv(&["--version"])));
+        assert!(contains_version_flag(argv(&["-V"])));
+        assert!(contains_version_flag(argv(&["--lain", "-V"])));
+    }
+
+    #[test]
+    fn other_arguments_are_not_version_flags() {
+        assert!(!contains_version_flag(argv(&[])));
+        assert!(!contains_version_flag(argv(&["--versi"])));
+        assert!(!contains_version_flag(argv(&["-v"])));
+    }
 }

@@ -10,6 +10,16 @@
 WIN_CLASS="dlm"
 WIN_RULES="[workspace special:dlm float;size 900 550;center]"
 TERMINAL="${DLM_TERMINAL:-kitty}"
+# DLM_TERMINAL harus satu nama binary atau path-nya, tanpa argumen/spasi:
+# jalur hyprctl mengirimnya sebagai bagian dari satu string perintah
+# compositor, sedangkan fallback mengutipnya sebagai satu binary — nilai
+# berargumen akan berperilaku berbeda (dan membingungkan) di kedua jalur.
+case "$TERMINAL" in
+    ""|*[!A-Za-z0-9_./-]*)
+        echo "DLM: DLM_TERMINAL tidak valid ('$TERMINAL'), memakai kitty" >&2
+        TERMINAL="kitty"
+        ;;
+esac
 # foot menamai opsinya lain dan langsung keluar kalau diberi `--class`.
 case "${TERMINAL##*/}" in
     foot|footclient) CLASS_FLAG="--app-id" ;;

@@ -2,6 +2,11 @@
 
 Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
+Platform yang didukung adalah **Linux** (binary memakai Unix socket, `flock`,
+dan — secara opsional — Wayland/Hyprland). Toolchain Rust minimum adalah
+**1.89** (field `rust-version` di `Cargo.toml`; job CI `msrv` membuktikan
+toolchain itu masih bisa mengompilasi seluruh target).
+
 - Multi-connection per file (HTTP `Range`) dengan **segmentasi dinamis (work stealing)** dan **penulisan offset langsung (`pwrite`)** ke satu berkas sementara `<nama>.dlm-part` tanpa fase salin/merge 2×; otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.
 - Resume setelah pause/restart lewat sidecar `<nama>.dlm-chunks` (`dlm-pwrite-v1`), termasuk migrasi otomatis satu kali dari berkas `.part.N` lama (v0.21.0 ke bawah). Unduhan yang sedang aktif saat aplikasi tertutup dilanjutkan otomatis; yang sengaja di-pause tetap paused. Kalau berkas di server sudah berganti (`ETag`/`Last-Modified` atau ukurannya berbeda), byte lama dibuang alih-alih disambung.
 - Retry otomatis dengan backoff untuk kegagalan sementara (koneksi putus di tengah jalan, `429`/`5xx`) — melanjutkan dari offset terakhir yang aman ditulis, bukan dari nol.
@@ -230,6 +235,24 @@ Setelah itu load ekstensinya:
 
 - **Chrome/Chromium/Brave/Edge**: `chrome://extensions` → Developer mode → *Load unpacked* → pilih `browser/extension`.
 - **Firefox**: `about:debugging` → *Load Temporary Add-on* → pilih `browser/extension/manifest.firefox.json`.
+
+### Izin ekstensi
+
+Manifest meminta izin yang luas karena memang itu syarat takeover ala IDM, dan
+ekstensinya di-load *unpacked* dari repo dengan `key` tetap di `manifest.json`
+(ID ekstensi stabil; tidak ada alur update senyap dari store). Justifikasinya
+per izin:
+
+| Izin | Untuk apa |
+| --- | --- |
+| `downloads` | Menahan (`pause`/`cancel`/`resume`) unduhan browser yang diambil alih |
+| `cookies` | Membaca cookie milik URL itu sendiri (termasuk `HttpOnly`) untuk dikirim ke DLM — hanya di memori, tidak pernah ke disk |
+| `webRequest` | Mengamati respons untuk mendeteksi stream HLS/DASH (murni observasional; tidak pernah memblokir halaman) |
+| `storage` | Sakelar takeover (`storage.local`) + daftar stream sesi (`storage.session`, yang tidak menyentuh disk) |
+| `nativeMessaging` | Satu-satunya jalan ke `dlm-host.py` |
+| `contextMenus` | Menu klik kanan *Download with DLM* |
+| `notifications` | Menyatakan hasil pengiriman dari klik kanan/panel |
+| host `<all_urls>` | Content script overlay + pengambilan cookie untuk URL apa pun yang user unduh |
 
 Cara pakai:
 
@@ -497,6 +520,13 @@ biasa, lalu disambung jadi satu berkas.
   supaya tetap terbaca setelah restart. Menyimpan playlist sebagai berkas video
   — yang terlihat seperti unduhan berhasil tapi tidak bisa diputar — sengaja
   tidak pernah dilakukan.
+- **Integritas diverifikasi dari ukuran, bukan isi.** Selesai-tidaknya unduhan
+  dibuktikan oleh jumlah byte yang cocok dengan klaim server (dan, untuk resume,
+  validator `ETag`/`Last-Modified` di sidecar `.dlm-remote`). DLM tidak memeriksa
+  checksum isi: server yang mengirim byte salah dengan panjang benar akan
+  menghasilkan berkas yang tampak selesai tetapi korup. Itu batas yang disadari
+  — tidak ada checksum standar yang bisa dipegang semua server — dan dinyatakan
+  di sini supaya tidak disalahartikan sebagai jaminan isi.
 - **Cookie dan Referer ikut ke segmen, dengan pengikat origin.** URL segmen
   dikendalikan server dan bisa berbelok ke host lain, jadi cookie hanya dikirim
   ke origin asalnya (`Cookie::applies_to`) — sama seperti unduhan berkas.

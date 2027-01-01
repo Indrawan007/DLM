@@ -1,0 +1,31 @@
+name: Audit
+
+# Kerentanan dependensi tidak berubah mengikuti push: advisory baru di
+# RustSec bisa menyangkut versi yang sudah terkunci di Cargo.lock berbulan-
+# bulan. Karena itu pemeriksaan ini terjadwal mingguan, bukan per-commit —
+# kegagalannya adalah sinyal "perbarui dependensi ini", bukan penolakan
+# atas perubahan yang sedang di-review. Dependabot (.github/dependabot.yml)
+# membuka PR pembaruan untuk cargo dan github-actions.
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Senin 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo audit (kerentanan dependensi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-audit
+
+      - name: Periksa Cargo.lock terhadap RustSec Advisory Database
+        run: cargo audit

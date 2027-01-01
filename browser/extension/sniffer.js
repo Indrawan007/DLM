@@ -533,6 +533,13 @@ const DlmSniffer = (function () {
     // Baca body sampai batas byte, bukan sesudahnya selesai.
     async function readBodyLimited(response, limit) {
         if (!response.body || typeof response.body.getReader !== "function") {
+            // Fallback tanpa reader tidak bisa menegakkan batas SELAMA
+            // membaca, tetapi deklarasi Content-Length tetap bisa menolak
+            // yang jelas-jelas terlalu besar sebelum body ditelan utuh.
+            const declared = Number(responseHeader(response, "content-length"));
+            if (declared > limit) {
+                throw tooLarge(limit);
+            }
             const text = await response.text();
             if (text.length > limit) {
                 throw tooLarge(limit);

@@ -11,6 +11,73 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
 ## [Unreleased]
 
+## [0.23.6] - 2027-01-01
+
+Perbaikan atas temuan audit mendalam 0.23.5; status tiap temuan dirinci di
+`docs/AUDIT.md` bagian "Status tindak lanjut". Tidak ada perubahan format
+config, skema database, argumen CLI, maupun protokol socket.
+
+### Fixed
+
+- **`DLM_TERMINAL` kini divalidasi sebagai satu binary/path.** Nilai yang
+  mengandung spasi atau karakter di luar nama binary ditolak dengan pesan
+  yang jelas dan jatuh ke `kitty`, alih-alih berperilaku berbeda antara
+  jalur `hyprctl dispatch` dan fallback (audit L-02).
+- **Pemasangan native host tidak lagi memakai `sed` untuk substitusi path.**
+  `browser/install.sh` kini menulis manifest lewat Python (yang sudah wajib
+  ada), jadi `$HOME` yang mengandung `|`, `&`, atau `\` tetap menghasilkan
+  JSON yang sah (audit L-03).
+- **Kegagalan kunci instance kini terlihat saat start.** Di filesystem tanpa
+  `flock` DLM tetap berjalan (fail-open seperti sebelumnya), tetapi sekarang
+  diberi peringatan di stderr — bukan hanya satu baris di log `[l]`
+  (audit L-05).
+- **Satu-satunya `unreachable!()` di kode produksi dihapus.** Jalur
+  duplikat di `src/app.rs` kini memakai fallback defensif, sehingga
+  penambahan status baru tidak bisa mengubahnya menjadi panic di TUI
+  (audit L-01).
+- **Batas manifest di jalur fallback sniffer.** Bila `response.body`
+  reader tidak tersedia, deklarasi `Content-Length` kini tetap menolak
+  manifest yang jelas-jelas melewati batas sebelum body ditelan utuh
+  (audit L-07).
+
+### Security
+
+- **Workflow `cargo audit` mingguan + Dependabot** untuk ekosistem cargo
+  dan github-actions, supaya advisory RustSec atas 285 paket terkunci
+  terdeteksi terjadwal — bukan hanya saat seseorang kebetulan membaca
+  advisory (audit M-02).
+- **Izin CI dipersempit ke least-privilege:** default workflow kini
+  `contents: read`; hanya job yang memang menulis — manual `fmt-fix`
+  (push hasil fmt) serta `rust`/`msrv` (posting laporan sebagai komentar
+  commit) — yang menerima `contents: write` terbatas. Seluruh action di-pin ke SHA commit (komentar
+  menunjukkan versinya) agar tag yang dipindah tidak diam-diam mengubah
+  kode yang jalan di CI (audit M-03).
+
+### Changed
+
+- **`download.rs` dipecah secara mekanis** menjadi `filename.rs`
+  (penamaan berkas murni) dan `headers.rs` (Cookie + User-Agent), dengan
+  re-export dari `download.rs` sehingga jalur `crate::download::*` untuk
+  modul lain tidak berubah. Pemecahan `app.rs`/`download.rs` sisanya
+  tetap sebagai pekerjaan bertahap (audit M-01, parsial).
+- **Notifikasi desktop memakai satu thread pekerja + antrean**, bukan
+  thread OS baru per notifikasi (audit L-09).
+- **Fitur `tokio` dipersempit dari `full`** ke subset yang dipakai
+  (`fs`, `io-util`, `macros`, `net`, `process`, `rt-multi-thread`,
+  `sync`, `time`) — permukaan dependensi yang diaudit ikut mengecil
+  (audit L-08).
+- **`rust-version = "1.89"` dideklarasikan** dan dijaga job CI `msrv`
+  (fitur kode sendiri butuh ≥1.88; `notify-rust 4.18.2` dan `uuid 1.28.0`
+  di lockfile menuntut ≥1.89); platform yang didukung dinyatakan
+  eksplisit: Linux (audit M-08).
+- **Test override path socket tidak lagi mengubah environment proses**,
+  lewat helper `socket_path_with`; flag `--version` diekstrak menjadi
+  fungsi murni `contains_version_flag` yang bisa dites (audit L-10, L-11).
+- **Batas integritas dan model ancaman didokumentasikan terang-terangan:**
+  verifikasi unduhan berbasis ukuran (bukan checksum isi), kepercayaan
+  socket kepada proses se-uid, dan justifikasi tiap izin ekstensi
+  (audit M-05, M-07, L-06).
+
 ## [0.23.5] - 2026-12-23
 
 Nomor 0.23.4 dilewati: sudah dipakai di sebuah branch yang tidak dirilis.
