@@ -145,6 +145,9 @@ mod tests {
         std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
         std::fs::write(parent, b"bukan direktori").unwrap();
         let lock = InstanceLock::try_acquire(&path).expect("start tetap diizinkan");
-        assert!(lock.is_degraded(), "tanpa flock, kunci harus terlihat degradasi");
+        assert!(
+            lock.is_degraded(),
+            "tanpa flock, kunci harus terlihat degradasi"
+        );
     }
 }

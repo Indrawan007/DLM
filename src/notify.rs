@@ -79,7 +79,12 @@ pub fn notify_download_error(filename: &str, error: &str) {
 
 pub fn notify_clipboard_url(url: &str) {
     let display = crate::ui::truncate(url, 50);
-    enqueue("🔗 URL Terdeteksi di Clipboard", display, "edit-paste", 3000);
+    enqueue(
+        "🔗 URL Terdeteksi di Clipboard",
+        display,
+        "edit-paste",
+        3000,
+    );
 }
 
 /// URL yang dikirim ekstensi browser.
@@ -89,5 +94,10 @@ pub fn notify_clipboard_url(url: &str) {
 /// Clipboard" padahal user tidak menyalin apa pun.
 pub fn notify_browser_url(url: &str) {
     let display = crate::ui::truncate(url, 50);
-    enqueue("🌐 Diterima dari Browser", display, "network-transmit", 3000);
+    enqueue(
+        "🌐 Diterima dari Browser",
+        display,
+        "network-transmit",
+        3000,
+    );
 }

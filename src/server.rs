@@ -106,7 +106,13 @@ pub enum ParsedLine {
 /// user lain bisa bikin symlink `/tmp/dlm.sock → /victim/file` atau spoof socket.
 /// Sekarang fallback ke `~/.cache/dlm.sock` (0700) yang aman.
 pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("DLM_SOCKET_PATH") {
+    socket_path_with(std::env::var_os("DLM_SOCKET_PATH").as_deref())
+}
+
+/// Path socket dengan override eksplisit — supaya test bisa memilih path
+/// tanpa mengubah environment proses.
+fn socket_path_with(override_path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(path) = override_path {
         return PathBuf::from(path);
     }
     if let Some(dir) = dirs::runtime_dir() {
@@ -417,8 +423,8 @@ fn is_http_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_socket, parse_request, serve_on, socket_is_alive, socket_path, Incoming, ParsedLine,
-        Request, MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
+        bind_socket, parse_request, serve_on, socket_is_alive, Incoming, ParsedLine, Request,
+        MAX_BANDWIDTH_LIMIT, MAX_LINE, MAX_URL,
     };
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
@@ -789,9 +795,8 @@ mod tests {
     fn socket_path_honours_env_override() {
         // Lewat helper dengan override eksplisit: environment proses tidak
         // diubah sama sekali, jadi test ini aman sejajar dengan test lain.
-        let got = super::socket_path_with(Some(std::ffi::OsStr::new(
-            "/tmp/dlm-socket-path-test.sock",
-        )));
+        let got =
+            super::socket_path_with(Some(std::ffi::OsStr::new("/tmp/dlm-socket-path-test.sock")));
         assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
     }
 

@@ -12,11 +12,16 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::aes;
+// Diekspor ulang untuk jalur `crate::download::` yang dipakai modul lain
+// dan test di berkas ini. Nama-nama ini hanya dipakai kode test, jadi
+// clippy -D warnings melaporkannya tak terpakai — bukan bug, memang
+// untuk itulah mereka diekspor ulang.
+#[allow(unused_imports)]
 pub(crate) use crate::filename::{
-    content_disposition_filename, extract_filename, sanitize_filename, FilenameHint,
-    MAX_HINT_LEN,
+    content_disposition_filename, extract_filename, sanitize_filename, FilenameHint, MAX_HINT_LEN,
 };
-pub(crate) use crate::headers::{clean_user_agent, Cookie, MAX_COOKIE_LEN, MAX_USER_AGENT_LEN};
+#[allow(unused_imports)]
+pub(crate) use crate::headers::{clean_user_agent, Cookie, MAX_USER_AGENT_LEN};
 use crate::stream;
 
 // ═══════════════════════════════════════════
