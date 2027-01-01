@@ -4,7 +4,7 @@ Download manager berbasis terminal (TUI) untuk Linux, ditulis dalam Rust.
 
 Platform yang didukung adalah **Linux** (binary memakai Unix socket, `flock`,
 dan — secara opsional — Wayland/Hyprland). Toolchain Rust minimum adalah
-**1.88** (field `rust-version` di `Cargo.toml`; job CI `msrv` membuktikan
+**1.89** (field `rust-version` di `Cargo.toml`; job CI `msrv` membuktikan
 toolchain itu masih bisa mengompilasi seluruh target).
 
 - Multi-connection per file (HTTP `Range`) dengan **segmentasi dinamis (work stealing)** dan **penulisan offset langsung (`pwrite`)** ke satu berkas sementara `<nama>.dlm-part` tanpa fase salin/merge 2×; otomatis turun ke single-stream kalau server tidak mendukung. Dukungan Range dikenali dari header `Accept-Ranges` **atau** dari balasan `206`, jadi CDN yang tidak mengirim header itu tetap dapat multi-koneksi.

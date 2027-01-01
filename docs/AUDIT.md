@@ -483,7 +483,7 @@ dinyatakan "diterima permanen" — dengan catatan jujur di bawah ini.
 | M-05 | Diterima permanen, didokumentasikan | Tabel justifikasi per-izin di README "Izin ekstensi". Izin tidak dipersempit: semuanya syarat fungsional takeover/pengendus, dan distribusi saat ini unpacked dengan `key` tetap |
 | M-06 | Diterima permanen | Keputusan AES tulisan tangan tidak diubah; syaratnya (tes vektor eksternal) sudah ada dan dipertahankan |
 | M-07 | Didokumentasikan | Batas "ukuran, bukan isi" dinyatakan di README + baris tabel ARCHITECTURE §8. Dukungan checksum isi ditunda: tidak ada checksum standar semua server |
-| M-08 | ✅ Diperbaiki | `rust-version = "1.88"` (batas bawah diturunkan dari `as_chunks`) + job CI `msrv` + pernyataan Linux-only di README |
+| M-08 | ✅ Diperbaiki | `rust-version = "1.89"` (fitur `as_chunks` menuntut ≥1.88; dependensi lockfile `notify-rust 4.18.2` & `uuid 1.28.0` menuntut ≥1.89 — dibuktikan job CI `msrv`) + pernyataan Linux-only di README |
 | L-01 | ✅ Diperbaiki | `unreachable!()` → fallback `"sudah selesai"` di `duplicate_reason` |
 | L-02 | ✅ Diperbaiki | Validasi `DLM_TERMINAL` (satu binary/path) di `hyprland/dlm.sh`; `tests/launcher_test.sh` tetap lulus |
 | L-03 | ✅ Diperbaiki | `browser/install.sh` menulis manifest lewat Python (`json.load` → set `path` → dump), diuji dengan HOME tiruan |

@@ -429,7 +429,9 @@ mod tests {
     // Diimpor langsung dari crate, bukan lewat `super`, supaya asal tipenya
     // terlihat: Cookie memang milik lapisan HTTP (download), server hanya
     // meneruskannya.
-    use crate::download::{Cookie, FilenameHint, MAX_COOKIE_LEN, MAX_HINT_LEN};
+    use crate::download::{Cookie, FilenameHint};
+    use crate::filename::MAX_HINT_LEN;
+    use crate::headers::MAX_COOKIE_LEN;
     use std::path::Path;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;

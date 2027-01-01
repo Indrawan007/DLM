@@ -66,8 +66,10 @@ config, skema database, argumen CLI, maupun protokol socket.
   (`fs`, `io-util`, `macros`, `net`, `process`, `rt-multi-thread`,
   `sync`, `time`) — permukaan dependensi yang diaudit ikut mengecil
   (audit L-08).
-- **`rust-version = "1.88"` dideklarasikan** dan dijaga job CI `msrv`;
-  platform yang didukung dinyatakan eksplisit: Linux (audit M-08).
+- **`rust-version = "1.89"` dideklarasikan** dan dijaga job CI `msrv`
+  (fitur kode sendiri butuh ≥1.88; `notify-rust 4.18.2` dan `uuid 1.28.0`
+  di lockfile menuntut ≥1.89); platform yang didukung dinyatakan
+  eksplisit: Linux (audit M-08).
 - **Test override path socket tidak lagi mengubah environment proses**,
   lewat helper `socket_path_with`; flag `--version` diekstrak menjadi
   fungsi murni `contains_version_flag` yang bisa dites (audit L-10, L-11).

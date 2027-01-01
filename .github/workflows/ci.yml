@@ -282,10 +282,12 @@ jobs:
 
   # `rust-version` di Cargo.toml adalah janji: toolchain tertua itu harus
   # bisa mengompilasi target uji juga. Job ini membuktikannya memakai
-  # toolchain 1.88 persis (batas bawah saat ini: `as_chunks` stabil di 1.88),
-  # supaya janji itu tidak basi diam-diam saat dependensi naik versi.
+  # toolchain 1.89 persis — batas bawah fitur kodenya 1.88 (`as_chunks`),
+  # tetapi dependensi di Cargo.lock menuntut ≥1.89 (notify-rust 4.18.2
+  # & uuid 1.28.0), jadi 1.89 yang dijaga supaya janji itu tidak basi
+  # diam-diam saat dependensi naik versi.
   msrv:
-    name: Rust 1.88 (MSRV)
+    name: Rust 1.89 (MSRV)
     runs-on: ubuntu-latest
     # Write HANYA untuk memposting potongan kegagalan MSRV sebagai komentar
     # commit, seperti job rust. Tanpa ini penyebab gagalnya MSRV hanya ada
@@ -297,7 +299,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: "1.88"
+          toolchain: "1.89"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -314,7 +316,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo "### MSRV 1.88 — cargo check --all-targets (gagal)"; echo ""; echo '```text'; tail -120 msrv.txt; echo '```'; } > msrv-report.md
+          { echo "### MSRV 1.89 — cargo check --all-targets (gagal)"; echo ""; echo '```text'; tail -120 msrv.txt; echo '```'; } > msrv-report.md
           gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@msrv-report.md > /dev/null || echo "gagal memposting laporan MSRV"
 
   # Job manual: merapikan format dengan rustfmt sungguhan lalu mengunggah
