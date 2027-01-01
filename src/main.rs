@@ -73,8 +73,8 @@ fn contains_version_flag(mut args: impl Iterator<Item = String>) -> bool {
 mod tests {
     use super::contains_version_flag;
 
-    fn argv(items: &[&str]) -> std::vec::IntoIter<String> {
-        items.iter().map(|item| item.to_string()).collect()
+    fn argv<'a>(items: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        items.iter().map(|item| item.to_string())
     }
 
     #[test]
