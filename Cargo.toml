@@ -1,14 +1,19 @@
 [package]
 name = "dlm"
-version = "0.23.5"
+version = "0.23.6"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "Download manager TUI berbasis Rust dengan antrian, multi-chunk, resume, dan integrasi browser"
 repository = "https://github.com/Indrawan007/DLM"
 readme = "README.md"
 
 [dependencies]
-tokio        = { version = "1", features = ["full"] }
+# Fitur tokio dipersempit dari "full" ke yang benar-benar dipakai (audit
+# L-08): fs (tokio::fs), io-util (Async*Ext/BufReader), macros + rt-multi-thread
+# (#[tokio::main]/#[tokio::test]/select!/join!), net (UnixListener),
+# process (wl-paste), sync (mpsc/oneshot/Mutex/JoinSet), time (sleep/timeout).
+tokio        = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util   = "0.7"
 reqwest      = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 ratatui      = "0.29"

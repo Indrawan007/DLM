@@ -1,4 +1,5 @@
 use notify_rust::Notification;
+use std::sync::{mpsc, OnceLock};
 
 /// Catat gagalnya pengiriman notifikasi ke log diagnostik.
 ///
@@ -14,58 +15,71 @@ fn log_failure(error: impl std::fmt::Display) {
     ));
 }
 
-/// Kirim notifikasi desktop (non-blocking)
-pub fn notify_download_complete(filename: &str, size: &str) {
-    let title = "✅ Download Selesai";
-    let body = format!("{}\nUkuran: {}", filename, size);
+/// Satu notifikasi yang menunggu giliran di thread pekerja.
+struct Payload {
+    title: String,
+    body: String,
+    icon: &'static str,
+    timeout_ms: i32,
+}
 
-    // Spawn di thread terpisah agar tidak block TUI
-    let title = title.to_string();
-    std::thread::spawn(move || {
-        if let Err(error) = Notification::new()
-            .summary(&title)
-            .body(&body)
-            .icon("download")
-            .timeout(5000)
-            .show()
-        {
-            log_failure(&error);
-        }
+/// Pengirim antrean notifikasi, dibuat malas tepat sekali seumur proses.
+///
+/// Versi lama melempar thread OS baru di setiap notifikasi. Jumlahnya
+/// memang kecil secara praktik (notifikasi lahir dari penyelesaian task,
+/// dan URL clipboard ter-dedup), tetapi pola tak terbatas itu diganti satu
+/// thread pekerja + channel antrean `std::sync::mpsc` — pola aktor yang
+/// sama dengan modul lain (audit L-09). Pengiriman dari thread TUI tetap
+/// non-blocking: `send` ke antrean in-memory tidak menunggu daemon
+/// notifikasi sama sekali.
+fn sender() -> mpsc::Sender<Payload> {
+    static SENDER: OnceLock<mpsc::Sender<Payload>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Payload>();
+            std::thread::spawn(move || {
+                while let Ok(payload) = rx.recv() {
+                    if let Err(error) = Notification::new()
+                        .summary(&payload.title)
+                        .body(&payload.body)
+                        .icon(payload.icon)
+                        .timeout(payload.timeout_ms)
+                        .show()
+                    {
+                        log_failure(&error);
+                    }
+                }
+            });
+            tx
+        })
+        .clone()
+}
+
+/// Masukkan satu notifikasi ke antrean pekerja. Kegagalan antrean (thread
+/// pekerja sudah mati) ditelan: notifikasi informasi, bukan jalur kritis.
+fn enqueue(title: &str, body: String, icon: &'static str, timeout_ms: i32) {
+    let _ = sender().send(Payload {
+        title: title.to_string(),
+        body,
+        icon,
+        timeout_ms,
     });
 }
 
-pub fn notify_download_error(filename: &str, error: &str) {
-    let title = "❌ Download Gagal";
-    let body = format!("{}\n{}", filename, error);
+/// Kirim notifikasi desktop (non-blocking)
+pub fn notify_download_complete(filename: &str, size: &str) {
+    let body = format!("{}\nUkuran: {}", filename, size);
+    enqueue("✅ Download Selesai", body, "download", 5000);
+}
 
-    let title = title.to_string();
-    std::thread::spawn(move || {
-        if let Err(error) = Notification::new()
-            .summary(&title)
-            .body(&body)
-            .icon("dialog-error")
-            .timeout(5000)
-            .show()
-        {
-            log_failure(&error);
-        }
-    });
+pub fn notify_download_error(filename: &str, error: &str) {
+    let body = format!("{}\n{}", filename, error);
+    enqueue("❌ Download Gagal", body, "dialog-error", 5000);
 }
 
 pub fn notify_clipboard_url(url: &str) {
     let display = crate::ui::truncate(url, 50);
-
-    std::thread::spawn(move || {
-        if let Err(error) = Notification::new()
-            .summary("🔗 URL Terdeteksi di Clipboard")
-            .body(&display)
-            .icon("edit-paste")
-            .timeout(3000)
-            .show()
-        {
-            log_failure(&error);
-        }
-    });
+    enqueue("🔗 URL Terdeteksi di Clipboard", display, "edit-paste", 3000);
 }
 
 /// URL yang dikirim ekstensi browser.
@@ -75,16 +89,5 @@ pub fn notify_clipboard_url(url: &str) {
 /// Clipboard" padahal user tidak menyalin apa pun.
 pub fn notify_browser_url(url: &str) {
     let display = crate::ui::truncate(url, 50);
-
-    std::thread::spawn(move || {
-        if let Err(error) = Notification::new()
-            .summary("🌐 Diterima dari Browser")
-            .body(&display)
-            .icon("network-transmit")
-            .timeout(3000)
-            .show()
-        {
-            log_failure(&error);
-        }
-    });
+    enqueue("🌐 Diterima dari Browser", display, "network-transmit", 3000);
 }

@@ -645,7 +645,9 @@ impl App {
             Status::Downloading => "sedang diunduh",
             Status::Paused => "sedang dijeda (tekan [p] untuk lanjut)",
             Status::Merging => "sedang digabung",
-            Status::Completed | Status::Error(_) => unreachable!(),
+            // Tidak tercapai selama `status_blocks_duplicate` menjadi filter
+            // di atas; fallback defensif supaya status baru tidak panic.
+            Status::Completed | Status::Error(_) => "sudah selesai",
         })
     }
 

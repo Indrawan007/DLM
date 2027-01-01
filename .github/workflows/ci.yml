@@ -10,21 +10,24 @@ env:
   CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
 
+# Least-privilege default: semua job hanya-boleh-baca. Satu-satunya job yang
+# menulis (push balik hasil fmt) adalah fmt-fix manual, dan ia
+# mendeklarasikan `contents: write` sendiri di level job.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   rust:
     name: Rust (fmt, test, clippy, build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Semua langkah dijalankan berurutan dan outputnya ditampung, lalu
       # diposting sebagai commit comment + diunggah sebagai artifact. Log job
@@ -111,7 +114,7 @@ jobs:
             -F body=@report-trim.md > /dev/null \
             || echo "gagal memposting komentar commit"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: rust-check-report
@@ -121,9 +124,9 @@ jobs:
     name: Browser integration (native host, ekstensi, script)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -178,6 +181,17 @@ jobs:
           bash -n packaging/PKGBUILD
           bash -n packaging/dlm.install
           bash -n packaging/make-aur.sh
+
+      # bash -n hanya memeriksa sintaks. ShellCheck level error menangkap
+      # kelas bug lain (kutipan hilang, variabel tak terdefinisi) — sama
+      # seperti yang dijalankan tests/preflight.sh bila shellcheck ada.
+      - name: ShellCheck (skrip shell, level error)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S error install.sh browser/install.sh hyprland/dlm.sh \
+            tests/version_check.sh tests/extension_files_check.sh \
+            tests/launcher_test.sh tests/preflight.sh packaging/make-aur.sh
 
       - name: Launcher Hyprland (opsi class per terminal)
         run: bash tests/launcher_test.sh
@@ -252,7 +266,7 @@ jobs:
     name: Konsistensi versi (SemVer)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Menjaga standar penomoran versi: Cargo.toml adalah sumber kebenaran,
       # Cargo.lock (CI build pakai --locked) dan kedua manifest ekstensi harus
@@ -260,6 +274,25 @@ jobs:
       # punya entri di CHANGELOG.md.
       - name: Cek versi seragam di semua tempat
         run: bash tests/version_check.sh
+
+  # `rust-version` di Cargo.toml adalah janji: toolchain tertua itu harus
+  # bisa mengompilasi target uji juga. Job ini membuktikannya memakai
+  # toolchain 1.88 persis (batas bawah saat ini: `as_chunks` stabil di 1.88),
+  # supaya janji itu tidak basi diam-diam saat dependensi naik versi.
+  msrv:
+    name: Rust 1.88 (MSRV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: cargo check --all-targets (toolchain MSRV)
+        run: cargo check --all-targets --locked
 
   # Job manual: merapikan format dengan rustfmt sungguhan lalu mengunggah
   # hasilnya sebagai artifact. Berguna di lingkungan pengembangan yang tidak
@@ -269,14 +302,17 @@ jobs:
     name: Rapikan format & commit balik (manual)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # Satu-satunya job yang boleh menulis ke repo (commit hasil cargo fmt).
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo fmt --all
         run: |
@@ -303,7 +339,7 @@ jobs:
       - name: Bungkus hasil
         run: tar czf formatted-src.tar.gz src
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: formatted-src
           path: formatted-src.tar.gz

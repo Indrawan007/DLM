@@ -34,8 +34,21 @@ install_manifest() {
         return 0
     fi
     mkdir -p "$target_dir"
-    sed "s|@DLM_HOST_PATH@|$HOST_PATH|" "$SCRIPT_DIR/$template" \
-        > "$target_dir/$HOST_NAME.json"
+    # Templating lewat python3 (sudah wajib diperiksa di langkah 1), bukan
+    # sed: path yang mengandung `|`, `&`, atau `\` akan merusak substitusi
+    # sed. Manifest ditulis ulang sebagai JSON yang sah dengan path final.
+    python3 - "$SCRIPT_DIR/$template" "$target_dir/$HOST_NAME.json" "$HOST_PATH" <<'PYEOF'
+import json
+import sys
+
+template_path, target_path, host_path = sys.argv[1:4]
+with open(template_path, encoding="utf-8") as fh:
+    manifest = json.load(fh)
+manifest["path"] = host_path
+with open(target_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+PYEOF
     echo "  ✓ $target_dir/$HOST_NAME.json"
 }
 

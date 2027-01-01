@@ -1,0 +1,25 @@
+# Dependabot: PR pembaruan dependensi mingguan.
+#
+# - cargo: memperbarui pin persis di Cargo.lock (CI membangun --locked,
+#   jadi PR inilah yang menjaga versi terkunci tetap segar — termasuk
+#   patch security seperti webpki-roots).
+# - github-actions: memperbarui SHA pin action di .github/workflows/
+#   (SHA tetap dipertahankan, komentar versi di belakangnya ikut diganti).
+#
+# Ekstensi browser dan dlm-host.py sengaja tanpa dependensi eksternal
+# (JS/Python stdlib murni), jadi tidak ada ekosistem ketiga yang dilacak.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5

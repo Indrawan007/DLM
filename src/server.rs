@@ -425,17 +425,9 @@ mod tests {
     // meneruskannya.
     use crate::download::{Cookie, FilenameHint, MAX_COOKIE_LEN, MAX_HINT_LEN};
     use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
     use tokio::sync::mpsc;
-
-    /// Test berjalan paralel dan `socket_path()` membaca env, jadi akses ke
-    /// env dikunci agar tidak saling menimpa.
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     fn request(url: &str) -> ParsedLine {
         ParsedLine::Valid(Request {
@@ -795,10 +787,11 @@ mod tests {
 
     #[test]
     fn socket_path_honours_env_override() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DLM_SOCKET_PATH", "/tmp/dlm-socket-path-test.sock");
-        let got = socket_path();
-        std::env::remove_var("DLM_SOCKET_PATH");
+        // Lewat helper dengan override eksplisit: environment proses tidak
+        // diubah sama sekali, jadi test ini aman sejajar dengan test lain.
+        let got = super::socket_path_with(Some(std::ffi::OsStr::new(
+            "/tmp/dlm-socket-path-test.sock",
+        )));
         assert_eq!(got.to_string_lossy(), "/tmp/dlm-socket-path-test.sock");
     }
 

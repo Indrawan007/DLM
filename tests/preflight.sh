@@ -30,6 +30,12 @@ for arg in "$@"; do
 done
 
 fail=0
+
+# Log satu pemeriksaan. Dibuat dengan mktemp — bukan path tetap di /tmp yang
+# mudah diprediksi dan bisa di-symlink user lain — dan dibersihkan saat keluar.
+PREFLIGHT_LOG="$(mktemp)"
+trap 'rm -f "$PREFLIGHT_LOG"' EXIT
+
 section() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 ok()   { echo "  ✅ $*"; }
 bad()  { echo "  ❌ $*"; fail=1; }
@@ -39,11 +45,11 @@ skip() { echo "  ⏭  $*"; }
 run() {
     local label="$1"
     shift
-    if "$@" >/tmp/dlm-preflight.log 2>&1; then
+    if "$@" >"$PREFLIGHT_LOG" 2>&1; then
         ok "$label"
     else
         bad "$label"
-        sed 's/^/       /' /tmp/dlm-preflight.log | tail -25
+        sed 's/^/       /' "$PREFLIGHT_LOG" | tail -25
     fi
 }
 
@@ -56,14 +62,25 @@ section "Skrip shell"
 for f in install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
          tests/extension_files_check.sh tests/launcher_test.sh tests/preflight.sh \
          packaging/PKGBUILD packaging/dlm.install packaging/make-aur.sh; do
-    if bash -n "$f" 2>/tmp/dlm-preflight.log; then
+    if bash -n "$f" 2>"$PREFLIGHT_LOG"; then
         ok "bash -n $f"
     else
         bad "bash -n $f"
-        sed 's/^/       /' /tmp/dlm-preflight.log
+        sed 's/^/       /' "$PREFLIGHT_LOG"
     fi
 done
 run "tests/launcher_test.sh (launcher Hyprland)" bash tests/launcher_test.sh
+
+# ShellCheck hanya kalau terpasang (CI memasangnya), dan hanya level error:
+# kutipan hilang / variabel tak terdefinisi adalah bug, soal gaya biar review.
+if command -v shellcheck >/dev/null 2>&1; then
+    run "shellcheck -S error (skrip shell)" shellcheck -S error \
+        install.sh browser/install.sh hyprland/dlm.sh tests/version_check.sh \
+        tests/extension_files_check.sh tests/launcher_test.sh tests/preflight.sh \
+        packaging/make-aur.sh
+else
+    skip "shellcheck tidak ada — hanya bash -n yang diperiksa"
+fi
 
 # ── 3. Integrasi browser ────────────────────────────────────────────────────
 section "Integrasi browser"

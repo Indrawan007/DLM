@@ -18,7 +18,11 @@ src/
 │                   pembersihan sisa part/segmen, penyimpanan cookie in-memory
 ├── download.rs     Downloader HTTP (HEAD/GET probe, chunked Range + single-stream,
 │                   retry backoff, atomic merge, native HLS segment downloader),
-│                   RateLimiter global, Cookie (terikat origin), FilenameHint
+│                   RateLimiter global
+├── headers.rs      Cookie terikat origin + clean_user_agent (header kontekstual
+│                   dari browser; murni, tanpa jaringan/disk)
+├── filename.rs     FilenameHint + sanitize/truncate/extract_filename +
+│                   content_disposition_filename (penamaan berkas aman; murni)
 ├── stream.rs       Parser M3U8 (master & media playlist), pemilihan variant + batas
 │                   bitrate, #EXT-X-BYTERANGE, #EXT-X-MAP, #EXT-X-KEY, penolakan
 │                   DASH/SAMPLE-AES/audio terpisah
@@ -257,6 +261,9 @@ host menjadi `{"status": "ok"}`.
 | Symlink attack di `/tmp` | Socket hanya di `$XDG_RUNTIME_DIR`/`~/.cache` dengan direktori `0700` |
 | Dua instance mengunduh antrian yang sama | `src/instance.rs`: `flock` pada `~/.config/dlm/dlm.lock` diambil sebelum database dibuka; instance kedua keluar |
 | Dua instance berebut socket | Instance kedua mendeteksi socket aktif lalu mengalah; cleanup hanya menghapus discovery miliknya |
+| Proses lain se-uid mengirim URL ke socket | Socket `0600` memang tanpa autentikasi selain kepemilikan berkas: proses se-user sudah se-trust dengan DLM (ia juga bisa membaca `dlm.db` yang sama). Model ancaman ini dinyatakan eksplisit — dan menjadi alasan socket tidak boleh pernah berubah menjadi TCP |
+| Filesystem tanpa `flock` (NFS/direktori read-only) | Kunci instance gagal-terbuka demi start tetap jalan, tetapi degradasinya diperingatkan di stderr saat start (`InstanceLock::is_degraded`), bukan hanya tercatat di log `[l]` |
+| Server mengirim byte salah dengan panjang benar | Integritas diverifikasi dari ukuran + validator (`ETag`/`Last-Modified` pada resume), bukan checksum isi — tidak ada checksum standar yang disediakan semua server. Batas ini dinyatakan di README |
 | Injeksi request lewat cookie/referer/hint | Karakter kontrol (termasuk CR/LF) ditolak **sebelum** trim di seluruh jalur (ekstensi, host, server) |
 | Alokasi memori tak terbatas | `BufReader::take(MAX_LINE + 1)` (64 KiB) + timeout 10 dtk per koneksi socket |
 | XSS di panel popup | `popup.js` hanya memakai `textContent`/`createElement`; dilarang `innerHTML` (dijaga CI) |
@@ -292,7 +299,7 @@ host menjadi `{"status": "ok"}`.
 | Ingin mengubah | Sentuh |
 | --- | --- |
 | Aturan antrian, duplikat, atau pembersihan task terhapus | `src/app.rs` (`fill_queue`, `duplicate_reason`, `cleanup_removed_task`) |
-| Logika probe, chunk, retry, merge, atau unduh segmen HLS | `src/download.rs` |
+| Logika probe, chunk, retry, merge, atau unduh segmen HLS | `src/download.rs`; nama berkas di `src/filename.rs`, cookie/User-Agent di `src/headers.rs` |
 | Parser M3U8, pemilihan kualitas, atau aturan penolakan stream | `src/stream.rs` |
 | Dekripsi AES-128-CBC / PKCS#7 | `src/aes.rs` |
 | Protokol socket / batas payload | `src/server.rs`, `browser/dlm-host.py`, `tests/mock_dlm_server.py` |

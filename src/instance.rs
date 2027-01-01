@@ -50,6 +50,13 @@ impl InstanceLock {
         }
     }
 
+    /// Kunci gagal dipasang (mis. filesystem tanpa `flock`): proses berjalan
+    /// tanpa perlindungan satu-instance. Dipakai `main` untuk memperingatkan
+    /// user di stderr — kegagalan ini tidak boleh hanya bersembunyi di log.
+    pub fn is_degraded(&self) -> bool {
+        self._file.is_none()
+    }
+
     /// Satu percobaan tanpa menunggu.
     ///
     /// Hanya "sedang dipegang proses lain" yang ditolak. Kegagalan lain
@@ -104,6 +111,7 @@ mod tests {
     fn a_second_instance_is_refused_until_the_first_exits() {
         let path = lock_path("dua");
         let first = InstanceLock::try_acquire(&path).expect("instance pertama harus jalan");
+        assert!(!first.is_degraded(), "kunci yang terpasang bukan degradasi");
         assert!(
             InstanceLock::try_acquire(&path).is_none(),
             "instance kedua tidak boleh memegang database yang sama"
@@ -136,6 +144,7 @@ mod tests {
         let parent = path.parent().unwrap();
         std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
         std::fs::write(parent, b"bukan direktori").unwrap();
-        assert!(InstanceLock::try_acquire(&path).is_some());
+        let lock = InstanceLock::try_acquire(&path).expect("start tetap diizinkan");
+        assert!(lock.is_degraded(), "tanpa flock, kunci harus terlihat degradasi");
     }
 }

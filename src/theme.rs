@@ -202,6 +202,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_color_aliases_and_rejects_malformed_forms() {
+        assert_eq!(parse_color("#ff5733"), Color::Rgb(255, 87, 51));
+        assert_eq!(parse_color("GREY"), Color::Gray);
+        assert_eq!(parse_color("darkgrey"), Color::DarkGray);
+        assert_eq!(parse_color("reset"), Color::Reset);
+        assert_eq!(parse_color("RGB(1, 2, 3)"), Color::Rgb(1, 2, 3));
+        assert_eq!(parse_color("rgb(0,999,0)"), Color::White);
+        assert_eq!(parse_color("#12345"), Color::White);
+        assert_eq!(parse_color(""), Color::White);
+    }
+
+    #[test]
     fn falls_back_to_white_on_garbage() {
         assert_eq!(parse_color("not-a-color"), Color::White);
         assert_eq!(parse_color("#GGHHII"), Color::White);
