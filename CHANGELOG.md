@@ -47,8 +47,9 @@ config, skema database, argumen CLI, maupun protokol socket.
   terdeteksi terjadwal — bukan hanya saat seseorang kebetulan membaca
   advisory (audit M-02).
 - **Izin CI dipersempit ke least-privilege:** default workflow kini
-  `contents: read`; hanya job manual `fmt-fix` yang menerima
-  `contents: write`. Seluruh action di-pin ke SHA commit (komentar
+  `contents: read`; hanya job yang memang menulis — manual `fmt-fix`
+  (push hasil fmt) serta `rust`/`msrv` (posting laporan sebagai komentar
+  commit) — yang menerima `contents: write` terbatas. Seluruh action di-pin ke SHA commit (komentar
   menunjukkan versinya) agar tag yang dipindah tidak diam-diam mengubah
   kode yang jalan di CI (audit M-03).
 

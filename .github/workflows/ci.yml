@@ -20,6 +20,11 @@ jobs:
   rust:
     name: Rust (fmt, test, clippy, build)
     runs-on: ubuntu-latest
+    # Write HANYA untuk memposting laporan pemeriksaan sebagai komentar
+    # commit (endpoint itu menolak token read-only; tanpa ini laporan
+    # hilang diam-diam persis saat dibutuhkan — yaitu saat job ini gagal).
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -282,6 +287,11 @@ jobs:
   msrv:
     name: Rust 1.88 (MSRV)
     runs-on: ubuntu-latest
+    # Write HANYA untuk memposting potongan kegagalan MSRV sebagai komentar
+    # commit, seperti job rust. Tanpa ini penyebab gagalnya MSRV hanya ada
+    # di log job yang tidak selalu bisa diunduh dari lingkungan terbatas.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -292,7 +302,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo check --all-targets (toolchain MSRV)
-        run: cargo check --all-targets --locked
+        run: |
+          set +e
+          cargo check --all-targets --locked > msrv.txt 2>&1
+          rc=$?
+          tail -80 msrv.txt
+          exit $rc
+
+      - name: Posting kegagalan MSRV ke commit
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo "### MSRV 1.88 — cargo check --all-targets (gagal)"; echo ""; echo '```text'; tail -120 msrv.txt; echo '```'; } > msrv-report.md
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@msrv-report.md > /dev/null || echo "gagal memposting laporan MSRV"
 
   # Job manual: merapikan format dengan rustfmt sungguhan lalu mengunggah
   # hasilnya sebagai artifact. Berguna di lingkungan pengembangan yang tidak

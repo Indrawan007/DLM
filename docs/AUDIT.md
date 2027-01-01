@@ -478,7 +478,7 @@ dinyatakan "diterima permanen" — dengan catatan jujur di bawah ini.
 | --- | --- | --- |
 | M-01 | **Parsial.** `filename.rs` + `headers.rs` dipisah mekanis (verbatim) + re-export; sisa pemecahan `app.rs`/`download.rs` bertahap | File baru; `download.rs` 8.736 → 8.334 baris. Pemecahan besar lain tidak dilakukan membabi-buta di sandbox tanpa toolchain — risiko compile-break melebihi manfaatnya untuk satu rilis |
 | M-02 | ✅ Diperbaiki | `.github/workflows/audit.yml` (cargo audit mingguan) + `.github/dependabot.yml` (cargo + github-actions) |
-| M-03 | ✅ Diperbaiki | Default `contents: read`, write hanya di job `fmt-fix`; semua action di-pin SHA (diverifikasi cocok dengan GitHub API saat pengerjaan) |
+| M-03 | ✅ Diperbaiki | Default `contents: read`; `contents: write` hanya pada job yang memang menulis — `fmt-fix` (push hasil fmt) serta `rust`/`msrv` (posting laporan sebagai komentar commit; endpoint itu menolak token read-only, terbukti pada run pertama 0.23.6); semua action di-pin SHA (diverifikasi cocok dengan GitHub API saat pengerjaan) |
 | M-04 | ✅ Diperbaiki (lokal) | Tag `v0.23.5` (commit rilis sebelumnya) dan `v0.23.6` (commit perbaikan ini) dibuat; push tag dilakukan pemilik repo: `git push origin v0.23.5 v0.23.6`. PKGBUILD tetap paket `-git` (tanpa pin) sesuai sifatnya |
 | M-05 | Diterima permanen, didokumentasikan | Tabel justifikasi per-izin di README "Izin ekstensi". Izin tidak dipersempit: semuanya syarat fungsional takeover/pengendus, dan distribusi saat ini unpacked dengan `key` tetap |
 | M-06 | Diterima permanen | Keputusan AES tulisan tangan tidak diubah; syaratnya (tes vektor eksternal) sudah ada dan dipertahankan |
