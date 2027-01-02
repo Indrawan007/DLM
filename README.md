@@ -43,8 +43,15 @@ atau URL tanpa ekstensi tetap masuk antrian selama server membalas dengan isi
 berkas. Yang berlaku untuk semua baris di tabel itu:
 
 - **Nama berkas** diambil dari `Content-Disposition` kalau ada (server yang tahu
-  isinya), lalu dari nama di URL, lalu dari judul halaman kalau dikirim lewat
-  ekstensi browser. Nama yang tabrakan diberi akhiran ` (1)`, ` (2)`, dst.
+  isinya), lalu `?filename=`/`?file_name=` di URL, lalu segmen terakhir path,
+  lalu `?file=`/`?name=`/`?download=`/`?unduh=` (hanya kalau path tidak menyebut
+  nama berkas), lalu judul halaman kalau dikirim lewat ekstensi browser.
+  Endpoint generik (`download.php`, `index.php`, `…/files/12345/`) tidak dipakai
+  sebagai nama, dan ekstensi yang tidak disebut siapa pun dipinjam dari
+  `Content-Type` — jadi unduhan dari `…/v/8f72ab9c` tersimpan sebagai
+  `8f72ab9c.mp4`, bukan `download`. Nama yang tabrakan diberi akhiran
+  ` (1)`, ` (2)`, dst. Aturan lengkapnya ada di
+  [`docs/audit-penamaan-file.md`](docs/audit-penamaan-file.md).
 - **Server tanpa `Range`** tetap bisa diunduh, hanya dengan satu koneksi. Pause
   dan retry juga tetap jalan, tetapi karena server itu tidak melayani `Range`,
   byte yang sudah masuk dibuang dan unduhan dimulai ulang dari nol.
@@ -501,7 +508,10 @@ biasa, lalu disambung jadi satu berkas.
   paling depan lalu fragmen-fragmennya menyusul — hasilnya fragmented MP4 dengan
   ekstensi `.mp4`. Nama berkas turunan manifest (`index.m3u8`) diganti
   ekstensinya mengikuti container itu; judul halaman tempat video diputar tetap
-  dipakai sebagai usulan nama seperti pada unduhan biasa.
+  dipakai sebagai usulan nama seperti pada unduhan biasa. Kalau nama manifest
+  generik (`index`, `master`, `playlist`, `stream`), nama direktori induknya
+  yang dipakai — `…/film/index.m3u8` tersimpan sebagai `film.ts`, bukan
+  `index.ts`. Tanpa induk yang berarti, nama manifest tetap dipakai.
 - **Kualitas bisa dibatasi dari panel browser.** Kartu stream HLS di panel
   memuat `<select>` berisi tangga kualitas master playlist — `1920x1080 5.0
   Mbps`, `1280x720 2.4 Mbps`, dan seterusnya — dengan pilihan default

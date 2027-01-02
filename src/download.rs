@@ -493,6 +493,14 @@ impl Downloader {
                         if get_info.filename_from_content_disposition {
                             return Ok(get_info);
                         }
+                        // Nama cadangan dari HEAD boleh ditingkatkan oleh GET:
+                        // sebagian server hanya mengirim `Content-Type` di
+                        // jawaban GET, jadi ekstensi yang dipinjam dari situ
+                        // baru muncul di probe kedua. Nama dari server atau
+                        // query tidak pernah ditimpa di sini.
+                        if !filename_is_authoritative && !get_info.filename_from_url_query {
+                            head_info.filename = get_info.filename;
+                        }
                         // GET Range (206 + Content-Range) lebih akurat daripada HEAD Content-Length
                         // yang bisa ter-compress atau chunked. Prioritaskan GET jika ada.
                         if get_info.total_size != 0 {
@@ -4500,7 +4508,17 @@ fn file_info_from_response(
         .and_then(|value| value.to_str().ok())
         .and_then(content_disposition_filename);
     let filename_from_content_disposition = header_filename.is_some();
-    let filename = header_filename.unwrap_or_else(|| fallback_filename.to_string());
+    let filename = match header_filename {
+        Some(name) => name,
+        // Nama dari URL sering tidak menyebut jenis berkasnya (`/v/8f72ab9c`,
+        // atau endpoint `download.php` yang jadi `download`). `Content-Type`
+        // yang menyebutkannya, jadi ekstensinya dipinjam dari sana — sama
+        // seperti hint dari halaman meminjam ekstensi dari nama URL.
+        None => crate::filename::with_content_type_extension(
+            fallback_filename,
+            &content_type_of(response),
+        ),
+    };
 
     // URL FINAL setelah semua redirect diikuti. Request berikutnya (satu
     // per chunk!) memakai URL ini, jadi redirect tidak diulang berkali-kali
@@ -4576,6 +4594,26 @@ fn stream_file_info(
     let stem = match fallback.rfind('.') {
         Some(dot) if dot > 0 => &fallback[..dot],
         _ => fallback.as_str(),
+    };
+    // Manifest sering bernama `index.m3u8`, `master.m3u8`, atau `playlist.m3u8`.
+    // Menyebut hasilnya `index.mp4` tidak membantu siapa pun, jadi nama
+    // direktori induknya dipakai (`…/film/index.m3u8` → `film.mp4`). Hint judul
+    // halaman tetap menang atas keduanya (`apply_filename_hint`).
+    let stem = if !stem.is_empty() && !crate::filename::is_generic_stem(stem) {
+        stem.to_string()
+    } else {
+        crate::filename::parent_directory_name(manifest_url)
+            .or_else(|| crate::filename::parent_directory_name(media_url))
+            // Tanpa induk yang berarti, nama manifest generik tetap dipakai:
+            // `index.mp4` lebih jelas daripada `download.mp4`, dan hint judul
+            // halaman (`apply_filename_hint`) menang atas keduanya.
+            .unwrap_or_else(|| {
+                if stem.is_empty() {
+                    crate::filename::FALLBACK_FILENAME.to_string()
+                } else {
+                    stem.to_string()
+                }
+            })
     };
     let summary = stream::ManifestSummary::from_media(media, media_url, external_audio);
     // Yang dicatat bentuk playlist-nya, bukan isi cookie maupun URL lengkapnya.

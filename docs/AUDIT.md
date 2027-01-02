@@ -105,6 +105,11 @@ stream, aes, db) adalah yang paling banyak dites.
   termasuk memeriksa part file & direktori segmen yang sudah ada.
 - Finalisasi atomik: verifikasi ukuran + `fsync` berkas & direktori **sebelum**
   `rename` dari `.part` — tidak ada lagi berkas terpotong yang ditandai selesai.
+- **Pemilihan** nama (sumber mana yang menang, dan kenapa unduhan tidak lagi
+  jatuh ke `download`) diaudit terpisah di
+  [`audit-penamaan-file.md`](audit-penamaan-file.md); 0.23.7 menutup enam celah
+  di sana tanpa mengubah sanitasi, batas panjang, maupun penanganan tabrakan
+  nama di atas.
 
 ### 3.4 Jaringan, TLS, dan batas alokasi
 
