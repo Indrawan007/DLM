@@ -17,6 +17,91 @@ toolchain itu masih bisa mengompilasi seluruh target).
 - Monitor clipboard (Wayland, `wl-paste --watch`).
 - Notifikasi desktop, statistik, tema yang bisa dikonfigurasi, dan log diagnostik in-app (`l`).
 
+## Jenis file yang dapat diunduh
+
+DLM **tidak menyaring berdasarkan ekstensi**. Yang menentukan bisa-tidaknya
+sebuah unduhan adalah cara server menyajikannya: alamat `http(s)://` yang
+membalas `2xx` dengan isi berkas akan diunduh, apa pun namanya. Jadi daftar di
+bawah bukan daftar putih — isinya menjelaskan jalur unduhan mana yang dikenali
+DLM, apa hasilnya, dan apa yang memang sengaja ditolak.
+
+### Berkas biasa (satu URL, satu berkas)
+
+| Kategori | Contoh ekstensi | Catatan |
+| --- | --- | --- |
+| Arsip & paket | `.zip` `.7z` `.rar` `.tar` `.gz` `.tar.gz` `.bz2` `.xz` `.zst` | multi-koneksi `Range`; otomatis turun ke single-stream kalau server tidak mendukung |
+| Paket aplikasi | `.deb` `.rpm` `.pkg.tar.zst` `.AppImage` `.flatpakref` `.exe` `.msi` `.apk` | `.exe`/`.msi`/`.apk` hanyalah berkas; DLM tidak menjalankannya |
+| Disk image & VM | `.iso` `.img` `.qcow2` `.vmdk` `.ova` | jenis unduhan yang paling diuntungkan multi-koneksi |
+| Dokumen | `.pdf` `.epub` `.mobi` `.docx` `.xlsx` `.pptx` `.odt` `.csv` `.txt` | |
+| Gambar | `.jpg` `.jpeg` `.png` `.webp` `.avif` `.gif` `.svg` `.tiff` | |
+| Audio | `.mp3` `.flac` `.wav` `.ogg` `.opus` `.m4a` `.aac` | |
+| Video berupa berkas langsung | `.mp4` `.mkv` `.webm` `.avi` `.mov` `.m4v` `.ts` | kalau URL-nya video progresif, ini jalur biasa — bukan jalur [stream HLS](#stream-hlsdash-panel) |
+| Tanpa ekstensi / ekstensi asing | `…/download?id=42`, `…/file.bin`, `…/blob.dat` | ekstensi bukan syarat; nama ditebak dari `Content-Disposition` lalu dari URL |
+
+Contoh-contoh di atas tidak lengkap dan tidak pernah diperiksa: berkas `.xyz`
+atau URL tanpa ekstensi tetap masuk antrian selama server membalas dengan isi
+berkas. Yang berlaku untuk semua baris di tabel itu:
+
+- **Nama berkas** diambil dari `Content-Disposition` kalau ada (server yang tahu
+  isinya), lalu `?filename=`/`?file_name=` di URL, lalu segmen terakhir path,
+  lalu `?file=`/`?name=`/`?download=`/`?unduh=` (hanya kalau path tidak menyebut
+  nama berkas), lalu judul halaman kalau dikirim lewat ekstensi browser.
+  Endpoint generik (`download.php`, `index.php`, `…/files/12345/`) tidak dipakai
+  sebagai nama, dan ekstensi yang tidak disebut siapa pun dipinjam dari
+  `Content-Type` — jadi unduhan dari `…/v/8f72ab9c` tersimpan sebagai
+  `8f72ab9c.mp4`, bukan `download`. Nama yang tabrakan diberi akhiran
+  ` (1)`, ` (2)`, dst. Aturan lengkapnya ada di
+  [`docs/audit-penamaan-file.md`](docs/audit-penamaan-file.md).
+- **Server tanpa `Range`** tetap bisa diunduh, hanya dengan satu koneksi. Pause
+  dan retry juga tetap jalan, tetapi karena server itu tidak melayani `Range`,
+  byte yang sudah masuk dibuang dan unduhan dimulai ulang dari nol.
+- **Tidak ada batas ukuran** dari sisi DLM; yang dibatasi hanya panjang URL
+  (8192 karakter) dan skemanya (`http`/`https`).
+- **Situs yang butuh login** hanya bisa lewat ekstensi browser: cookie sesi dan
+  `Referer` halaman ikut dikirim di memori. TUI sendiri tidak punya login.
+
+### Stream HLS (`.m3u8` / `.m3u`)
+
+Manifest HLS diunduh DLM sendiri, segmen demi segmen, tanpa `ffmpeg` — detail
+mekanismenya di [Unduh stream HLS](#unduh-stream-hls-tanpa-ffmpeg).
+
+| Bentuk manifest | Hasil | Catatan |
+| --- | --- | --- |
+| Media playlist VOD (`#EXT-X-ENDLIST`) | `.ts` (MPEG-TS) atau `.mp4` (fMP4, kalau ada `#EXT-X-MAP`) | ekstensi `.m3u8` diganti mengikuti container hasilnya |
+| Master playlist (banyak kualitas) | `.ts`/`.mp4` kualitas terbaik, atau di bawah batas bitrate dari panel | tangga kualitasnya dicatat di log `[l]` |
+| `#EXT-X-KEY:METHOD=AES-128` | `.ts`/`.mp4` yang sudah didekripsi | kunci diambil sekali per URI, IV mengikuti RFC 8216 |
+| `#EXT-X-BYTERANGE` | `.ts`/`.mp4` | segmen diambil lewat `Range`; server yang mengabaikan `Range` ditolak |
+| Tanpa `#EXT-X-ENDLIST` (live) | snapshot segmen yang terdaftar saat itu | tidak mengekor siaran tanpa ujung |
+| Audio saja dalam satu playlist (mis. podcast `.m3u8`) | `.ts`/`.mp4` berisi audio | asal audionya ada di playlist itu, bukan di `#EXT-X-MEDIA` terpisah |
+
+### Yang tidak bisa diunduh, dan kenapa
+
+| Jenis | Sebabnya | Perilaku DLM |
+| --- | --- | --- |
+| **DASH** (`.mpd`) | video dan audio berada di `Representation` terpisah dan wajib di-mux; jalur native belum punya muxer | ditolak saat probe dengan alasan itu; panel browser hanya menyediakan *Salin URL* |
+| **Video ber-DRM** (Widevine, PlayReady, FairPlay) | kunci dekripsi tidak pernah diekspos ke halaman — tidak ada cara teknis, bukan keterbatasan DLM | panel menandai `ContentProtection`; tidak ada jalur unduh |
+| **HLS `SAMPLE-AES` / `SAMPLE-AES-CTR`** (metode selain `AES-128`) | yang terenkripsi hanya sebagian NAL unit; mendekripsi segmen penuh justru merusak video | tombol kirim disembunyikan, dan DLM menolak kalau URL-nya tetap dikirim |
+| **HLS dengan audio terpisah** (`#EXT-X-MEDIA:TYPE=AUDIO`) | menggabung segmen video saja menghasilkan berkas bisu | ditolak saat probe; alasannya tersimpan di riwayat |
+| **Playlist tanpa segmen** / manifest yang isinya bukan media | tidak ada yang bisa diunduh | ditolak terang-terangan, bukan disimpan sebagai berkas teks |
+| **Potongan DASH** (`.m4s`, atau URL tanpa ekstensi yang dikirim `video/mp4`) | itu satu fragmen beberapa detik, bukan berkas utuh | panel menyembunyikan tombol kirim kalau lebih dari 4 berkas media terlihat di satu tab |
+| **`blob:` / `data:` / `filesystem:`** | isinya dibuat di dalam proses browser, tidak pernah dilayani lewat HTTP | dilewati ekstensi; di TUI skemanya ditolak |
+| **`ftp://` / `sftp://` / `file://` / `magnet:` / torrent** | bukan HTTP | input hanya menerima `http(s)://`; URL lebih panjang dari 8192 karakter juga ditolak |
+| **Situs dengan extractor sendiri** (YouTube dkk.) | butuh deciphering signature dan negosiasi format per situs — pekerjaan yt-dlp, bukan pengunduh HTTP generik | hanya URL yang bisa di-`GET` langsung yang dipakai; extractor per-situs adalah non-goal tertulis di [`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md) |
+| **Unduhan `POST` / formulir / WebSocket** | DLM hanya mengirim `GET`/`HEAD` | URL-nya harus bisa diambil tanpa body permintaan |
+
+Dua hal yang perlu diketahui soal keandalan, supaya tidak disalahartikan sebagai
+jaminan:
+
+- **Yang diperiksa adalah ukuran, bukan isi.** Selesai-tidaknya unduhan
+  dibuktikan oleh jumlah byte yang cocok dengan klaim server (dan, untuk resume,
+  validator `ETag`/`Last-Modified`). Tidak ada pemeriksaan checksum, jadi server
+  yang mengirim byte salah dengan panjang benar tetap terlihat "selesai".
+- **Jawaban `200` berisi halaman HTML tersimpan apa adanya.** Halaman login atau
+  galat CDN yang dibungkus status `200` tidak bisa dibedakan dari berkas biasa
+  sebelum isinya masuk. Status gagal yang jelas (`403`, `404`, dan seterusnya)
+  dilaporkan sebagai error; hanya `408`, `425`, `429`, `500`, `502`, `503`, dan
+  `504` yang di-retry otomatis.
+
 ## Instalasi
 
 Tiga jalur, pilih salah satu. Semuanya menghasilkan binary yang sama; bedanya
@@ -314,6 +399,10 @@ perlu tombol unduh. Maksimal 4 tombol per halaman.
 | Stream `blob:` / MSE (HLS `.m3u8`, DASH `.mpd`) | URL blob hanya berarti di dalam proses browser; diunduh dari luar tidak bisa. Ini yang dipakai mayoritas situs streaming besar. Sejak 0.13.0 manifest-nya **terdeteksi** dan dilaporkan di panel, tapi belum bisa diunduh — lihat [Stream HLS/DASH](#stream-hlsdash-panel). |
 | Video ber-DRM (Widevine, PlayReady) | Kunci dekripsinya tidak pernah diekspos ke halaman. Bukan keterbatasan DLM — IDM juga tidak bisa. Panel menandai stream yang membawa `ContentProtection` atau metode kunci non-`AES-128` supaya tidak ada harapan yang keliru. |
 
+Ringkasan lengkap jalur unduhan yang didukung dan yang ditolak — termasuk untuk
+berkas biasa, HLS, dan DASH — ada di
+[Jenis file yang dapat diunduh](#jenis-file-yang-dapat-diunduh).
+
 Sisanya butuh pekerjaan di sisi aplikasi (downloader segmen dan muxing), bukan
 di sisi ekstensi. Rencananya terpetakan per fase di
 [`docs/rencana-fitur-download-video.md`](docs/rencana-fitur-download-video.md).
@@ -419,7 +508,10 @@ biasa, lalu disambung jadi satu berkas.
   paling depan lalu fragmen-fragmennya menyusul — hasilnya fragmented MP4 dengan
   ekstensi `.mp4`. Nama berkas turunan manifest (`index.m3u8`) diganti
   ekstensinya mengikuti container itu; judul halaman tempat video diputar tetap
-  dipakai sebagai usulan nama seperti pada unduhan biasa.
+  dipakai sebagai usulan nama seperti pada unduhan biasa. Kalau nama manifest
+  generik (`index`, `master`, `playlist`, `stream`), nama direktori induknya
+  yang dipakai — `…/film/index.m3u8` tersimpan sebagai `film.ts`, bukan
+  `index.ts`. Tanpa induk yang berarti, nama manifest tetap dipakai.
 - **Kualitas bisa dibatasi dari panel browser.** Kartu stream HLS di panel
   memuat `<select>` berisi tangga kualitas master playlist — `1920x1080 5.0
   Mbps`, `1280x720 2.4 Mbps`, dan seterusnya — dengan pilihan default

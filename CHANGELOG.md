@@ -11,6 +11,61 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
 ## [Unreleased]
 
+## [0.23.7] - 2027-01-02
+
+Perbaikan penamaan berkas hasil audit `docs/audit-penamaan-file.md`: unduhan
+yang dulu tersimpan sebagai `download` (atau `index.mp4`, `download.php`)
+sekarang memakai nama yang benar-benar disebut server/URL. Tidak ada perubahan
+format config, skema database, argumen CLI, maupun protokol socket.
+
+### Added
+
+- **README: bagian "Jenis file yang dapat diunduh".** Satu tempat yang
+  menjawab pertanyaan "berkas apa saja yang bisa diunduh DLM": tabel berkas
+  biasa per kategori (arsip, paket aplikasi, disk image, dokumen, gambar,
+  audio, video progresif, serta URL tanpa ekstensi) beserta catatan penamaan
+  dan server tanpa `Range`, tabel bentuk manifest HLS yang didukung
+  (VOD/master/AES-128/`BYTERANGE`/live/audio saja) dengan hasil `.ts` atau
+  `.mp4`, dan tabel hal yang sengaja ditolak (DASH, DRM, metode kunci selain
+  `AES-128`, audio terpisah, potongan DASH, `blob:`/`data:`, FTP/torrent,
+  extractor per-situs, unduhan `POST`) lengkap dengan sebabnya.
+
+### Fixed
+
+- **Unduhan tidak lagi bernama `download` ketika URL tidak menyebut nama
+  berkas.** Segmen path ditelusuri mundur, jadi URL berakhiran `/`
+  (`…/releases/v1.2.0/`) tetap memakai segmen sebelumnya sebagai nama, dan
+  induk yang hanya ID (`…/files/12345/`) sengaja tidak dipakai. Kalau semua
+  sumber kosong, ekstensi dipinjam dari `Content-Type` sehingga hasilnya
+  `download.pdf`, bukan berkas tanpa ekstensi (audit N-01, N-04).
+- **Nama berkas dari query lebih luas, dengan prioritas dua tingkat.**
+  `?filename=`/`?file_name=`/`?file-name=` tetap menang atas path, sedangkan
+  `?file=`/`?name=`/`?download=`/`?unduh=` hanya menang kalau path tidak
+  menyebut nama berkas yang masuk akal — dan nilainya harus memuat huruf,
+  supaya `?download=1` tidak menjadi berkas bernama `1`. Efeknya
+  `…/download?file=video.mp4` tersimpan sebagai `video.mp4`, sementara
+  `…/report.pdf?name=foo` tetap `report.pdf` (audit N-02).
+- **Nama endpoint tidak lagi dipakai apa adanya.** `download.php`,
+  `getfile.aspx`, `get`, `index`, `master`, dan `playlist` dikenali sebagai
+  nama generik; ekstensi skripnya dibuang (`.php` menyebut teknologi server,
+  bukan isi berkas) dan query yang menyebut nama berkas dipakai lebih dulu.
+  `download.mp4` dan `index.zip` tidak ikut dianggap generik karena
+  ekstensinya menyebut isi berkas (audit N-03).
+- **Ekstensi dari `Content-Type` untuk nama yang tidak menyebut jenis berkas.**
+  `…/v/8f72ab9c` kini tersimpan `8f72ab9c.mp4`, bukan `8f72ab9c`. Hanya jenis
+  yang tidak ambigu yang dipetakan; `text/html`, `application/json`, dan
+  `application/octet-stream` sengaja tidak, karena lebih sering berarti
+  respons yang bukan berkas. Nama dari `Content-Disposition` tidak disentuh,
+  dan karena sebagian server baru mengirim `Content-Type` di jawaban GET,
+  probe kedua boleh melengkapi ekstensi yang tidak disebut HEAD (audit N-04).
+- **`Content-Disposition: filename="…%20…"` didekode.** Nama ber-URL-encoding
+  di parameter lama tidak lagi tersimpan dengan `%20` di dalamnya; nilai yang
+  bukan percent-encoding sah (`100%.zip`) tetap utuh (audit N-05).
+- **Hasil stream HLS tidak lagi bernama `index.mp4`/`playlist.ts`.** Kalau
+  nama manifest generik, nama direktori induknya dipakai
+  (`…/film/index.m3u8` → `film.ts`); hint judul halaman tetap menang atas
+  keduanya (audit N-06).
+
 ## [0.23.6] - 2027-01-01
 
 Perbaikan atas temuan audit mendalam 0.23.5; status tiap temuan dirinci di
