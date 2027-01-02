@@ -376,7 +376,7 @@ fn split_name(name: &str) -> (&str, &str) {
 pub(crate) fn is_generic_stem(stem: &str) -> bool {
     GENERIC_STEMS
         .iter()
-        .any(|generic| stem.eq_ignore_ascii_case(*generic))
+        .any(|generic| stem.eq_ignore_ascii_case(generic))
 }
 
 /// True kalau nama ini hanya menyebut endpoint (`download.php`, `index`, `get`).
@@ -391,7 +391,7 @@ fn is_generic_name(name: &str) -> bool {
     extension.is_empty()
         || SCRIPT_EXTENSIONS
             .iter()
-            .any(|script| extension.eq_ignore_ascii_case(*script))
+            .any(|script| extension.eq_ignore_ascii_case(script))
 }
 
 /// Buang ekstensi skrip dari nama generik: `download.php` → `download`.
@@ -404,7 +404,7 @@ fn strip_script_extension(name: &str) -> String {
     if !extension.is_empty()
         && SCRIPT_EXTENSIONS
             .iter()
-            .any(|script| extension.eq_ignore_ascii_case(*script))
+            .any(|script| extension.eq_ignore_ascii_case(script))
     {
         stem.to_string()
     } else {
@@ -434,7 +434,7 @@ fn is_meaningful_directory_name(name: &str) -> bool {
 /// sebagai berkas bernama `1`.
 fn query_filename(parsed: &url::Url, keys: &[&str], require_letter: bool) -> Option<String> {
     parsed.query_pairs().find_map(|(key, value)| {
-        if !keys.iter().any(|wanted| key.eq_ignore_ascii_case(*wanted)) {
+        if !keys.iter().any(|wanted| key.eq_ignore_ascii_case(wanted)) {
             return None;
         }
         if require_letter && !value.chars().any(char::is_alphabetic) {
@@ -535,7 +535,7 @@ pub(crate) fn extract_filename(url: &str) -> (String, bool) {
     if let Some(name) = path
         .as_ref()
         .map(|(name, _)| name.as_str())
-        .filter(|name| looks_like_file_name(*name))
+        .filter(|name| looks_like_file_name(name))
     {
         return (name.to_string(), false);
     }
@@ -648,11 +648,23 @@ mod tests {
             // Path biasa, termasuk yang ber-URL-encoding.
             ("https://cdn.site/v/8f72ab9c", "8f72ab9c", false),
             ("https://example.com/d/xyz.mkv?token=abc", "xyz.mkv", false),
-            ("https://example.com/video%20final.mp4", "video final.mp4", false),
+            (
+                "https://example.com/video%20final.mp4",
+                "video final.mp4",
+                false,
+            ),
             // Traversal tetap tidak bisa keluar dari download_dir.
-            ("https://example.com/..%2F..%2Fetc%2Fpasswd", "passwd", false),
+            (
+                "https://example.com/..%2F..%2Fetc%2Fpasswd",
+                "passwd",
+                false,
+            ),
         ] {
-            assert_eq!(extract_filename(url), (expected.to_string(), from_query), "url {url}");
+            assert_eq!(
+                extract_filename(url),
+                (expected.to_string(), from_query),
+                "url {url}"
+            );
         }
     }
 
@@ -728,20 +740,20 @@ mod tests {
 
     #[test]
     fn content_type_supplies_the_extension_when_no_name_does() {
-        assert_eq!(with_content_type_extension("download", "application/pdf"), "download.pdf");
-        assert_eq!(with_content_type_extension("8f72ab9c", "video/mp4"), "8f72ab9c.mp4");
-        assert_eq!(
-            with_content_type_extension("download", "application/zip; charset=binary"),
-            "download.zip"
-        );
-        // Nama yang sudah berekstensi tidak diubah.
-        assert_eq!(with_content_type_extension("report.pdf", "application/pdf"), "report.pdf");
-        // Jenis yang tidak menyebut isi tidak memberi ekstensi.
-        assert_eq!(with_content_type_extension("download", "text/html"), "download");
-        let octet_stream = "application/octet-stream";
-        assert_eq!(with_content_type_extension("download", octet_stream), "download");
-        // `…/unduh/pdf` tidak perlu jadi `pdf.pdf`.
-        assert_eq!(with_content_type_extension("pdf", "application/pdf"), "pdf");
+        for (name, content_type, expected) in [
+            ("download", "application/pdf", "download.pdf"),
+            ("8f72ab9c", "video/mp4", "8f72ab9c.mp4"),
+            ("d", "application/zip; charset=binary", "d.zip"),
+            // Nama yang sudah berekstensi tidak diubah.
+            ("report.pdf", "application/pdf", "report.pdf"),
+            // Jenis yang tidak menyebut isi tidak memberi ekstensi.
+            ("download", "text/html", "download"),
+            ("download", "application/octet-stream", "download"),
+            // `…/unduh/pdf` tidak perlu jadi `pdf.pdf`.
+            ("pdf", "application/pdf", "pdf"),
+        ] {
+            assert_eq!(with_content_type_extension(name, content_type), expected);
+        }
 
         assert_eq!(extension_for_content_type("Application/PDF"), Some(".pdf"));
         assert_eq!(extension_for_content_type("video/x-matroska"), Some(".mkv"));
@@ -767,7 +779,10 @@ mod tests {
             .as_deref(),
             Some("Raport Final.pdf")
         );
-        assert_eq!(content_disposition_filename("attachment; filename=\"\""), None);
+        assert_eq!(
+            content_disposition_filename("attachment; filename=\"\""),
+            None
+        );
     }
 
     #[test]
@@ -776,8 +791,14 @@ mod tests {
             parent_directory_name("https://cdn.site/film/index.m3u8").as_deref(),
             Some("film")
         );
-        assert_eq!(parent_directory_name("https://cdn.site/hls/index.m3u8"), None);
-        assert_eq!(parent_directory_name("https://cdn.site/api/files/12345/x.m3u8"), None);
+        assert_eq!(
+            parent_directory_name("https://cdn.site/hls/index.m3u8"),
+            None
+        );
+        assert_eq!(
+            parent_directory_name("https://cdn.site/api/files/12345/x.m3u8"),
+            None
+        );
         // Shard satu-dua huruf bukan judul.
         assert_eq!(parent_directory_name("https://cdn.site/v/index.m3u8"), None);
         assert_eq!(parent_directory_name("https://cdn.site/stream.m3u8"), None);
