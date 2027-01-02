@@ -11,6 +11,19 @@ Versi 0.6.0 ke bawah belum punya changelog tertulis; riwayatnya ada di log git.
 
 ## [Unreleased]
 
+### Added
+
+- **README: bagian "Jenis file yang dapat diunduh".** Satu tempat yang
+  menjawab pertanyaan "berkas apa saja yang bisa diunduh DLM": tabel berkas
+  biasa per kategori (arsip, paket aplikasi, disk image, dokumen, gambar,
+  audio, video progresif, serta URL tanpa ekstensi) beserta catatan penamaan
+  dan server tanpa `Range`, tabel bentuk manifest HLS yang didukung
+  (VOD/master/AES-128/`BYTERANGE`/live/audio saja) dengan hasil `.ts` atau
+  `.mp4`, dan tabel hal yang sengaja ditolak (DASH, DRM, metode kunci selain
+  `AES-128`, audio terpisah, potongan DASH, `blob:`/`data:`, FTP/torrent,
+  extractor per-situs, unduhan `POST`) lengkap dengan sebabnya. Isinya murni
+  dokumentasi dari perilaku yang sudah ada; tidak ada perubahan kode.
+
 ## [0.23.6] - 2027-01-01
 
 Perbaikan atas temuan audit mendalam 0.23.5; status tiap temuan dirinci di
